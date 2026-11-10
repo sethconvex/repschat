@@ -1,0 +1,322 @@
+// The coach as a @convex-dev/agent Agent. One thread per user holds the conversation.
+//
+// Two kinds of tools:
+// - Read-only (howTo, findExercises, getHistory, getBests) have `execute` and run inside a
+//   generation, so the model can look things up and keep going.
+// - Writes (logging sets, timers, workouts...) have NO `execute`. The model proposes them, the
+//   generation stops, and the turn workflow applies each one in a mutation that also saves its
+//   result to the thread (convex/turns.ts). That makes every write exactly-once.
+
+import { Agent, createTool, isStepCount } from "@convex-dev/agent";
+import { wrapLanguageModel } from "ai";
+import { convexGateway } from "@convex-dev/ai-sdk-provider";
+import { v } from "convex/values";
+import { z } from "zod";
+import { components, internal } from "./_generated/api";
+import type { Id } from "./_generated/dataModel";
+import { internalAction } from "./_generated/server";
+import { speakReply } from "./coach";
+import { currentState, INSTRUCTIONS } from "./coachPrompt";
+import { readRequest } from "./xray";
+import { isBudgetLimit, metered } from "./budget";
+import { keyedCalls, type CallLog } from "./modelCalls";
+
+// Sonnet 5.5 at low effort answers in ~1.5s on the coach prompt; Opus 5.5 always reasons and
+// takes ~4.5s, too slow between sets. Override with COACH_MODEL / COACH_EFFORT.
+const MODEL = process.env.COACH_MODEL ?? "anthropic/claude-sonnet-5.5";
+const EFFORT = process.env.COACH_EFFORT ?? "low";
+
+const userOf = (ctx: { userId?: string }) => {
+  if (!ctx.userId) throw new Error("coach tool called without a user");
+  return ctx.userId as Id<"users">;
+};
+
+const setFields = {
+  reps: z.number().optional().describe("Reps in each set"),
+  weight: z.number().optional(),
+  weightUnit: z.enum(["lb", "kg"]).optional(),
+  durationSec: z.number().optional(),
+  distance: z.number().optional(),
+  distanceUnit: z.enum(["km", "mi", "m"]).optional(),
+  rpe: z.number().optional().describe("Effort 1-10 if they said it"),
+  side: z.enum(["left", "right"]).optional(),
+  notes: z.string().optional(),
+};
+
+const done = z.string();
+
+/** Write tools: proposed by the model, applied by the turn workflow. */
+const writeTools = {
+  startStopwatch: createTool({
+    description: "Start an open-ended stopwatch for an exercise the user is starting now (plank, run, hold). Stopping it logs the duration.",
+    inputSchema: z.object({ exercise: z.string() }),
+    outputSchema: done,
+  }),
+  stopStopwatch: createTool({
+    description: "Stop the running stopwatch and log the set with its duration.",
+    inputSchema: z.object({
+      exercise: z.string().optional().describe("Which one, if several are running"),
+      reps: z.number().optional(),
+      weight: z.number().optional(),
+      weightUnit: z.enum(["lb", "kg"]).optional(),
+      distance: z.number().optional(),
+      distanceUnit: z.enum(["km", "mi", "m"]).optional(),
+      notes: z.string().optional(),
+    }),
+    outputSchema: done,
+  }),
+  startTimer: createTool({
+    description: "Start a countdown timer on the user's phone.",
+    inputSchema: z.object({
+      seconds: z.number(),
+      label: z.string().describe("Short name, e.g. 'Rest' or 'Plank'"),
+      exercise: z
+        .string()
+        .optional()
+        .describe("Set when the countdown times an exercise (plank, wall sit, hold); the set is logged automatically when it ends or is stopped. Leave out for rest."),
+      continues: z
+        .boolean()
+        .optional()
+        .describe("True only for more time on the hold that just ended (\"fifteen more seconds\" right after the plank). Its time is added to that set instead of making a new one."),
+    }),
+    outputSchema: done,
+  }),
+  extendTimer: createTool({
+    description: "Add time to (or take time off) the running countdown: 'add fifteen seconds', 'ten more seconds'. Negative to shorten.",
+    inputSchema: z.object({ seconds: z.number() }),
+    outputSchema: done,
+  }),
+  cancelTimers: createTool({
+    description: "Stop all running countdown timers.",
+    inputSchema: z.object({}),
+    outputSchema: done,
+  }),
+  logSet: createTool({
+    description: "Log one or more identical sets the user did. Starts a workout if none is open.",
+    inputSchema: z.object({
+      exercise: z.string().describe("Exercise name, e.g. 'Squat', 'Push-up'"),
+      count: z.number().optional().describe("Number of identical sets, default 1"),
+      ...setFields,
+    }),
+    outputSchema: done,
+  }),
+  repeatLastSet: createTool({
+    description: "Log the same set again ('same again', 'one more like that').",
+    inputSchema: z.object({ count: z.number().optional() }),
+    outputSchema: done,
+  }),
+  undoLastSet: createTool({
+    description: "Delete the most recently logged set when the user says it was wrong.",
+    inputSchema: z.object({}),
+    outputSchema: done,
+  }),
+  startWorkout: createTool({
+    description: "Begin a workout, optionally with a focus ('core', 'legs') or a saved routine.",
+    inputSchema: z.object({ focus: z.string().optional(), routineName: z.string().optional() }),
+    outputSchema: done,
+  }),
+  endWorkout: createTool({
+    description: "Finish the current workout. It is saved to history and to Apple Health.",
+    inputSchema: z.object({
+      title: z.string().describe("Two to four words, e.g. 'Core and mobility'"),
+      summary: z.string().describe("One sentence"),
+    }),
+    outputSchema: done,
+  }),
+  addExercise: createTool({
+    description: "Add an exercise to the user's library.",
+    inputSchema: z.object({
+      name: z.string(),
+      category: z.string(),
+      measure: z.enum(["reps", "time", "distance"]),
+      equipment: z.string().optional(),
+      muscles: z.array(z.string()),
+      howTo: z.string(),
+      cues: z.array(z.string()),
+    }),
+    outputSchema: done,
+  }),
+  saveRoutine: createTool({
+    description: "Save or replace a named routine the user can start later.",
+    inputSchema: z.object({
+      name: z.string(),
+      focus: z.string().optional(),
+      items: z.array(
+        z.object({
+          exercise: z.string(),
+          sets: z.number().optional(),
+          reps: z.number().optional(),
+          weight: z.number().optional(),
+          weightUnit: z.string().optional(),
+          durationSec: z.number().optional(),
+          distance: z.number().optional(),
+          distanceUnit: z.string().optional(),
+          restSec: z.number().optional(),
+          notes: z.string().optional(),
+        }),
+      ),
+    }),
+    outputSchema: done,
+  }),
+  logBodyWeight: createTool({
+    description: "Record the user's body weight. Also saved to Apple Health.",
+    inputSchema: z.object({ weight: z.number(), unit: z.enum(["lb", "kg"]) }),
+    outputSchema: done,
+  }),
+};
+
+/**
+ * Tools that wait for something outside the server: the turn's workflow pauses until the phone
+ * answers or the wait times out (convex/device.ts).
+ */
+const waitTools = {
+  readHeartRate: createTool({
+    description:
+      "Read the user's latest heart rate from Apple Health on their phone. The phone has to answer, so this can take a few seconds or time out.",
+    inputSchema: z.object({}),
+    outputSchema: done,
+  }),
+};
+
+export type WriteTool = keyof typeof writeTools;
+export const WRITE_TOOLS = new Set<string>(Object.keys(writeTools));
+export const WAIT_TOOLS = new Set<string>(Object.keys(waitTools));
+/** Tools the workflow runs (writes and waits), as opposed to lookups inside the model call. */
+export const STEP_TOOLS = new Set<string>([...WRITE_TOOLS, ...WAIT_TOOLS]);
+
+/** Read-only tools: run inside the generation. */
+const readTools = {
+  howTo: createTool({
+    description: "Look up how to do an exercise and its form cues.",
+    inputSchema: z.object({ exercise: z.string() }),
+    execute: async (ctx, { exercise }): Promise<string> =>
+      (await ctx.runQuery(internal.library.toolHowTo, { userId: userOf(ctx), exercise })) ??
+      "Not in the library. Explain it from your own knowledge, then call addExercise.",
+  }),
+  findExercises: createTool({
+    description: "List library exercises, optionally filtered by category or muscle (core, legs, push, pull, full body, cardio, mobility, glutes...) and equipment.",
+    inputSchema: z.object({ category: z.string().optional(), equipment: z.string().optional() }),
+    execute: async (ctx, args): Promise<string> =>
+      await ctx.runQuery(internal.library.toolFindExercises, { userId: userOf(ctx), ...args }),
+  }),
+  getHistory: createTool({
+    description: "Read the user's logged sets grouped by day, newest first.",
+    inputSchema: z.object({ days: z.number().describe("How many days back"), exercise: z.string().optional() }),
+    execute: async (ctx, args): Promise<string> =>
+      await ctx.runQuery(internal.training.toolHistory, { userId: userOf(ctx), ...args }),
+  }),
+  getBests: createTool({
+    description: "Personal bests for one exercise: heaviest, most reps, longest, estimated one-rep max.",
+    inputSchema: z.object({ exercise: z.string() }),
+    execute: async (ctx, { exercise }): Promise<string> =>
+      await ctx.runQuery(internal.training.toolBests, { userId: userOf(ctx), exercise }),
+  }),
+};
+
+const agentOptions = {
+  name: "Coach",
+  tools: { ...readTools, ...writeTools, ...waitTools },
+  // Read-only lookups can loop; a write call ends the generation on its own.
+  stopWhen: isStepCount(6),
+  contextOptions: { recentMessages: 40, excludeToolMessages: false },
+  callSettings: { maxOutputTokens: 1024 },
+};
+
+/**
+ * One generation for a turn. Non-streaming: the turn workflow re-reads the thread afterwards,
+ * so everything the model did must be saved before this returns. Every model call is keyed
+ * (convex/modelCalls.ts), so a retry after a crash reuses the answer instead of paying again.
+ */
+const LIMITED = Symbol("limited");
+const LIMIT_REPLY = "You've hit today's coaching limit, so I can't think this one through. Your timers and logged sets still work, and it resets tomorrow.";
+
+/** A call over the user's AI budget doesn't retry: it gets a plain answer. */
+async function generateOrLimit<T>(f: () => Promise<T>): Promise<T | typeof LIMITED> {
+  try {
+    return await f();
+  } catch (e) {
+    if (isBudgetLimit(e)) return LIMITED;
+    throw e;
+  }
+}
+
+/** The start mark, in the model's terms (convex/fast.ts). */
+const markNote = (agoMs: number) =>
+  `The app marked the moment they spoke (${Math.round(agoMs / 1000)}s ago), in case they're starting something. startTimer and startStopwatch both count from that mark. If they aren't starting anything, ignore it.`;
+
+export const generate = internalAction({
+  args: { turnId: v.id("turns"), speak: v.optional(v.boolean()), localTime: v.optional(v.string()) },
+  returns: v.null(),
+  handler: async (ctx, { turnId, speak, localTime }) => {
+    const t = await ctx.runMutation(internal.turns.beginGeneration, { turnId });
+    if (!t) return null;
+    const { userId, threadId, promptMessageId } = t;
+    const c = await ctx.runQuery(internal.training.coachContext, { userId });
+    const log: CallLog = [];
+    const model = wrapLanguageModel({
+      model: convexGateway.messages(MODEL),
+      // Saved answers first: a reused answer is never metered (or charged) again.
+      middleware: [
+        keyedCalls(ctx, { prefix: `${promptMessageId}:g${t.generation}`, model: MODEL, turnId, userId, log }),
+        metered(ctx, { userId, model: MODEL, action: "coach turn" }),
+      ],
+    });
+    const agent = new Agent(components.agent, { ...agentOptions, languageModel: model });
+    const t1 = Date.now();
+    const stepEnds: number[] = [];
+    const result = await generateOrLimit(() => agent.generateText(
+      ctx,
+      { userId, threadId },
+      {
+        promptMessageId,
+        providerOptions: { anthropic: { effort: EFFORT } },
+        // Keep the exact request for the X-ray.
+        include: { requestBody: true },
+        onStepEnd: () => {
+          stepEnds.push(Date.now());
+        },
+        instructions: `${INSTRUCTIONS}\n\nCurrent state:\n${currentState(c, localTime)}${
+          t.markedAt === null ? "" : `\n${markNote(Date.now() - t.markedAt)}`
+        }`,
+      },
+    ));
+    if (result === LIMITED) {
+      await ctx.runMutation(internal.turns.limited, { turnId, text: LIMIT_REPLY });
+      return null;
+    }
+    // X-ray: each model step with exactly what was sent and what came back.
+    let prev = t1;
+    for (const [i, st] of result.steps.entries()) {
+      const end = stepEnds[i] ?? Date.now();
+      const calls = st.toolCalls.map((c: any) => c.toolName);
+      const reused = log[i]?.reused ?? false;
+      await ctx.runMutation(internal.xray.record, {
+        userId,
+        key: turnId,
+        kind: "model",
+        label: `Model → ${calls.length ? calls.join(", ") : "reply"}${reused ? " (saved answer reused, no new call)" : ""}`,
+        ms: end - prev,
+        detail: JSON.stringify({
+          model: MODEL,
+          effort: EFFORT,
+          key: log[i]?.key,
+          reused,
+          request: readRequest(st.request.body),
+          response: {
+            text: st.text,
+            reasoning: st.reasoningText ?? null,
+            toolCalls: st.toolCalls.map((c: any) => ({ tool: c.toolName, input: c.input, id: c.toolCallId })),
+            toolResults: st.toolResults.map((r: any) => ({ tool: r.toolName, output: r.output })),
+            finishReason: st.finishReason,
+          },
+          usage: st.usage,
+        }),
+      });
+      prev = end;
+    }
+    // A final answer (no tools to run): speak it now instead of waiting for another step.
+    const s = await ctx.runQuery(internal.turns.state, { turnId });
+    if (s.kind === "done") await speakReply(ctx, { turnId, speak });
+    return null;
+  },
+});

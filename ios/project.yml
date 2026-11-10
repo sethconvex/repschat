@@ -1,0 +1,55 @@
+name: Coach
+options:
+  bundleIdPrefix: com.magicseth
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    DEVELOPMENT_TEAM: TCU64E3XV4
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+packages:
+  ConvexMobile:
+    # Seth's fork (query-cache branch, local: ~/Projects/optimisticupdates/convex-swift-fork):
+    # optimistic updates + an offline query cache. Same pin as Makeabook.
+    url: https://github.com/sethconvex/convex-swift
+    revision: fb074606da35fef3e30d9cac970d102850bb0364
+targets:
+  Coach:
+    type: application
+    platform: iOS
+    scheme: {}
+    sources:
+      - Coach
+    dependencies:
+      - package: ConvexMobile
+      - sdk: HealthKit.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.magicseth.repschat
+        CODE_SIGN_ENTITLEMENTS: Coach/Coach.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Coach
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Coach listens so you can talk to it during your workout.
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: Coach turns what you say into text so it can log sets and start timers.
+        INFOPLIST_KEY_NSHealthShareUsageDescription: Coach reads your body weight and heart rate from Apple Health so it can track your progress and answer when you ask.
+        INFOPLIST_KEY_NSHealthUpdateUsageDescription: Coach saves your workouts and body weight to Apple Health.
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+    info:
+      path: Coach/Info.plist
+      properties:
+        # repschat://validate-email?code=..., opened from the emailed links via reps.chat.
+        CFBundleURLTypes:
+          - CFBundleURLName: com.magicseth.repschat
+            CFBundleURLSchemes: [repschat]
+        # Keep listening and timing with the screen locked.
+        UIBackgroundModes: [audio]
+        ITSAppUsesNonExemptEncryption: false
+        UILaunchScreen: {}
+        CoachConvexURL: https://grand-loris-783.convex.cloud

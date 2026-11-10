@@ -1,0 +1,910 @@
+// Workouts, sets, stopwatches, countdown timers, body weight, and the
+// Apple Health sync bookkeeping.
+
+import { v } from "convex/values";
+import {
+  internalMutation,
+  internalQuery,
+  mutation,
+  query,
+  MutationCtx,
+  QueryCtx,
+} from "./_generated/server";
+import { Doc, Id } from "./_generated/dataModel";
+import { internal } from "./_generated/api";
+import { setFields } from "./schema";
+import { requireUserId } from "./users";
+import { planStartTone, startTimerFlow, stopTimerFlow } from "./timerFlow";
+import { allExercises, describeRoutine, matchExercise } from "./library";
+
+const DAY = 24 * 60 * 60 * 1000;
+type SetFields = Omit<Doc<"sets">, "_id" | "_creationTime" | "userId" | "workoutId" | "at">;
+
+// ---------- helpers ----------
+
+async function openWorkout(ctx: QueryCtx, userId: Id<"users">) {
+  const latest = await ctx.db
+    .query("workouts")
+    .withIndex("by_user_started", (q) => q.eq("userId", userId))
+    .order("desc")
+    .first();
+  // A workout left open for 12 hours was forgotten, not still going.
+  if (!latest || latest.endedAt !== undefined) return null;
+  return Date.now() - latest.startedAt < 12 * 60 * 60 * 1000 ? latest : null;
+}
+
+async function ensureWorkout(ctx: MutationCtx, userId: Id<"users">) {
+  const open = await openWorkout(ctx, userId);
+  if (open) return open._id;
+  // Close a stale one before starting fresh.
+  const stale = await ctx.db
+    .query("workouts")
+    .withIndex("by_user_started", (q) => q.eq("userId", userId))
+    .order("desc")
+    .first();
+  if (stale && stale.endedAt === undefined) {
+    const lastSet = await ctx.db
+      .query("sets")
+      .withIndex("by_workout", (q) => q.eq("workoutId", stale._id))
+      .order("desc")
+      .first();
+    await ctx.db.patch(stale._id, { endedAt: lastSet?.at ?? stale.startedAt });
+  }
+  return await ctx.db.insert("workouts", { userId, startedAt: Date.now() });
+}
+
+async function workoutSets(ctx: QueryCtx, workoutId: Id<"workouts">) {
+  return await ctx.db
+    .query("sets")
+    .withIndex("by_workout", (q) => q.eq("workoutId", workoutId))
+    .collect();
+}
+
+async function runningTimers(ctx: QueryCtx, userId: Id<"users">) {
+  return await ctx.db
+    .query("timers")
+    .withIndex("by_user_status", (q) => q.eq("userId", userId).eq("status", "running"))
+    .collect();
+}
+
+async function openActivities(ctx: QueryCtx, userId: Id<"users">) {
+  return await ctx.db
+    .query("activities")
+    .withIndex("by_user_ended", (q) => q.eq("userId", userId).eq("endedAt", undefined))
+    .collect();
+}
+
+/** Use the library's name for an exercise when we recognize it. */
+async function canonicalName(ctx: QueryCtx, userId: Id<"users">, name: string) {
+  const match = matchExercise(await allExercises(ctx, userId), name);
+  return match?.name ?? name.trim().replace(/^\w/, (c) => c.toUpperCase());
+}
+
+async function addSets(ctx: MutationCtx, userId: Id<"users">, fields: SetFields, count = 1) {
+  const workoutId = await ensureWorkout(ctx, userId);
+  const exercise = await canonicalName(ctx, userId, fields.exercise);
+  const now = Date.now();
+  const n = Math.max(1, Math.min(Math.round(count), 20));
+  for (let i = 0; i < n; i++) {
+    await ctx.db.insert("sets", { ...fields, exercise, userId, workoutId, at: now + i });
+  }
+  return describeSet({ ...fields, exercise }) + (n > 1 ? `, ${n} sets` : "");
+}
+
+export function describeSet(s: SetFields) {
+  const parts = [s.exercise];
+  if (s.reps !== undefined) parts.push(`${s.reps} reps`);
+  if (s.weight !== undefined) parts.push(`at ${s.weight}${s.weightUnit ?? ""}`);
+  if (s.durationSec !== undefined) parts.push(formatDuration(s.durationSec));
+  if (s.distance !== undefined) parts.push(`${s.distance}${s.distanceUnit ?? ""}`);
+  if (s.side) parts.push(`${s.side} side`);
+  if (s.rpe !== undefined) parts.push(`RPE ${s.rpe}`);
+  if (s.notes) parts.push(`(${s.notes})`);
+  return parts.join(" ");
+}
+
+function formatDuration(sec: number) {
+  const s = Math.round(sec);
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${s % 60 ? ` ${s % 60}s` : ""}`;
+}
+
+/** "Squat 3 sets: 10 reps at 135lb, 10 reps at 135lb, 8 reps at 135lb" */
+function summarizeSets(sets: Doc<"sets">[]) {
+  const groups = new Map<string, Doc<"sets">[]>();
+  for (const s of sets) groups.set(s.exercise, [...(groups.get(s.exercise) ?? []), s]);
+  return [...groups].map(([name, rows]) => {
+    const each = rows.map((r) => describeSet({ ...r, exercise: "" }).trim() || "done");
+    return `${name} ${rows.length} set${rows.length > 1 ? "s" : ""}: ${each.join(", ")}`;
+  });
+}
+
+async function startTimerFor(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+  label: string,
+  durationSec: number,
+  exercise?: string,
+  continues?: boolean,
+) {
+  const seconds = Math.max(1, Math.min(Math.round(durationSec), 4 * 60 * 60));
+  const now = Date.now();
+  if (exercise) await ensureWorkout(ctx, userId);
+  const timerId = await ctx.db.insert("timers", {
+    userId,
+    label,
+    ...(exercise ? { exercise: await canonicalName(ctx, userId, exercise) } : {}),
+    ...(continues ? { continues } : {}),
+    durationSec: seconds,
+    startedAt: now,
+    endsAt: now + seconds * 1000,
+    status: "running",
+  });
+  await startTimerFlow(ctx, timerId);
+  return timerId;
+}
+
+/**
+ * An exercise countdown ended (or was stopped): log the time held. A countdown that continues
+ * the same exercise ("fifteen more seconds") adds to that set instead of making a new one.
+ */
+async function logTimedSet(ctx: MutationCtx, timer: Doc<"timers">, seconds: number) {
+  if (!timer.exercise || seconds < 1) return null;
+  const workout = await openWorkout(ctx, timer.userId);
+  if (workout) {
+    const last = await ctx.db
+      .query("sets")
+      .withIndex("by_workout", (q) => q.eq("workoutId", workout._id))
+      .order("desc")
+      .first();
+    // The coach says when a countdown is more time on the hold that just ended.
+    if (timer.continues && last && last.exercise === timer.exercise && last.durationSec !== undefined) {
+      await ctx.db.patch(last._id, { durationSec: last.durationSec + seconds, at: Date.now() });
+      return describeSet({ ...last, durationSec: last.durationSec + seconds });
+    }
+  }
+  return await addSets(ctx, timer.userId, { exercise: timer.exercise, durationSec: seconds });
+}
+
+async function cancelTimerRow(ctx: MutationCtx, t: Doc<"timers">) {
+  if (t.status !== "running") return;
+  await stopTimerFlow(ctx, t);
+  await ctx.db.patch(t._id, { status: "cancelled" });
+  // Stopping an exercise countdown early still counts what was held.
+  await logTimedSet(ctx, t, Math.round((Math.min(Date.now(), t.endsAt) - t.startedAt) / 1000));
+}
+
+// A stopwatch is stopped as a missed "done" once it has run twice the user's longest time for
+// that exercise (at least three minutes, at most an hour; ten minutes with no history). The
+// deadline is set when it starts and indexed, so the watchdog reads only stopwatches that are due.
+const WATCH_MIN_MS = 3 * 60_000;
+const WATCH_MAX_MS = 60 * 60_000;
+const WATCH_NO_HISTORY_MS = 10 * 60_000;
+
+async function insertStopwatch(ctx: MutationCtx, userId: Id<"users">, exercise: string, startedAt: number) {
+  const sets = await ctx.db
+    .query("sets")
+    .withIndex("by_user_exercise", (q) => q.eq("userId", userId).eq("exercise", exercise))
+    .order("desc")
+    .take(200);
+  const longest = Math.max(0, ...sets.map((s) => (s.durationSec ?? 0) * 1000));
+  const limit = longest ? Math.min(WATCH_MAX_MS, Math.max(WATCH_MIN_MS, 2 * longest)) : WATCH_NO_HISTORY_MS;
+  return await ctx.db.insert("activities", { userId, exercise, startedAt, watchAt: startedAt + limit });
+}
+
+async function stopActivity(ctx: MutationCtx, activity: Doc<"activities">, extra: Partial<SetFields> = {}) {
+  const endedAt = Date.now();
+  await ctx.db.patch(activity._id, { endedAt, watchAt: undefined });
+  const durationSec = Math.round((endedAt - activity.startedAt) / 1000);
+  return await addSets(ctx, activity.userId, { exercise: activity.exercise, durationSec, ...extra });
+}
+
+async function endWorkoutFor(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+  fields: { title?: string; summary?: string },
+) {
+  for (const a of await openActivities(ctx, userId)) await stopActivity(ctx, a);
+  const open = await openWorkout(ctx, userId);
+  if (!open) return null;
+  await ctx.db.patch(open._id, { endedAt: Date.now(), ...fields });
+  return open._id;
+}
+
+// ---------- app API ----------
+
+export const current = query({
+  args: {},
+  handler: async (ctx) => {
+    const userId = await requireUserId(ctx);
+    const workout = await openWorkout(ctx, userId);
+    const routine = workout?.routineId ? await ctx.db.get(workout.routineId) : null;
+    return {
+      workout,
+      routine,
+      sets: workout ? await workoutSets(ctx, workout._id) : [],
+      timers: await runningTimers(ctx, userId),
+      activities: await openActivities(ctx, userId),
+    };
+  },
+});
+
+export const history = query({
+  args: { limit: v.optional(v.number()) },
+  handler: async (ctx, { limit }) => {
+    const userId = await requireUserId(ctx);
+    const workouts = await ctx.db
+      .query("workouts")
+      .withIndex("by_user_started", (q) => q.eq("userId", userId))
+      .order("desc")
+      .take(Math.min(limit ?? 30, 100));
+    return await Promise.all(
+      workouts.map(async (w) => ({ ...w, sets: await workoutSets(ctx, w._id) })),
+    );
+  },
+});
+
+/** Every set of one exercise, oldest first, for progress charts. */
+export const exerciseProgress = query({
+  args: { exercise: v.string() },
+  handler: async (ctx, { exercise }) => {
+    const userId = await requireUserId(ctx);
+    return await ctx.db
+      .query("sets")
+      .withIndex("by_user_exercise", (q) => q.eq("userId", userId).eq("exercise", exercise))
+      .take(1000);
+  },
+});
+
+export const bodyWeights = query({
+  args: {},
+  handler: async (ctx) => {
+    const userId = await requireUserId(ctx);
+    return await ctx.db
+      .query("bodyWeights")
+      .withIndex("by_user_at", (q) => q.eq("userId", userId))
+      .order("desc")
+      .take(365);
+  },
+});
+
+export const recentMessages = query({
+  args: {},
+  handler: async (ctx) => {
+    const userId = await requireUserId(ctx);
+    const rows = await ctx.db
+      .query("messages")
+      .withIndex("by_user_at", (q) => q.eq("userId", userId))
+      .order("desc")
+      .take(60);
+    return rows.reverse();
+  },
+});
+
+export const logSet = mutation({
+  args: { ...setFields, count: v.optional(v.number()) },
+  handler: async (ctx, { count, ...fields }) => {
+    const userId = await requireUserId(ctx);
+    return await addSets(ctx, userId, fields, count);
+  },
+});
+
+export const updateSet = mutation({
+  args: {
+    setId: v.id("sets"),
+    reps: v.optional(v.number()),
+    weight: v.optional(v.number()),
+    durationSec: v.optional(v.number()),
+    distance: v.optional(v.number()),
+    notes: v.optional(v.string()),
+  },
+  handler: async (ctx, { setId, ...patch }) => {
+    const userId = await requireUserId(ctx);
+    const s = await ctx.db.get(setId);
+    if (!s || s.userId !== userId) throw new Error("Not found");
+    await ctx.db.patch(setId, patch);
+  },
+});
+
+export const deleteSet = mutation({
+  args: { setId: v.id("sets") },
+  handler: async (ctx, { setId }) => {
+    const userId = await requireUserId(ctx);
+    const s = await ctx.db.get(setId);
+    if (!s || s.userId !== userId) throw new Error("Not found");
+    await ctx.db.delete(setId);
+  },
+});
+
+export const startTimer = mutation({
+  args: { label: v.string(), durationSec: v.number() },
+  handler: async (ctx, { label, durationSec }) => {
+    const userId = await requireUserId(ctx);
+    return await startTimerFor(ctx, userId, label, durationSec);
+  },
+});
+
+export const cancelTimer = mutation({
+  args: { timerId: v.id("timers") },
+  handler: async (ctx, { timerId }) => {
+    const userId = await requireUserId(ctx);
+    const t = await ctx.db.get(timerId);
+    if (!t || t.userId !== userId) throw new Error("Not found");
+    await cancelTimerRow(ctx, t);
+  },
+});
+
+export const startActivity = mutation({
+  args: { exercise: v.string() },
+  handler: async (ctx, { exercise }) => {
+    const userId = await requireUserId(ctx);
+    await ensureWorkout(ctx, userId);
+    return await insertStopwatch(ctx, userId, await canonicalName(ctx, userId, exercise), Date.now());
+  },
+});
+
+export const finishActivity = mutation({
+  args: { activityId: v.id("activities") },
+  handler: async (ctx, { activityId }) => {
+    const userId = await requireUserId(ctx);
+    const a = await ctx.db.get(activityId);
+    if (!a || a.userId !== userId) throw new Error("Not found");
+    if (a.endedAt === undefined) return await stopActivity(ctx, a);
+    return null;
+  },
+});
+
+export const finishWorkout = mutation({
+  args: {},
+  handler: async (ctx) => {
+    const userId = await requireUserId(ctx);
+    return await endWorkoutFor(ctx, userId, {});
+  },
+});
+
+export const setVoice = mutation({
+  args: { voiceId: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { voiceId }) => {
+    const userId = await requireUserId(ctx);
+    await ctx.db.patch(userId, { voiceId });
+    return null;
+  },
+});
+
+export const logBodyWeight = mutation({
+  args: { weight: v.number(), unit: v.union(v.literal("lb"), v.literal("kg")) },
+  returns: v.null(),
+  handler: async (ctx, { weight, unit }) => {
+    const userId = await requireUserId(ctx);
+    await ctx.db.insert("bodyWeights", { userId, weight, unit, at: Date.now(), source: "app" });
+    await ctx.db.patch(userId, { weightUnit: unit });
+    return null;
+  },
+});
+
+// ---------- Apple Health ----------
+
+/** Finished workouts the app has not written to Apple Health yet. */
+export const unsyncedWorkouts = query({
+  args: {},
+  handler: async (ctx) => {
+    const userId = await requireUserId(ctx);
+    const recent = await ctx.db
+      .query("workouts")
+      .withIndex("by_user_started", (q) => q.eq("userId", userId).gte("startedAt", Date.now() - 30 * DAY))
+      .collect();
+    const pending = recent.filter((w) => w.endedAt !== undefined && w.healthKitId === undefined);
+    return await Promise.all(
+      pending.map(async (w) => ({ ...w, sets: await workoutSets(ctx, w._id) })),
+    );
+  },
+});
+
+export const markWorkoutSynced = mutation({
+  args: { workoutId: v.id("workouts"), healthKitId: v.string() },
+  handler: async (ctx, { workoutId, healthKitId }) => {
+    const userId = await requireUserId(ctx);
+    const w = await ctx.db.get(workoutId);
+    if (!w || w.userId !== userId) throw new Error("Not found");
+    await ctx.db.patch(workoutId, { healthKitId });
+  },
+});
+
+/** Body weights logged in the app that are not in Apple Health yet. */
+export const unsyncedBodyWeights = query({
+  args: {},
+  handler: async (ctx) => {
+    const userId = await requireUserId(ctx);
+    const rows = await ctx.db
+      .query("bodyWeights")
+      .withIndex("by_user_health", (q) => q.eq("userId", userId).eq("healthKitId", undefined))
+      .collect();
+    return rows.filter((r) => r.source === "app");
+  },
+});
+
+export const markBodyWeightSynced = mutation({
+  args: { bodyWeightId: v.id("bodyWeights"), healthKitId: v.string() },
+  handler: async (ctx, { bodyWeightId, healthKitId }) => {
+    const userId = await requireUserId(ctx);
+    const row = await ctx.db.get(bodyWeightId);
+    if (!row || row.userId !== userId) throw new Error("Not found");
+    await ctx.db.patch(bodyWeightId, { healthKitId });
+  },
+});
+
+/** Upsert body-mass samples read from Apple Health. */
+export const importBodyWeights = mutation({
+  args: {
+    samples: v.array(
+      v.object({ healthKitId: v.string(), weight: v.number(), unit: v.union(v.literal("lb"), v.literal("kg")), at: v.number() }),
+    ),
+  },
+  handler: async (ctx, { samples }) => {
+    const userId = await requireUserId(ctx);
+    let added = 0;
+    for (const s of samples.slice(0, 500)) {
+      const existing = await ctx.db
+        .query("bodyWeights")
+        .withIndex("by_user_health", (q) => q.eq("userId", userId).eq("healthKitId", s.healthKitId))
+        .first();
+      if (existing) continue;
+      await ctx.db.insert("bodyWeights", { userId, ...s, source: "health" });
+      added++;
+    }
+    return added;
+  },
+});
+
+// ---------- internal ----------
+
+/** A timer's workflow reached the end: mark it done and log the hold. Returns what it logged. */
+export const finishTimer = internalMutation({
+  args: { timerId: v.id("timers") },
+  returns: v.union(v.string(), v.null()),
+  handler: async (ctx, { timerId }) => {
+    const t = await ctx.db.get(timerId);
+    if (t?.status !== "running") return null;
+    await ctx.db.patch(timerId, { status: "done" });
+    return await logTimedSet(ctx, t, t.durationSec);
+  },
+});
+
+/** Add (or take off) time: the old workflow is canceled and a new one planned. */
+async function extendTimerRow(ctx: MutationCtx, t: Doc<"timers">, seconds: number) {
+  if (t.status !== "running") return null;
+  await stopTimerFlow(ctx, t);
+  const endsAt = Math.max(Date.now() + 1000, t.endsAt + seconds * 1000);
+  await ctx.db.patch(t._id, { endsAt, durationSec: Math.round((endsAt - t.startedAt) / 1000) });
+  await startTimerFlow(ctx, t._id, { isNew: false });
+  return endsAt;
+}
+
+export const extendTimer = mutation({
+  args: { timerId: v.id("timers"), seconds: v.number() },
+  returns: v.null(),
+  handler: async (ctx, { timerId, seconds }) => {
+    const userId = await requireUserId(ctx);
+    const t = await ctx.db.get(timerId);
+    if (!t || t.userId !== userId) throw new Error("Not found");
+    await extendTimerRow(ctx, t, seconds);
+    return null;
+  },
+});
+
+export const toolExtendTimer = internalMutation({
+  args: { userId: v.id("users"), seconds: v.number() },
+  returns: v.string(),
+  handler: async (ctx, { userId, seconds }) => {
+    const t = (await runningTimers(ctx, userId)).sort((a, b) => b.startedAt - a.startedAt)[0];
+    if (!t) return "No countdown is running.";
+    const endsAt = await extendTimerRow(ctx, t, seconds);
+    const left = Math.round(((endsAt ?? t.endsAt) - Date.now()) / 1000);
+    return `${seconds >= 0 ? "Added" : "Took off"} ${formatDuration(Math.abs(seconds))} on ${t.label}; ${formatDuration(left)} left.`;
+  },
+});
+
+/** Old scheduled timer ends from before timers became workflows. */
+export const markTimerDone = internalMutation({
+  args: { timerId: v.id("timers") },
+  handler: async (ctx, { timerId }) => {
+    const t = await ctx.db.get(timerId);
+    if (t?.status !== "running") return;
+    await ctx.db.patch(timerId, { status: "done" });
+    await logTimedSet(ctx, t, t.durationSec);
+  },
+});
+
+export const saveMessage = internalMutation({
+  args: {
+    userId: v.id("users"),
+    role: v.union(v.literal("user"), v.literal("coach")),
+    text: v.string(),
+    actions: v.optional(v.array(v.string())),
+    replyTo: v.optional(v.id("messages")),
+    audioUrl: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    await ctx.db.insert("messages", { ...args, at: Date.now() });
+  },
+});
+
+/**
+ * A turn's spoken reply. Saved once per turn. If something was said while it was being
+ * prepared (the turn has a newer message to answer), it isn't saved: the turn makes another
+ * model call that sees everything, and that reply is the one saved. Returns whether it saved.
+ */
+export const saveReply = internalMutation({
+  args: {
+    turnId: v.id("turns"),
+    replyTo: v.optional(v.id("messages")),
+    text: v.string(),
+    actions: v.array(v.string()),
+    audioUrl: v.optional(v.string()),
+  },
+  returns: v.boolean(),
+  handler: async (ctx, { turnId, replyTo, ...fields }) => {
+    const t = await ctx.db.get(turnId);
+    if (!t || t.replied) return false;
+    if (replyTo && (t.replyTo !== replyTo || t.injected)) return false;
+    await ctx.db.insert("messages", { userId: t.userId, role: "coach", replyTo: t.replyTo, ...fields, at: Date.now() });
+    await ctx.db.patch(turnId, { replied: true });
+    return true;
+  },
+});
+
+/** The fast path's timer: started before the coach has decided anything. */
+// ---------- the start mark ----------
+// When the user starts something ("OK, starting"), the fast path marks the moment as a pending
+// timer and plays the start tone. The coach then decides what it was: startTimer gives the mark
+// a length (it counts from the mark), startStopwatch turns it into a stopwatch from the mark,
+// and a mark nobody used is dropped when the turn ends.
+
+export const startMark = internalMutation({
+  args: { userId: v.id("users") },
+  returns: v.id("timers"),
+  handler: async (ctx, { userId }) => {
+    const now = Date.now();
+    const markId = await ctx.db.insert("timers", {
+      userId,
+      label: "Starting",
+      durationSec: 0,
+      startedAt: now,
+      endsAt: now,
+      status: "pending",
+    });
+    await planStartTone(ctx, markId);
+    return markId;
+  },
+});
+
+async function pendingMark(ctx: MutationCtx, markId: Id<"timers"> | undefined) {
+  const m = markId ? await ctx.db.get(markId) : null;
+  return m?.status === "pending" ? m : null;
+}
+
+/** startTimer in a turn with a mark: the mark becomes the countdown, counting from the mark. */
+export const timerFromMark = internalMutation({
+  args: {
+    markId: v.id("timers"),
+    label: v.string(),
+    durationSec: v.number(),
+    exercise: v.optional(v.string()),
+    continues: v.optional(v.boolean()),
+  },
+  returns: v.union(v.null(), v.string()),
+  handler: async (ctx, { markId, label, durationSec, exercise, continues }) => {
+    const m = await pendingMark(ctx, markId);
+    if (!m) return null;
+    const seconds = Math.max(1, Math.min(Math.round(durationSec), 4 * 60 * 60));
+    if (exercise) await ensureWorkout(ctx, m.userId);
+    await ctx.db.patch(m._id, {
+      label,
+      ...(exercise ? { exercise: await canonicalName(ctx, m.userId, exercise) } : {}),
+      ...(continues ? { continues } : {}),
+      durationSec: seconds,
+      endsAt: m.startedAt + seconds * 1000,
+      status: "running",
+    });
+    await startTimerFlow(ctx, m._id, { isNew: false });
+    const ago = Math.round((Date.now() - m.startedAt) / 1000);
+    return `Started a ${formatDuration(seconds)} ${label} countdown from when they said it (${ago}s ago).`;
+  },
+});
+
+/** startStopwatch in a turn with a mark: a stopwatch from the mark. */
+export const stopwatchFromMark = internalMutation({
+  args: { markId: v.id("timers"), exercise: v.string() },
+  returns: v.union(v.null(), v.string()),
+  handler: async (ctx, { markId, exercise }) => {
+    const m = await pendingMark(ctx, markId);
+    if (!m) return null;
+    await ensureWorkout(ctx, m.userId);
+    const name = await canonicalName(ctx, m.userId, exercise);
+    await insertStopwatch(ctx, m.userId, name, m.startedAt);
+    await ctx.db.patch(m._id, { status: "cancelled" });
+    return `Stopwatch started for ${name} from when they said it.`;
+  },
+});
+
+export const dropMark = internalMutation({
+  args: { markId: v.id("timers") },
+  returns: v.null(),
+  handler: async (ctx, { markId }) => {
+    const m = await pendingMark(ctx, markId);
+    if (m) await ctx.db.patch(m._id, { status: "cancelled" });
+    return null;
+  },
+});
+
+// ---------- coach tools (callers pass the signed-in userId) ----------
+
+const vUser = { userId: v.id("users") };
+
+export const toolLogSet = internalMutation({
+  args: { ...vUser, ...setFields, count: v.optional(v.number()) },
+  returns: v.string(),
+  handler: async (ctx, { userId, count, ...fields }) => `Logged ${await addSets(ctx, userId, fields, count)}`,
+});
+
+export const toolRepeatLastSet = internalMutation({
+  args: { ...vUser, count: v.optional(v.number()) },
+  returns: v.string(),
+  handler: async (ctx, { userId, count }) => {
+    const last = await ctx.db
+      .query("sets")
+      .withIndex("by_user_at", (q) => q.eq("userId", userId))
+      .order("desc")
+      .first();
+    if (!last) return "There is no previous set to repeat.";
+    const { _id, _creationTime, userId: _u, workoutId: _w, at: _a, ...fields } = last;
+    return `Logged ${await addSets(ctx, userId, fields, count)}`;
+  },
+});
+
+export const toolUndoLastSet = internalMutation({
+  args: vUser,
+  returns: v.string(),
+  handler: async (ctx, { userId }) => {
+    const last = await ctx.db
+      .query("sets")
+      .withIndex("by_user_at", (q) => q.eq("userId", userId))
+      .order("desc")
+      .first();
+    if (!last) return "Nothing to remove.";
+    await ctx.db.delete(last._id);
+    return `Removed ${describeSet(last)}`;
+  },
+});
+
+export const toolStartActivity = internalMutation({
+  args: { ...vUser, exercise: v.string() },
+  returns: v.string(),
+  handler: async (ctx, { userId, exercise }) => {
+    await ensureWorkout(ctx, userId);
+    const name = await canonicalName(ctx, userId, exercise);
+    await insertStopwatch(ctx, userId, name, Date.now());
+    return `Stopwatch started for ${name}.`;
+  },
+});
+
+export const toolStopActivity = internalMutation({
+  args: {
+    ...vUser,
+    exercise: v.optional(v.string()),
+    reps: v.optional(v.number()),
+    weight: v.optional(v.number()),
+    weightUnit: v.optional(v.string()),
+    distance: v.optional(v.number()),
+    distanceUnit: v.optional(v.string()),
+    notes: v.optional(v.string()),
+  },
+  returns: v.string(),
+  handler: async (ctx, { userId, exercise, ...extra }) => {
+    const open = (await openActivities(ctx, userId)).sort((a, b) => b.startedAt - a.startedAt);
+    if (open.length === 0) return "No stopwatch is running.";
+    const target = exercise
+      ? (open.find((a) => a.exercise.toLowerCase().includes(exercise.toLowerCase())) ?? open[0])
+      : open[0];
+    const logged = await stopActivity(ctx, target, extra);
+    return `Stopped. Logged ${logged}.`;
+  },
+});
+
+export const toolStartTimer = internalMutation({
+  args: { ...vUser, label: v.string(), durationSec: v.number(), exercise: v.optional(v.string()), continues: v.optional(v.boolean()) },
+  returns: v.string(),
+  handler: async (ctx, { userId, label, durationSec, exercise, continues }) => {
+    await startTimerFor(ctx, userId, label, durationSec, exercise, continues);
+    return exercise
+      ? `Started a ${formatDuration(durationSec)} ${label} timer; it logs ${exercise} when it ends.`
+      : `Started a ${formatDuration(durationSec)} ${label} timer.`;
+  },
+});
+
+export const toolCancelTimers = internalMutation({
+  args: vUser,
+  returns: v.string(),
+  handler: async (ctx, { userId }) => {
+    const timers = await runningTimers(ctx, userId);
+    for (const t of timers) await cancelTimerRow(ctx, t);
+    return `Cancelled ${timers.length} timer(s)${timers.some((t) => t.exercise) ? "; logged the time held" : ""}.`;
+  },
+});
+
+export const toolStartWorkout = internalMutation({
+  args: { ...vUser, focus: v.optional(v.string()), routineName: v.optional(v.string()) },
+  returns: v.string(),
+  handler: async (ctx, { userId, focus, routineName }) => {
+    const workoutId = await ensureWorkout(ctx, userId);
+    let routine: Doc<"routines"> | null = null;
+    if (routineName) {
+      const all = await ctx.db
+        .query("routines")
+        .withIndex("by_user_name", (q) => q.eq("userId", userId))
+        .collect();
+      const n = routineName.toLowerCase();
+      routine = all.find((r) => r.name.toLowerCase() === n) ?? all.find((r) => r.name.toLowerCase().includes(n)) ?? null;
+    }
+    await ctx.db.patch(workoutId, {
+      ...(focus ? { focus } : {}),
+      ...(routine ? { routineId: routine._id, focus: focus ?? routine.focus } : {}),
+    });
+    if (routineName && !routine) return `Workout started. No saved routine called ${routineName}.`;
+    return routine ? `Workout started with routine ${describeRoutine(routine)}` : "Workout started.";
+  },
+});
+
+export const toolEndWorkout = internalMutation({
+  args: { ...vUser, title: v.optional(v.string()), summary: v.optional(v.string()) },
+  returns: v.string(),
+  handler: async (ctx, { userId, ...fields }) =>
+    (await endWorkoutFor(ctx, userId, fields)) ? "Workout ended and saved." : "There was no open workout.",
+});
+
+export const toolLogBodyWeight = internalMutation({
+  args: { ...vUser, weight: v.number(), unit: v.union(v.literal("lb"), v.literal("kg")) },
+  returns: v.string(),
+  handler: async (ctx, { userId, weight, unit }) => {
+    await ctx.db.insert("bodyWeights", { userId, weight, unit, at: Date.now(), source: "app" });
+    await ctx.db.patch(userId, { weightUnit: unit });
+    return `Logged body weight ${weight}${unit}.`;
+  },
+});
+
+export const toolHistory = internalQuery({
+  args: { ...vUser, days: v.number(), exercise: v.optional(v.string()) },
+  returns: v.string(),
+  handler: async (ctx, { userId, days, exercise }) => {
+    const since = Date.now() - Math.min(Math.max(days, 1), 730) * DAY;
+    let sets: Doc<"sets">[];
+    if (exercise) {
+      const name = await canonicalName(ctx, userId, exercise);
+      sets = await ctx.db
+        .query("sets")
+        .withIndex("by_user_exercise", (q) => q.eq("userId", userId).eq("exercise", name).gte("at", since))
+        .order("desc")
+        .take(300);
+    } else {
+      sets = await ctx.db
+        .query("sets")
+        .withIndex("by_user_at", (q) => q.eq("userId", userId).gte("at", since))
+        .order("desc")
+        .take(500);
+    }
+    if (sets.length === 0) return "Nothing logged in that period.";
+    const byDay = new Map<string, Doc<"sets">[]>();
+    for (const s of sets) {
+      const day = new Date(s.at).toISOString().slice(0, 10);
+      byDay.set(day, [...(byDay.get(day) ?? []), s]);
+    }
+    return [...byDay].map(([day, rows]) => `${day}: ${summarizeSets(rows.reverse()).join("; ")}`).join("\n");
+  },
+});
+
+export const toolBests = internalQuery({
+  args: { ...vUser, exercise: v.string() },
+  returns: v.string(),
+  handler: async (ctx, { userId, exercise }) => {
+    const name = await canonicalName(ctx, userId, exercise);
+    const sets = await ctx.db
+      .query("sets")
+      .withIndex("by_user_exercise", (q) => q.eq("userId", userId).eq("exercise", name))
+      .take(2000);
+    if (sets.length === 0) return `No ${name} logged yet.`;
+    const max = (f: (s: Doc<"sets">) => number | undefined) =>
+      sets.reduce<Doc<"sets"> | null>((best, s) => ((f(s) ?? -1) > (best ? (f(best) ?? -1) : -1) ? s : best), null);
+    const lines = [`${name}: ${sets.length} sets logged since ${new Date(sets[0].at).toISOString().slice(0, 10)}.`];
+    const heaviest = max((s) => s.weight);
+    if (heaviest?.weight) lines.push(`Heaviest: ${describeSet(heaviest)} on ${new Date(heaviest.at).toISOString().slice(0, 10)}.`);
+    const mostReps = max((s) => s.reps);
+    if (mostReps?.reps) lines.push(`Most reps in a set: ${describeSet(mostReps)}.`);
+    const longest = max((s) => s.durationSec);
+    if (longest?.durationSec) lines.push(`Longest: ${describeSet(longest)}.`);
+    const farthest = max((s) => s.distance);
+    if (farthest?.distance) lines.push(`Farthest: ${describeSet(farthest)}.`);
+    const e1rm = max((s) => (s.weight && s.reps ? s.weight * (1 + s.reps / 30) : undefined));
+    if (e1rm?.weight && e1rm.reps && e1rm.reps > 1)
+      lines.push(`Estimated one-rep max: about ${Math.round(e1rm.weight * (1 + e1rm.reps / 30))}${e1rm.weightUnit ?? ""}.`);
+    return lines.join(" ");
+  },
+});
+
+/** Everything the coach reads before it answers. */
+export const currentUserId = internalQuery({
+  args: {},
+  returns: v.id("users"),
+  handler: async (ctx) => await requireUserId(ctx),
+});
+
+export const coachContext = internalQuery({
+  args: { userId: v.id("users") },
+  handler: async (ctx, { userId }) => {
+    const user = await ctx.db.get(userId);
+    const workout = await openWorkout(ctx, userId);
+    const routine = workout?.routineId ? await ctx.db.get(workout.routineId) : null;
+    const sets = workout ? await workoutSets(ctx, workout._id) : [];
+    const now = Date.now();
+    const timers = (await runningTimers(ctx, userId)).filter((t) => t.endsAt > now);
+    const activities = await openActivities(ctx, userId);
+    const recentSets = await ctx.db
+      .query("sets")
+      .withIndex("by_user_at", (q) => q.eq("userId", userId).gte("at", now - 14 * DAY))
+      .order("desc")
+      .take(300);
+    const byDay = new Map<string, Doc<"sets">[]>();
+    for (const s of recentSets.filter((s) => s.workoutId !== workout?._id)) {
+      const day = new Date(s.at).toISOString().slice(0, 10);
+      byDay.set(day, [...(byDay.get(day) ?? []), s]);
+    }
+    const routines = await ctx.db
+      .query("routines")
+      .withIndex("by_user_name", (q) => q.eq("userId", userId))
+      .collect();
+    const lastWeight = await ctx.db
+      .query("bodyWeights")
+      .withIndex("by_user_at", (q) => q.eq("userId", userId))
+      .order("desc")
+      .first();
+    const messages = await ctx.db
+      .query("messages")
+      .withIndex("by_user_at", (q) => q.eq("userId", userId))
+      .order("desc")
+      .take(16);
+    const lastSet = sets.length ? sets[sets.length - 1] : null;
+    return {
+      userId,
+      voiceId: user?.voiceId ?? null,
+      weightUnit: user?.weightUnit ?? null,
+      workout: workout
+        ? {
+            minutesIn: Math.round((now - workout.startedAt) / 60000),
+            focus: workout.focus ?? null,
+            routine: routine ? describeRoutine(routine) : null,
+            done: summarizeSets(sets),
+            secondsSinceLastSet: lastSet ? Math.round((now - lastSet.at) / 1000) : null,
+          }
+        : null,
+      timers: timers.map((t) => `${t.label}, ${Math.round((t.endsAt - now) / 1000)}s left`),
+      stopwatches: activities.map((a) => `${a.exercise}, running ${Math.round((now - a.startedAt) / 1000)}s`),
+      recentDays: [...byDay].map(([day, rows]) => `${day}: ${summarizeSets(rows.reverse()).join("; ")}`),
+      routines: routines.map(describeRoutine),
+      lastBodyWeight: lastWeight
+        ? `${lastWeight.weight}${lastWeight.unit} on ${new Date(lastWeight.at).toISOString().slice(0, 10)}`
+        : null,
+      messages: messages.reverse().map((m) => ({ role: m.role, text: m.text, actions: m.actions ?? [], id: m._id })),
+    };
+  },
+});
+
+/** For CLI tests: the reply to a message and how long it took, in ms. */
+export const replyFor = internalQuery({
+  args: { replyTo: v.id("messages") },
+  returns: v.any(),
+  handler: async (ctx, { replyTo }) => {
+    const r = (await ctx.db.query("messages").withIndex("by_replyTo", (q) => q.eq("replyTo", replyTo)).take(5)).find((m) => !m.ack);
+    const asked = await ctx.db.get(replyTo);
+    if (!r || !asked) return null;
+    return { ms: r.at - asked.at, text: r.text, actions: r.actions, audio: !!r.audioUrl };
+  },
+});

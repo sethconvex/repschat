@@ -1,0 +1,413 @@
+// A coach turn as a durable workflow (@convex-dev/workflow), following "Durable AI Building
+// Blocks for Convex": the agent thread is the state, the workflow drives, and every step
+// re-derives what to do from the thread, so a crash, deploy or dropped connection never repeats
+// a write or loses the turn.
+//
+//   say ─► turn ─┬─► state        (derived from the thread and the turn row)
+//                ├─► generate     (one model call, keyed; lookups run inside it)
+//                ├─► applyWrite   (one mutation per proposed write: apply it AND save its result)
+//                ├─► wait         (a tool that waits for the phone, with a timeout)
+//                └─► deliver      (speak the reply, post it to `messages`)
+//
+// Things said while a turn runs join it (`injected`): the next model call sees them.
+
+import { listMessages, saveMessages, type MessageDoc } from "@convex-dev/agent";
+import { cleanup, vWorkflowId, WorkflowManager } from "@convex-dev/workflow";
+import { vResultValidator } from "@convex-dev/workpool";
+import { v } from "convex/values";
+import { components, internal } from "./_generated/api";
+import type { Doc, Id } from "./_generated/dataModel";
+import { internalMutation, internalQuery, type MutationCtx, type QueryCtx } from "./_generated/server";
+import { STEP_TOOLS, WAIT_TOOLS, type WriteTool } from "./agent";
+import { recordTrace } from "./xray";
+
+export const workflow = new WorkflowManager(components.workflow);
+
+const MAX_GENERATIONS = 8;
+const MAX_GENERATE_ATTEMPTS = 3;
+
+type Call = { toolCallId: string; toolName: string; input: unknown };
+const vCall = v.object({ toolCallId: v.string(), toolName: v.string(), input: v.any() });
+const vState = v.union(
+  v.object({ kind: v.literal("done") }),
+  v.object({ kind: v.literal("superseded") }),
+  v.object({ kind: v.literal("needsGeneration") }),
+  v.object({ kind: v.literal("needsTools"), pending: v.array(vCall) }),
+);
+type State =
+  | { kind: "done" }
+  | { kind: "superseded" }
+  | { kind: "needsGeneration" }
+  | { kind: "needsTools"; pending: Call[] };
+
+const partsOf = (m: MessageDoc): any[] => (Array.isArray(m.message?.content) ? (m.message!.content as any[]) : []);
+
+/** This turn's messages (the prompt and everything after it with the same order), plus whether a newer user message exists. */
+async function turnMessages(ctx: QueryCtx | MutationCtx, threadId: string, promptMessageId: string, joinedIds: string[] = []) {
+  const seen: MessageDoc[] = [];
+  let order: number | undefined;
+  let cursor: string | null = null;
+  for (let page = 0; page < 10; page++) {
+    const res = await listMessages(ctx, components.agent, {
+      threadId,
+      statuses: ["success"],
+      paginationOpts: { cursor, numItems: 50 },
+    });
+    for (const m of res.page) {
+      if (m._id === promptMessageId) order = m.order;
+      seen.push(m);
+    }
+    if (order !== undefined && res.page.some((m) => m.order < order!)) break;
+    if (res.isDone) break;
+    cursor = res.continueCursor;
+  }
+  if (order === undefined) throw new Error("prompt message not found");
+  // Messages said during the turn belong to it, and so does everything after them.
+  const joined = new Set(joinedIds);
+  const firstJoinedOrder = Math.min(...seen.filter((m) => joined.has(m._id)).map((m) => m.order), Infinity);
+  const mine = seen
+    .filter((m) => m.order === order || m.order >= firstJoinedOrder)
+    .sort((a, b) => a.order - b.order || a.stepOrder - b.stepOrder);
+  const newer = seen.some((m) => m.order > order! && m.message?.role === "user" && !joined.has(m._id) && m.order > firstJoinedOrder);
+  return { mine, newer };
+}
+
+async function computeState(ctx: QueryCtx | MutationCtx, t: Doc<"turns">): Promise<State> {
+  const { mine, newer } = await turnMessages(ctx, t.threadId, t.promptMessageId, t.joinedIds);
+  const calls: Call[] = [];
+  const answered = new Set<string>();
+  for (const m of mine) {
+    for (const p of partsOf(m)) {
+      if (p.type === "tool-call" && STEP_TOOLS.has(p.toolName)) {
+        calls.push({ toolCallId: p.toolCallId, toolName: p.toolName, input: p.input ?? p.args ?? {} });
+      }
+      if (p.type === "tool-result") answered.add(p.toolCallId);
+    }
+  }
+  const pending = calls.filter((c) => !answered.has(c.toolCallId));
+  // Tools the model asked for always run, even if the user has moved on.
+  if (pending.length) return { kind: "needsTools", pending };
+  if (newer) return { kind: "superseded" };
+  // Over budget: another model call would be blocked too.
+  if (t.limited) return { kind: "done" };
+  // Something was said since the last model call started.
+  if (t.injected) return { kind: "needsGeneration" };
+  const last = mine.at(-1);
+  const final =
+    last &&
+    last.message?.role === "assistant" &&
+    !partsOf(last).some((p) => p.type === "tool-call") &&
+    last.finishReason !== "error" &&
+    last.finishReason !== "tool-calls";
+  return final ? { kind: "done" } : { kind: "needsGeneration" };
+}
+
+/** The thread message the turn's model calls and tool results attach to: the newest thing said. */
+const anchorOf = (t: Doc<"turns">) => t.joinedIds?.at(-1) ?? t.promptMessageId;
+
+async function turnOf(ctx: QueryCtx, turnId: Id<"turns">) {
+  const t = await ctx.db.get(turnId);
+  if (!t) throw new Error("turn not found");
+  return t;
+}
+
+export const state = internalQuery({
+  args: { turnId: v.id("turns") },
+  returns: vState,
+  handler: async (ctx, { turnId }) => computeState(ctx, await turnOf(ctx, turnId)),
+});
+
+/**
+ * Start of a model call: from here the call sees everything said so far, so clear `injected`.
+ * Returns which generation this is, for the model call's key.
+ */
+export const beginGeneration = internalMutation({
+  args: { turnId: v.id("turns") },
+  returns: v.union(
+    v.null(),
+    v.object({
+      userId: v.id("users"),
+      threadId: v.string(),
+      promptMessageId: v.string(),
+      generation: v.number(),
+      // When the fast path marked a start, if nothing has used the mark yet.
+      markedAt: v.union(v.null(), v.number()),
+    }),
+  ),
+  handler: async (ctx, { turnId }) => {
+    const t = await ctx.db.get(turnId);
+    if (!t) return null;
+    if (t.injected) await ctx.db.patch(turnId, { injected: false });
+    const { mine } = await turnMessages(ctx, t.threadId, t.promptMessageId, t.joinedIds);
+    const generation = mine.filter((m) => m.message?.role === "assistant").length;
+    const mark = t.markId ? await ctx.db.get(t.markId) : null;
+    const markedAt = mark?.status === "pending" ? mark.startedAt : null;
+    return { userId: t.userId, threadId: t.threadId, promptMessageId: anchorOf(t), generation, markedAt };
+  },
+});
+
+/** What each write tool does. Each returns a sentence for the model (and the transcript). */
+const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) => Promise<string>> = {
+  // Both count from the turn's start mark, if the fast path made one.
+  startStopwatch: async (ctx, t, i) => {
+    await ctx.db.patch(t._id, { timerStarted: true });
+    const fromMark = t.markId && (await ctx.runMutation(internal.training.stopwatchFromMark, { markId: t.markId, exercise: i.exercise }));
+    return fromMark || ctx.runMutation(internal.training.toolStartActivity, { userId: t.userId, exercise: i.exercise });
+  },
+  stopStopwatch: (ctx, t, i) => ctx.runMutation(internal.training.toolStopActivity, { userId: t.userId, ...i }),
+  startTimer: async (ctx, t, i) => {
+    await ctx.db.patch(t._id, { timerStarted: true });
+    const args = {
+      label: i.label,
+      durationSec: i.seconds,
+      ...(i.exercise ? { exercise: i.exercise } : {}),
+      ...(i.continues ? { continues: true } : {}),
+    };
+    const fromMark = t.markId && (await ctx.runMutation(internal.training.timerFromMark, { markId: t.markId, ...args }));
+    return fromMark || ctx.runMutation(internal.training.toolStartTimer, { userId: t.userId, ...args });
+  },
+  extendTimer: (ctx, t, i) => ctx.runMutation(internal.training.toolExtendTimer, { userId: t.userId, seconds: i.seconds }),
+  cancelTimers: (ctx, t) => ctx.runMutation(internal.training.toolCancelTimers, { userId: t.userId }),
+  logSet: (ctx, t, i) => ctx.runMutation(internal.training.toolLogSet, { userId: t.userId, ...i }),
+  repeatLastSet: (ctx, t, i) => ctx.runMutation(internal.training.toolRepeatLastSet, { userId: t.userId, ...i }),
+  undoLastSet: (ctx, t) => ctx.runMutation(internal.training.toolUndoLastSet, { userId: t.userId }),
+  startWorkout: (ctx, t, i) => ctx.runMutation(internal.training.toolStartWorkout, { userId: t.userId, ...i }),
+  endWorkout: (ctx, t, i) => ctx.runMutation(internal.training.toolEndWorkout, { userId: t.userId, ...i }),
+  addExercise: async (ctx, t, i) => {
+    await ctx.runMutation(internal.library.toolAddExercise, { userId: t.userId, ...i });
+    return `Added ${i.name} to the library.`;
+  },
+  saveRoutine: async (ctx, t, i) => {
+    await ctx.runMutation(internal.library.toolSaveRoutine, { userId: t.userId, ...i });
+    return `Saved routine ${i.name}.`;
+  },
+  logBodyWeight: (ctx, t, i) => ctx.runMutation(internal.training.toolLogBodyWeight, { userId: t.userId, ...i }),
+};
+
+async function saveToolResult(ctx: MutationCtx, t: Doc<"turns">, call: Call, output: string) {
+  // Right after the message that made the call, even if the user said more since: models
+  // need each tool result to follow its call.
+  const { mine } = await turnMessages(ctx, t.threadId, t.promptMessageId, t.joinedIds);
+  const caller = mine.find((m) => partsOf(m).some((p) => p.type === "tool-call" && p.toolCallId === call.toolCallId));
+  await saveMessages(ctx, components.agent, {
+    threadId: t.threadId,
+    promptMessageId: caller?._id ?? anchorOf(t),
+    messages: [
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, output: { type: "text", value: output } }],
+      },
+    ],
+  });
+}
+
+async function stillPending(ctx: MutationCtx, t: Doc<"turns">, toolCallId: string) {
+  const s = await computeState(ctx, t);
+  return s.kind === "needsTools" && s.pending.some((p) => p.toolCallId === toolCallId);
+}
+
+/**
+ * Apply one proposed write and save its result to the thread, in one transaction: either both
+ * happen or neither, so a write can never run twice or go unrecorded.
+ */
+export const applyWrite = internalMutation({
+  args: { turnId: v.id("turns"), call: vCall },
+  returns: v.null(),
+  handler: async (ctx, { turnId, call }) => {
+    const started = Date.now();
+    const t = await turnOf(ctx, turnId);
+    if (!(await stillPending(ctx, t, call.toolCallId))) return null;
+    const run = WRITES[call.toolName as WriteTool];
+    let output: string;
+    try {
+      output = run ? await run(ctx, t, call.input ?? {}) : `Unknown tool ${call.toolName}.`;
+    } catch (e) {
+      // Bad input (a sub-transaction, so nothing was written). Tell the model so it can fix it.
+      output = `Failed: ${e instanceof Error ? e.message.slice(0, 300) : String(e)}`;
+    }
+    await recordTrace(ctx, {
+      userId: t.userId,
+      key: turnId,
+      kind: "write",
+      label: `Write: ${call.toolName}`,
+      ms: Date.now() - started,
+      detail: { tool: call.toolName, input: call.input, output, toolCallId: call.toolCallId, exactlyOnce: "Applied and saved in one transaction, so it runs exactly once." },
+    });
+    await saveToolResult(ctx, t, call, output);
+    return null;
+  },
+});
+
+/** A wait tool's answer (or its timeout) arrived: save it as the tool's result. */
+export const saveWaitResult = internalMutation({
+  args: { turnId: v.id("turns"), call: vCall, output: v.string(), waitedMs: v.number() },
+  returns: v.null(),
+  handler: async (ctx, { turnId, call, output, waitedMs }) => {
+    const t = await turnOf(ctx, turnId);
+    if (!(await stillPending(ctx, t, call.toolCallId))) return null;
+    await saveToolResult(ctx, t, call, output);
+    await recordTrace(ctx, {
+      userId: t.userId,
+      key: turnId,
+      kind: "note",
+      label: `Wait ended: ${output.slice(0, 60)}`,
+      ms: waitedMs,
+      detail: { tool: call.toolName, toolCallId: call.toolCallId, output },
+    });
+    return null;
+  },
+});
+
+/** Has this turn already answered its newest message? */
+export const delivered = internalQuery({
+  args: { turnId: v.id("turns") },
+  returns: v.boolean(),
+  handler: async (ctx, { turnId }) => (await turnOf(ctx, turnId)).replied,
+});
+
+/** The turn's current reply target, for speech. */
+export const forDelivery = internalQuery({
+  args: { turnId: v.id("turns") },
+  returns: v.object({
+    userId: v.id("users"),
+    threadId: v.string(),
+    promptMessageId: v.string(),
+    replyTo: v.id("messages"),
+    replied: v.boolean(),
+    joinedIds: v.array(v.string()),
+  }),
+  handler: async (ctx, { turnId }) => {
+    const t = await turnOf(ctx, turnId);
+    return { userId: t.userId, threadId: t.threadId, promptMessageId: t.promptMessageId, replyTo: t.replyTo, replied: t.replied, joinedIds: t.joinedIds ?? [] };
+  },
+});
+
+/** The finished turn's spoken reply and the writes it made, for `messages`. */
+export const outcome = internalQuery({
+  args: { threadId: v.string(), promptMessageId: v.string(), joinedIds: v.optional(v.array(v.string())) },
+  returns: v.object({ text: v.string(), actions: v.array(v.string()) }),
+  handler: async (ctx, { threadId, promptMessageId, joinedIds }) => {
+    const { mine } = await turnMessages(ctx, threadId, promptMessageId, joinedIds);
+    const actions: string[] = [];
+    for (const m of mine) {
+      for (const p of partsOf(m)) {
+        if (p.type === "tool-result" && STEP_TOOLS.has(p.toolName)) {
+          const out = p.output?.value ?? p.output ?? p.result;
+          const s = typeof out === "string" ? out : JSON.stringify(out);
+          actions.push(s.length > 200 ? s.slice(0, 200) + "…" : s);
+        }
+      }
+    }
+    const last = mine.filter((m) => m.message?.role === "assistant").at(-1);
+    return { text: (last?.text ?? "").trim(), actions };
+  },
+});
+
+const vTurnArgs = { turnId: v.id("turns"), speak: v.optional(v.boolean()), localTime: v.optional(v.string()) };
+
+export const turn = workflow
+  .define({ args: vTurnArgs, returns: v.null() })
+  .handler(async (step, args): Promise<null> => {
+    const { turnId } = args;
+    let generations = 0;
+    let failures = 0;
+    for (let i = 0; i < 40; i++) {
+      const s = await step.runQuery(internal.turns.state, { turnId }, { inline: true, name: "state" });
+      if (s.kind === "superseded") return null;
+      if (s.kind === "done") {
+        // The final generation usually spoke already; this covers a crash right after it.
+        if (await step.runQuery(internal.turns.delivered, { turnId }, { inline: true, name: "delivered" })) return null;
+        await step.runAction(internal.coach.deliver, args, { retry: true, name: "deliver" });
+        continue; // Something said during delivery means another model call.
+      }
+      if (s.kind === "needsTools") {
+        for (const call of s.pending) {
+          if (WAIT_TOOLS.has(call.toolName)) {
+            // Pause until the phone answers or the wait times out (convex/device.ts).
+            const started = await step.runMutation(
+              internal.device.request,
+              { turnId, toolCallId: call.toolCallId, kind: call.toolName, workflowId: step.workflowId },
+              { inline: true, name: `wait:${call.toolName}` },
+            );
+            const answer = await step.awaitEvent({ name: `device:${call.toolCallId}`, validator: v.object({ text: v.string(), at: v.number() }) });
+            await step.runMutation(
+              internal.turns.saveWaitResult,
+              { turnId, call, output: answer.text, waitedMs: answer.at - started },
+              { inline: true, name: "wait result" },
+            );
+          } else {
+            await step.runMutation(internal.turns.applyWrite, { turnId, call }, { inline: true, name: `write:${call.toolName}` });
+          }
+        }
+        continue;
+      }
+      if (generations >= MAX_GENERATIONS) throw new Error(`turn exceeded ${MAX_GENERATIONS} generations`);
+      // Retry here, not in the step, so a retry re-reads the thread first: a write the model
+      // proposed before a crash gets applied, never proposed twice.
+      try {
+        await step.runAction(internal.agent.generate, args, { retry: false, name: "generate" });
+        generations++;
+        failures = 0;
+      } catch (e) {
+        if (++failures >= MAX_GENERATE_ATTEMPTS) throw e;
+        await step.runMutation(
+          internal.turns.noteRetry,
+          { turnId, attempt: failures + 1, error: e instanceof Error ? e.message : String(e) },
+          { inline: true, name: "retry" },
+        );
+        await step.sleep(300 * 2 ** failures, { name: "backoff" });
+      }
+    }
+    throw new Error("turn ran too long");
+  });
+
+export const noteRetry = internalMutation({
+  args: { turnId: v.id("turns"), attempt: v.number(), error: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { turnId, attempt, error }) => {
+    const t = await turnOf(ctx, turnId);
+    await recordTrace(ctx, {
+      userId: t.userId,
+      key: turnId,
+      kind: "note",
+      label: `↻ Workflow retry ${attempt} of ${MAX_GENERATE_ATTEMPTS}: re-reading the thread first`,
+      detail: { error: error.slice(0, 300), how: "The turn re-derives its state from saved messages, so nothing the model already asked for is asked for again." },
+    });
+    return null;
+  },
+});
+
+/** Runs once per turn when it ends. A failed turn still answers, so the app isn't left waiting. */
+export const finished = internalMutation({
+  args: { workflowId: vWorkflowId, result: vResultValidator, context: v.object({ turnId: v.id("turns") }) },
+  returns: v.null(),
+  handler: async (ctx, { workflowId, result, context }) => {
+    const t = await ctx.db.get(context.turnId);
+    if (t) {
+      await ctx.db.patch(t._id, { status: result.kind === "failed" ? "failed" : "done" });
+      // A mark nothing used was a false start.
+      if (t.markId) await ctx.runMutation(internal.training.dropMark, { markId: t.markId });
+      if (result.kind === "failed") {
+        console.error(JSON.stringify({ event: "turn.failed", workflowId, error: result.error }));
+        await ctx.runMutation(internal.training.saveReply, {
+          turnId: t._id,
+          text: "Sorry, I lost my train of thought. Say that again?",
+          actions: [],
+        });
+      }
+    }
+    await cleanup(ctx, components.workflow, workflowId);
+    return null;
+  },
+});
+
+/** The coach call was over budget: answer plainly and end the turn (computeState sees `limited`). */
+export const limited = internalMutation({
+  args: { turnId: v.id("turns"), text: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { turnId, text }) => {
+    await ctx.db.patch(turnId, { limited: true });
+    await ctx.runMutation(internal.training.saveReply, { turnId, text, actions: [] });
+    return null;
+  },
+});

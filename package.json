@@ -1,0 +1,38 @@
+{
+  "name": "coach",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "convex dev",
+    "web:dev": "vite web",
+    "deploy": "npx convex dev --once && npx @convex-dev/static-hosting upload --build",
+    "typecheck": "tsc -p convex --noEmit",
+    "build": "vite build web --outDir ../dist --emptyOutDir"
+  },
+  "dependencies": {
+    "@convex-dev/agent": "^0.7.9",
+    "@convex-dev/ai-budget": "^1.1.2",
+    "@convex-dev/ai-sdk-provider": "^0.3.0",
+    "@convex-dev/auth": "file:vendor/convex-dev-auth-2.0.0-beta.0.tgz",
+    "@convex-dev/static-hosting": "^0.2.1",
+    "@convex-dev/workflow": "^0.4.10",
+    "@convex-dev/workpool": "^0.4.15",
+    "@convex-marketplace/cloudflare": "github:get-convex/marketplace#dist/cloudflare",
+    "@convex-marketplace/elevenlabs": "github:get-convex/marketplace#dist/elevenlabs",
+    "@convex-marketplace/resend": "github:get-convex/marketplace#dist/resend",
+    "ai": "^7.0.166",
+    "convex": "^1.49.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@convex-dev/resend": "^0.2.10",
+    "@types/node": "^26.6.6",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.7"
+  }
+}

@@ -1,0 +1,603 @@
+import AVFoundation
+import Combine
+import Foundation
+import Speech
+import UIKit
+
+/// Shared audio session: record and play at once, through the speaker or headphones, alongside
+/// the user's music.
+enum AudioSessionConfig {
+  private static let base: AVAudioSession.CategoryOptions = [
+    .defaultToSpeaker, .allowBluetoothA2DP, .allowBluetoothHFP, .mixWithOthers,
+  ]
+  private static var applied: AVAudioSession.CategoryOptions?
+
+  /// Changing the category while something plays can cut it off, so only change it when the
+  /// options actually differ.
+  private static func apply(_ options: AVAudioSession.CategoryOptions) {
+    guard applied != options else { return }
+    let s = AVAudioSession.sharedInstance()
+    try? s.setCategory(.playAndRecord, mode: .default, options: options)
+    if applied == nil { try? s.setActive(true) }
+    applied = options
+  }
+
+  static func activate() {
+    if applied == nil { apply(base) }
+  }
+
+  /// Lower other audio (music) while the coach talks.
+  static func duck(_ on: Bool) {
+    apply(on ? base.union(.duckOthers) : base)
+  }
+}
+
+/// Listens for one utterance at a time and calls `onUtterance` after a pause in speech.
+@MainActor
+final class Listener: ObservableObject {
+  @Published var partial = ""
+  @Published var isListening = false
+  @Published var level: Float = 0
+
+  var onUtterance: ((String) -> Void)?
+  /// How long a pause ends an utterance. Longer when the words so far trail off ("and I did"),
+  /// since people catch their breath mid-sentence during a workout.
+  var silence: TimeInterval = 2.0
+  var trailingSilence: TimeInterval = 3.5
+
+  private static let trailing: Set<String> = [
+    "and", "but", "or", "so", "then", "did", "i", "my", "the", "a", "an", "of", "to", "with", "for",
+    "that", "at", "on", "in", "is", "was", "like", "um", "uh", "plus", "also", "do", "some",
+  ]
+
+  private var pauseNeeded: TimeInterval {
+    let last = partial.lowercased().split(whereSeparator: { !$0.isLetter && $0 != "'" }).last.map(String.init) ?? ""
+    return Self.trailing.contains(last) ? trailingSilence : silence
+  }
+
+  private let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US"))
+  private let engine = AVAudioEngine()
+  private var request: SFSpeechAudioBufferRecognitionRequest?
+  private var task: SFSpeechRecognitionTask?
+  private var silenceTimer: Timer?
+
+  static func requestPermissions() async -> Bool {
+    let speech = await withCheckedContinuation { c in
+      SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0 == .authorized) }
+    }
+    let mic = await AVAudioApplication.requestRecordPermission()
+    return speech && mic
+  }
+
+  func start() {
+    guard !isListening, let recognizer, recognizer.isAvailable else { return }
+    AudioSessionConfig.activate()
+    partial = ""
+    let req = SFSpeechAudioBufferRecognitionRequest()
+    req.shouldReportPartialResults = true
+    if recognizer.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
+    req.contextualStrings = [
+      "plank", "squat", "deadlift", "Romanian deadlift", "bench press", "overhead press", "RPE",
+      "kettlebell", "burpee", "superset", "AMRAP", "reps", "sets", "what's next",
+    ]
+    request = req
+
+    let input = engine.inputNode
+    let format = input.outputFormat(forBus: 0)
+    input.removeTap(onBus: 0)
+    input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+      req.append(buffer)
+      let level = Self.rms(buffer)
+      Task { @MainActor in self?.level = level }
+    }
+    engine.prepare()
+    do { try engine.start() } catch {
+      print("Audio engine failed: \(error)")
+      return
+    }
+    isListening = true
+
+    task = recognizer.recognitionTask(with: req) { [weak self] result, error in
+      Task { @MainActor in
+        // After stop() the recognizer still delivers one last result; ignore it, or the same
+        // words get sent twice.
+        guard let self, self.isListening else { return }
+        if let result {
+          self.partial = result.bestTranscription.formattedString
+          self.armSilenceTimer()
+          if result.isFinal { self.finish() }
+        } else if error != nil {
+          // Recognition ends on its own after long quiet; restart unless we were stopped.
+          if self.isListening {
+            self.stop()
+            self.start()
+          }
+        }
+      }
+    }
+  }
+
+  func stop() {
+    silenceTimer?.invalidate()
+    silenceTimer = nil
+    task?.cancel()
+    task = nil
+    request?.endAudio()
+    request = nil
+    if engine.isRunning {
+      engine.stop()
+      engine.inputNode.removeTap(onBus: 0)
+    }
+    isListening = false
+    level = 0
+  }
+
+  private func armSilenceTimer() {
+    silenceTimer?.invalidate()
+    silenceTimer = Timer.scheduledTimer(withTimeInterval: pauseNeeded, repeats: false) { [weak self] _ in
+      Task { @MainActor in self?.finish() }
+    }
+  }
+
+  private func finish() {
+    guard isListening else { return }
+    let text = partial.trimmed
+    stop()
+    partial = ""
+    if !text.isEmpty { onUtterance?(text) }
+  }
+
+  nonisolated private static func rms(_ buffer: AVAudioPCMBuffer) -> Float {
+    guard let data = buffer.floatChannelData?[0] else { return 0 }
+    let n = Int(buffer.frameLength)
+    if n == 0 { return 0 }
+    var sum: Float = 0
+    for i in 0..<n { sum += data[i] * data[i] }
+    return min(1, sqrt(sum / Float(n)) * 8)
+  }
+}
+
+/// Plays the coach's voice: the ElevenLabs clip when there is one, else the on-device voice.
+@MainActor
+final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+  @Published var isSpeaking = false
+
+  private var player: AVPlayer?
+  private var endObserver: NSObjectProtocol?
+  private let synth = AVSpeechSynthesizer()
+  private var done: (() -> Void)?
+
+  override init() {
+    super.init()
+    synth.delegate = self
+  }
+
+  func say(_ text: String, audioUrl: String?, completion: @escaping () -> Void) {
+    stop()
+    done = completion
+    isSpeaking = true
+    AudioSessionConfig.duck(true)
+    if let audioUrl, let url = URL(string: audioUrl) {
+      let item = AVPlayerItem(url: url)
+      let player = AVPlayer(playerItem: item)
+      self.player = player
+      endObserver = NotificationCenter.default.addObserver(
+        forName: .AVPlayerItemDidPlayToEndTime, object: item, queue: .main
+      ) { [weak self] _ in Task { @MainActor in self?.finished() } }
+      // If the clip fails to load, fall back to the device voice.
+      NotificationCenter.default.addObserver(
+        forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main
+      ) { [weak self] _ in Task { @MainActor in self?.speakLocally(text) } }
+      player.play()
+    } else {
+      speakLocally(text)
+    }
+  }
+
+  private func speakLocally(_ text: String) {
+    player?.pause()
+    player = nil
+    let u = AVSpeechUtterance(string: text)
+    u.voice =
+      AVSpeechSynthesisVoice.speechVoices().first(where: {
+        $0.language == "en-US" && $0.quality == .premium
+      }) ?? AVSpeechSynthesisVoice(language: "en-US")
+    u.rate = 0.52
+    synth.speak(u)
+  }
+
+  func stop() {
+    player?.pause()
+    player = nil
+    if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
+    endObserver = nil
+    if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
+    isSpeaking = false
+    done = nil
+  }
+
+  private func finished() {
+    isSpeaking = false
+    AudioSessionConfig.duck(false)
+    let d = done
+    done = nil
+    d?()
+  }
+
+  nonisolated func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) {
+    Task { @MainActor in self.finished() }
+  }
+}
+
+/// Short countdown words ("Five.", "Time!") in the coach's voice, fetched once per voice and
+/// kept in memory so they play on the exact second. Falls back to the device voice.
+@MainActor
+final class CuePlayer {
+  private var clips: [String: Data] = [:]
+  private var players: [AVAudioPlayer] = []
+  /// When each player finishes. A player scheduled for later isn't playing yet, so `isPlaying`
+  /// alone would drop it (and silence it) before its moment.
+  private var ends: [ObjectIdentifier: Date] = [:]
+
+  private func prune() {
+    let now = Date()
+    players.removeAll { p in
+      let done = !p.isPlaying && (ends[ObjectIdentifier(p)] ?? .distantPast) < now
+      if done { ends[ObjectIdentifier(p)] = nil }
+      return done
+    }
+  }
+  /// When the cue playing now finishes.
+  private(set) var busyUntil = Date.distantPast
+  private let synth = AVSpeechSynthesizer()
+  private var loading = false
+
+  func load() async {
+    guard !loading else { return }
+    loading = true
+    defer { loading = false }
+    struct Clip: Decodable { let text: String; let url: String }
+    do {
+      let list: [Clip] = try await Backend.client.action("coach:cueClips")
+      var next: [String: Data] = [:]
+      for c in list {
+        guard let url = URL(string: c.url) else { continue }
+        if let (data, _) = try? await URLSession.shared.data(from: url) { next[c.text] = data }
+      }
+      clips = next
+    } catch {
+      print("Cue clips failed: \(error)")
+    }
+  }
+
+  /// A short rising two-note beep, made in code: the timer's start tone.
+  private lazy var startTone: Data = Self.beep(notes: [880, 1320], noteSec: 0.12)
+
+  func playStartTone() {
+    AudioSessionConfig.activate()
+    prune()
+    if let p = try? AVAudioPlayer(data: startTone) {
+      p.volume = 0.8
+      p.play()
+      players.append(p)
+      busyUntil = max(busyUntil, Date().addingTimeInterval(p.duration))
+    }
+  }
+
+  /// 16-bit mono WAV of sine notes with short fades.
+  static func beep(notes: [Double], noteSec: Double, rate: Double = 44_100) -> Data {
+    var samples: [Int16] = []
+    let n = Int(noteSec * rate), fade = Int(0.01 * rate)
+    for f in notes {
+      for i in 0..<n {
+        let env = min(1, Double(min(i, n - i)) / Double(fade))
+        samples.append(Int16(sin(2 * .pi * f * Double(i) / rate) * env * 0.6 * Double(Int16.max)))
+      }
+    }
+    var d = Data()
+    func u32(_ v: UInt32) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+    func u16(_ v: UInt16) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+    let bytes = UInt32(samples.count * 2)
+    d.append(contentsOf: Array("RIFF".utf8)); u32(36 + bytes)
+    d.append(contentsOf: Array("WAVEfmt ".utf8)); u32(16); u16(1); u16(1); u32(UInt32(rate)); u32(UInt32(rate) * 2); u16(2); u16(16)
+    d.append(contentsOf: Array("data".utf8)); u32(bytes)
+    for s in samples { withUnsafeBytes(of: s.littleEndian) { d.append(contentsOf: $0) } }
+    return d
+  }
+
+  /// Play a countdown clip (or the start tone, for nil) so it's heard at `at`. Schedules on the
+  /// audio device's own clock and subtracts the output's latency (AirPods add a lot). Returns
+  /// the player so a canceled cue can be stopped, or nil if it's too late to be in sync.
+  func schedule(_ text: String?, at: Date) -> AVAudioPlayer? {
+    AudioSessionConfig.activate()
+    prune()
+    let data: Data? = text == nil ? startTone : clips[text!]
+    guard let data, let p = try? AVAudioPlayer(data: data) else { return nil }
+    p.volume = text == nil ? 0.8 : 1
+    p.prepareToPlay()
+    let delay = at.timeIntervalSinceNow - AVAudioSession.sharedInstance().outputLatency
+    guard delay > -0.03 else { return nil }
+    p.play(atTime: p.deviceCurrentTime + max(0.005, delay))
+    players.append(p)
+    let end = Date().addingTimeInterval(max(0, delay) + p.duration)
+    ends[ObjectIdentifier(p)] = end
+    busyUntil = max(busyUntil, end)
+    return p
+  }
+
+  /// Wait until no cue is playing, so the coach's voice doesn't cut one off.
+  func finishPlaying() async {
+    let left = busyUntil.timeIntervalSinceNow
+    if left > 0 { try? await Task.sleep(for: .seconds(left + 0.15)) }
+  }
+
+  func play(_ text: String) {
+    AudioSessionConfig.activate()
+    prune()
+    if let data = clips[text], let p = try? AVAudioPlayer(data: data) {
+      p.prepareToPlay()
+      p.play()
+      players.append(p)
+      busyUntil = max(busyUntil, Date().addingTimeInterval(p.duration))
+    } else {
+      busyUntil = max(busyUntil, Date().addingTimeInterval(1.5))
+      let u = AVSpeechUtterance(string: text)
+      u.rate = 0.55
+      synth.speak(u)
+    }
+  }
+}
+
+/// The conversation loop: listen → send to the coach → speak the reply → listen again.
+/// What the user says is saved by a mutation (retried if the connection drops); the coach's
+/// reply arrives through the live message list, matched by `replyTo`.
+@MainActor
+final class CoachSession: ObservableObject {
+  enum Phase { case idle, listening, thinking, speaking }
+
+  @Published var phase: Phase = .idle
+  @Published var handsFree = false
+  @Published var lastError: String?
+  @Published var messages: [ChatMessage] = []
+  @Published var useNiceVoice = UserDefaults.standard.object(forKey: "niceVoice") as? Bool ?? true {
+    didSet { UserDefaults.standard.set(useNiceVoice, forKey: "niceVoice") }
+  }
+
+  let listener = Listener()
+  let speaker = Speaker()
+  let cues = CuePlayer()
+
+  private var bag = Set<AnyCancellable>()
+  private var messagesTask: Task<Void, Never>?
+  /// The user message we're waiting on a reply to.
+  private var pending: String?
+  private var pendingTimeout: Task<Void, Never>?
+  private var spoken = Set<String>()
+  /// Coach messages nobody asked for (a timer's follow-up) newer than this are spoken.
+  private let startedAt = Date().timeIntervalSince1970 * 1000
+  /// A timer's last ten seconds: the mic is off so the countdown isn't heard as speech.
+  private var inCountdown = false
+
+  init() {
+    listener.onUtterance = { [weak self] text in self?.send(text) }
+    // Views observe the session; pass the live transcript and mic level through.
+    listener.objectWillChange
+      .sink { [weak self] _ in self?.objectWillChange.send() }
+      .store(in: &bag)
+  }
+
+  /// Watch the conversation. Call after sign-in; safe to call again.
+  func start() {
+    guard messagesTask == nil else { return }
+    messagesTask = Task { [weak self] in
+      for await value in Backend.client.live("training:recentMessages", as: [ChatMessage].self) {
+        guard let self, let value else { continue }
+        self.messages = value
+        self.checkForReply()
+      }
+      self?.messagesTask = nil
+    }
+    Task { await cues.load() }
+  }
+
+  func stopWatching() {
+    messagesTask?.cancel()
+    messagesTask = nil
+    messages = []
+  }
+
+  /// The big button: start hands-free listening, or interrupt and stop.
+  func toggle() {
+    switch phase {
+    case .idle:
+      handsFree = true
+      Task { await listen() }
+    case .listening:
+      handsFree = false
+      listener.stop()
+      phase = .idle
+    case .speaking:
+      // Tap while it talks: cut it off and listen.
+      speaker.stop()
+      Task { await listen() }
+    case .thinking:
+      handsFree = false
+    }
+  }
+
+  func listen() async {
+    guard await Listener.requestPermissions() else {
+      lastError = "Coach needs the microphone and speech recognition. Turn them on in Settings."
+      phase = .idle
+      return
+    }
+    if inCountdown {
+      phase = .idle
+      return
+    }
+    listener.start()
+    phase = listener.isListening ? .listening : .idle
+  }
+
+  func send(_ text: String) {
+    listener.stop()
+    phase = .thinking
+    lastError = nil
+    start()
+    Task {
+      do {
+        let local = ISO8601DateFormatter.string(
+          from: Date(), timeZone: .current, formatOptions: [.withInternetDateTime])
+        let id: String = try await Backend.client.mutation(
+          "conversation:say",
+          with: ["text": text, "speak": useNiceVoice, "localTime": "\(local) (\(weekday()))"])
+        pending = id
+        checkForReply()
+        // Keep listening while the coach thinks: anything said now joins the same turn.
+        if handsFree, phase == .thinking, !inCountdown, !listener.isListening { listener.start() }
+        pendingTimeout?.cancel()
+        pendingTimeout = Task { [weak self] in
+          try? await Task.sleep(for: .seconds(60))
+          guard let self, !Task.isCancelled, self.pending == id else { return }
+          self.pending = nil
+          self.lastError = "The coach is taking too long."
+          self.speak("Sorry, I lost my train of thought. Say that again?", audioUrl: nil)
+        }
+      } catch {
+        lastError = "Couldn't reach the coach. \(error.localizedDescription)"
+        speak("Sorry, I couldn't reach the coach just now.", audioUrl: nil)
+      }
+    }
+  }
+
+  private func checkForReply() {
+    // The fast path's "Starting a timer.": say it now, keep waiting for the real reply.
+    for m in messages where m.ack == true && m.at > startedAt && !spoken.contains(m._id) {
+      spoken.insert(m._id)
+      playCue(m.text)
+    }
+    // A timer workflow's follow-up: say it unless the coach is mid-conversation.
+    for m in messages where m.role != "user" && m.replyTo == nil && m.at > startedAt && !spoken.contains(m._id) {
+      spoken.insert(m._id)
+      if pending == nil, phase != .thinking, phase != .speaking {
+        speak(m.text, audioUrl: useNiceVoice ? m.audioUrl : nil)
+      }
+    }
+    guard let id = pending,
+      let reply = messages.last(where: { $0.role != "user" && $0.replyTo == id && $0.ack != true }),
+      !spoken.contains(reply._id)
+    else { return }
+    spoken.insert(reply._id)
+    pending = nil
+    pendingTimeout?.cancel()
+    speak(reply.text, audioUrl: useNiceVoice ? reply.audioUrl : nil)
+  }
+
+  /// Speak something, then go back to listening when hands-free.
+  func speak(_ text: String, audioUrl: String?) {
+    listener.stop()
+    phase = .speaking
+    Task { [weak self] in
+      guard let self else { return }
+      await self.cues.finishPlaying()
+      guard self.phase == .speaking else { return }
+      self.startSpeaking(text, audioUrl: audioUrl)
+    }
+  }
+
+  private func startSpeaking(_ text: String, audioUrl: String?) {
+    speaker.say(text, audioUrl: audioUrl) { [weak self] in
+      guard let self else { return }
+      if self.handsFree {
+        Task { await self.listen() }
+      } else {
+        self.phase = .idle
+      }
+    }
+  }
+
+  /// A short clip (ack, start tone) with the mic paused, so it isn't heard as the user talking.
+  func playCue(_ text: String? = nil) {
+    let wasListening = listener.isListening
+    if wasListening { listener.stop() }
+    if let text { cues.play(text) } else { cues.playStartTone() }
+    guard wasListening else { return }
+    Task { [weak self] in
+      guard let self else { return }
+      await self.cues.finishPlaying()
+      guard self.handsFree, !self.inCountdown, !self.listener.isListening else { return }
+      if self.phase == .thinking { self.listener.start() } else if self.phase == .listening { await self.listen() }
+    }
+  }
+
+  // MARK: Countdown
+
+  /// Whether a countdown number should sound now. Numbers give way to the coach talking; the
+  /// start tone and the end never do.
+  var allowsCountdownNumbers: Bool { phase != .speaking }
+
+  /// A scheduled countdown sound is about to play: do what the immediate versions do around it
+  /// (mic off so the clip isn't transcribed, back on after), minus playing it.
+  func cueMoment(kind: String, text: String) {
+    switch kind {
+    case "start":
+      let wasListening = listener.isListening
+      if wasListening { listener.stop() }
+      guard wasListening else { return }
+      Task { [weak self] in
+        guard let self else { return }
+        await self.cues.finishPlaying()
+        guard self.handsFree, !self.inCountdown, !self.listener.isListening else { return }
+        if self.phase == .thinking { self.listener.start() } else if self.phase == .listening { await self.listen() }
+      }
+    case "end":
+      UINotificationFeedbackGenerator().notificationOccurred(.success)
+      inCountdown = false
+      Task { [weak self] in
+        guard let self else { return }
+        await self.cues.finishPlaying()
+        try? await Task.sleep(for: .seconds(0.3))
+        guard self.handsFree, self.phase == .idle else { return }
+        await self.listen()
+      }
+    default:
+      if text == "Ten seconds." || text == "Five." { countdownBegan() }
+    }
+  }
+
+  /// A timer entered its last ten seconds: mic off so the cues aren't transcribed.
+  func countdownBegan() {
+    inCountdown = true
+    if phase == .listening {
+      listener.stop()
+      phase = .idle
+    }
+  }
+
+  /// One countdown word. Numbers are skipped while the coach is talking; the end cue never is.
+  func cue(_ text: String, final: Bool) {
+    if final || phase != .speaking { cues.play(text) }
+    if final {
+      UINotificationFeedbackGenerator().notificationOccurred(.success)
+      inCountdown = false
+      // Listen again once the end cue has finished (starting the mic mid-clip cuts it off).
+      Task { [weak self] in
+        guard let self else { return }
+        await self.cues.finishPlaying()
+        try? await Task.sleep(for: .seconds(0.3))
+        guard self.handsFree, self.phase == .idle else { return }
+        await self.listen()
+      }
+    }
+  }
+
+  func voiceChanged() {
+    Task { await cues.load() }
+  }
+
+  private func weekday() -> String {
+    let f = DateFormatter()
+    f.dateFormat = "EEEE"
+    return f.string(from: Date())
+  }
+}

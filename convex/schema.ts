@@ -1,0 +1,262 @@
+import { defineSchema, defineTable } from "convex/server";
+import { v } from "convex/values";
+
+export const vMeasure = v.union(v.literal("reps"), v.literal("time"), v.literal("distance"));
+
+/** One prescribed exercise in a routine. */
+export const vRoutineItem = v.object({
+  exercise: v.string(),
+  sets: v.optional(v.number()),
+  reps: v.optional(v.number()),
+  weight: v.optional(v.number()),
+  weightUnit: v.optional(v.string()),
+  durationSec: v.optional(v.number()),
+  distance: v.optional(v.number()),
+  distanceUnit: v.optional(v.string()),
+  restSec: v.optional(v.number()),
+  notes: v.optional(v.string()),
+});
+
+/** The measurements of one set. Every field is optional: log what was said. */
+export const setFields = {
+  exercise: v.string(),
+  reps: v.optional(v.number()),
+  weight: v.optional(v.number()),
+  weightUnit: v.optional(v.string()),
+  durationSec: v.optional(v.number()),
+  distance: v.optional(v.number()),
+  distanceUnit: v.optional(v.string()),
+  rpe: v.optional(v.number()),
+  side: v.optional(v.string()),
+  notes: v.optional(v.string()),
+};
+
+export default defineSchema({
+  users: defineTable({
+    email: v.optional(v.string()),
+    emailVerified: v.optional(v.boolean()),
+    weightUnit: v.optional(v.union(v.literal("lb"), v.literal("kg"))),
+    // ElevenLabs voice for the coach.
+    voiceId: v.optional(v.string()),
+    // The coach's agent thread (@convex-dev/agent): the model's view of the conversation.
+    threadId: v.optional(v.string()),
+    // Showcase: crash each turn once, right after the model answers (convex/modelCalls.ts).
+    chaos: v.optional(v.boolean()),
+    // A demo account from "Try it without an account": smaller budget, no email until they add one.
+    demo: v.optional(v.boolean()),
+  })
+    .index("by_email", ["email"])
+    .index("by_demo", ["demo"]),
+
+  // One coach turn: what the user said (plus anything said while it ran) and everything the
+  // coach did about it, driven by a workflow (convex/turns.ts).
+  turns: defineTable({
+    userId: v.id("users"),
+    threadId: v.string(),
+    promptMessageId: v.string(),
+    workflowId: v.optional(v.string()),
+    // The first user message, and the newest one (what the reply answers).
+    firstMessageId: v.id("messages"),
+    replyTo: v.id("messages"),
+    status: v.union(v.literal("running"), v.literal("done"), v.literal("failed")),
+    replied: v.boolean(),
+    // Something was said while the turn ran; the next model call must see it.
+    injected: v.optional(v.boolean()),
+    // Agent thread messages said during the turn that belong to it.
+    joinedIds: v.optional(v.array(v.string())),
+    // The moment the fast path marked ("OK, starting"): a pending timer row (convex/fast.ts).
+    markId: v.optional(v.id("timers")),
+    // The coach call was over the user's AI budget: the turn ends with a plain answer.
+    limited: v.optional(v.boolean()),
+    timerStarted: v.optional(v.boolean()),
+    // Chaos already crashed this turn once.
+    crashed: v.optional(v.boolean()),
+    startedAt: v.number(),
+  }).index("by_user_status", ["userId", "status"]),
+
+  // Keyed model calls (the proposal's generateOnce): a retried call with the same key gets
+  // the saved answer back instead of calling, and paying for, the model again.
+  modelCalls: defineTable({
+    key: v.string(),
+    result: v.string(),
+    model: v.string(),
+    ms: v.number(),
+    at: v.number(),
+  }).index("by_key", ["key"]),
+
+  // A tool that waits for the phone (heart rate from Apple Health), with a timeout.
+  deviceRequests: defineTable({
+    userId: v.id("users"),
+    turnId: v.id("turns"),
+    workflowId: v.string(),
+    toolCallId: v.string(),
+    kind: v.string(),
+    status: v.union(v.literal("waiting"), v.literal("answered"), v.literal("timedOut")),
+    answer: v.optional(v.string()),
+    at: v.number(),
+    expiresAt: v.number(),
+  })
+    .index("by_user_status", ["userId", "status"])
+    .index("by_toolCall", ["toolCallId"]),
+
+  // APNs device tokens (convex/push.ts).
+  pushTokens: defineTable({
+    userId: v.id("users"),
+    token: v.string(),
+    env: v.union(v.literal("sandbox"), v.literal("production")),
+    bundleId: v.string(),
+  })
+    .index("by_token", ["token"])
+    .index("by_user", ["userId"]),
+  apnsAuth: defineTable({ jwt: v.string(), issuedAt: v.number() }),
+
+  // 6-digit sign-in codes. A correct code turns into a one-time ticket.
+  emailCodes: defineTable({
+    email: v.string(),
+    codeHash: v.string(),
+    expiresAt: v.number(),
+    attempts: v.number(),
+    ticketHash: v.optional(v.string()),
+    used: v.optional(v.boolean()),
+  }).index("by_email", ["email"]),
+
+  // The exercise library. Built-ins have no userId; users can add their own.
+  exercises: defineTable({
+    userId: v.optional(v.id("users")),
+    name: v.string(),
+    aliases: v.array(v.string()),
+    category: v.string(),
+    measure: vMeasure,
+    equipment: v.optional(v.string()),
+    muscles: v.array(v.string()),
+    howTo: v.string(),
+    cues: v.array(v.string()),
+  }).index("by_user_name", ["userId", "name"]),
+
+  routines: defineTable({
+    userId: v.id("users"),
+    name: v.string(),
+    focus: v.optional(v.string()),
+    notes: v.optional(v.string()),
+    items: v.array(vRoutineItem),
+  }).index("by_user_name", ["userId", "name"]),
+
+  // A workout session, from "let's go" to "I'm done".
+  workouts: defineTable({
+    userId: v.id("users"),
+    startedAt: v.number(),
+    endedAt: v.optional(v.number()),
+    title: v.optional(v.string()),
+    focus: v.optional(v.string()),
+    routineId: v.optional(v.id("routines")),
+    summary: v.optional(v.string()),
+    // Set once the app has saved the workout to Apple Health.
+    healthKitId: v.optional(v.string()),
+  }).index("by_user_started", ["userId", "startedAt"]),
+
+  // One row per set.
+  sets: defineTable({
+    userId: v.id("users"),
+    workoutId: v.id("workouts"),
+    at: v.number(),
+    ...setFields,
+  })
+    .index("by_user_at", ["userId", "at"])
+    .index("by_workout", ["workoutId", "at"])
+    .index("by_user_exercise", ["userId", "exercise", "at"]),
+
+  // Open-ended stopwatches: "I'm starting my plank" ... "done".
+  activities: defineTable({
+    userId: v.id("users"),
+    exercise: v.string(),
+    startedAt: v.number(),
+    endedAt: v.optional(v.number()),
+    // When the watchdog (convex/watchdog.ts) should stop it as a missed "done", while it runs.
+    watchAt: v.optional(v.number()),
+    // Stopped by the watchdog: nothing was logged.
+    abandoned: v.optional(v.boolean()),
+  })
+    .index("by_user_ended", ["userId", "endedAt"])
+    .index("by_watchAt", ["watchAt"]),
+
+  // Countdowns: "give me 90 seconds".
+  timers: defineTable({
+    userId: v.id("users"),
+    label: v.string(),
+    // Set when the countdown times an exercise (a plank): it logs a set when it ends.
+    exercise: v.optional(v.string()),
+    durationSec: v.number(),
+    startedAt: v.number(),
+    endsAt: v.number(),
+    // "pending": a moment marked by the fast path, waiting for the coach to give it a length.
+    status: v.union(v.literal("pending"), v.literal("running"), v.literal("done"), v.literal("cancelled")),
+    // More time on the hold that just ended: its time is added to that set.
+    continues: v.optional(v.boolean()),
+    // The workflow that drives this countdown (convex/timerFlow.ts).
+    workflowId: v.optional(v.string()),
+  }).index("by_user_status", ["userId", "status"]),
+
+  // X-ray (convex/xray.ts): what each step of a turn saw and did. `key` is the user message a
+  // reply answers, or the coach message itself for a timer follow-up.
+  traces: defineTable({
+    userId: v.id("users"),
+    key: v.string(),
+    kind: v.union(v.literal("model"), v.literal("write"), v.literal("speech"), v.literal("note")),
+    label: v.string(),
+    ms: v.optional(v.number()),
+    detail: v.string(),
+    at: v.number(),
+  }).index("by_key", ["key"]),
+
+  // What a timer's workflow will do and when: cues, the end, the coach's follow-up.
+  timerEvents: defineTable({
+    userId: v.id("users"),
+    timerId: v.id("timers"),
+    kind: v.union(v.literal("start"), v.literal("cue"), v.literal("end"), v.literal("followUp")),
+    text: v.string(),
+    at: v.number(),
+    status: v.union(v.literal("scheduled"), v.literal("fired"), v.literal("canceled")),
+    firedAt: v.optional(v.number()),
+    // The end: what it logged. The follow-up: what the coach said.
+    detail: v.optional(v.string()),
+  })
+    .index("by_timer", ["timerId"])
+    .index("by_user_at", ["userId", "at"]),
+
+  bodyWeights: defineTable({
+    userId: v.id("users"),
+    weight: v.number(),
+    unit: v.union(v.literal("lb"), v.literal("kg")),
+    at: v.number(),
+    source: v.union(v.literal("app"), v.literal("health")),
+    // The Apple Health sample this row came from or was written to.
+    healthKitId: v.optional(v.string()),
+  })
+    .index("by_user_at", ["userId", "at"])
+    .index("by_user_health", ["userId", "healthKitId"]),
+
+  // Countdown words ("five", "four"...) spoken in each voice, made once and reused.
+  cueClips: defineTable({
+    voiceId: v.string(),
+    text: v.string(),
+    storageId: v.id("_storage"),
+  }).index("by_voice_text", ["voiceId", "text"]),
+
+  messages: defineTable({
+    userId: v.id("users"),
+    role: v.union(v.literal("user"), v.literal("coach")),
+    text: v.string(),
+    // What the coach's tools did on this turn, so later turns know it really happened.
+    actions: v.optional(v.array(v.string())),
+    // A coach reply points at the user message it answers; the app waits for it.
+    replyTo: v.optional(v.id("messages")),
+    audioUrl: v.optional(v.string()),
+    // A user message's turn (for the X-ray).
+    turnId: v.optional(v.id("turns")),
+    // A quick acknowledgement ("Starting a timer.") spoken before the real reply.
+    ack: v.optional(v.boolean()),
+    at: v.number(),
+  })
+    .index("by_user_at", ["userId", "at"])
+    .index("by_replyTo", ["replyTo"]),
+});

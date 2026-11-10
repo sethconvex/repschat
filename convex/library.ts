@@ -1,0 +1,180 @@
+// The exercise library and saved routines.
+
+import { v } from "convex/values";
+import { internalMutation, internalQuery, mutation, query, QueryCtx } from "./_generated/server";
+import { Doc, Id } from "./_generated/dataModel";
+import { CATALOG } from "./catalog";
+import { vMeasure, vRoutineItem } from "./schema";
+import { requireUserId } from "./users";
+
+/** Built-ins plus the user's own exercises. */
+export async function allExercises(ctx: QueryCtx, userId: Id<"users">) {
+  const builtIn = await ctx.db
+    .query("exercises")
+    .withIndex("by_user_name", (q) => q.eq("userId", undefined))
+    .collect();
+  const mine = await ctx.db
+    .query("exercises")
+    .withIndex("by_user_name", (q) => q.eq("userId", userId))
+    .collect();
+  // A user's exercise with a built-in's name replaces it.
+  const names = new Set(mine.map((e) => e.name.toLowerCase()));
+  return [...mine, ...builtIn.filter((e) => !names.has(e.name.toLowerCase()))];
+}
+
+const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+export function matchExercise(list: Doc<"exercises">[], name: string) {
+  const n = norm(name);
+  const all = (e: Doc<"exercises">) => [e.name, ...e.aliases].map(norm);
+  return (
+    list.find((e) => all(e).includes(n)) ??
+    list.find((e) => all(e).some((a) => a.startsWith(n) || n.startsWith(a))) ??
+    list.find((e) => all(e).some((a) => a.includes(n) || n.includes(a))) ??
+    null
+  );
+}
+
+export function describeExercise(e: Doc<"exercises">) {
+  return `${e.name} (${e.category}, measured in ${e.measure}${e.equipment ? `, needs ${e.equipment}` : ""}; works ${e.muscles.join(", ")}). How: ${e.howTo} Cues: ${e.cues.join("; ")}.`;
+}
+
+// ---------- seeding ----------
+
+/** Load or refresh the built-in catalog. Safe to re-run. */
+export const seed = internalMutation({
+  args: {},
+  handler: async (ctx) => {
+    let added = 0;
+    for (const item of CATALOG) {
+      const existing = await ctx.db
+        .query("exercises")
+        .withIndex("by_user_name", (q) => q.eq("userId", undefined).eq("name", item.name))
+        .unique();
+      const doc = { ...item, aliases: item.aliases ?? [] };
+      if (existing) await ctx.db.replace(existing._id, doc);
+      else {
+        await ctx.db.insert("exercises", doc);
+        added++;
+      }
+    }
+    return { added, total: CATALOG.length };
+  },
+});
+
+// ---------- app API ----------
+
+export const exercises = query({
+  args: {},
+  handler: async (ctx) => {
+    const userId = await requireUserId(ctx);
+    const list = await allExercises(ctx, userId);
+    return list.sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
+  },
+});
+
+export const routines = query({
+  args: {},
+  handler: async (ctx) => {
+    const userId = await requireUserId(ctx);
+    return await ctx.db
+      .query("routines")
+      .withIndex("by_user_name", (q) => q.eq("userId", userId))
+      .collect();
+  },
+});
+
+export const deleteRoutine = mutation({
+  args: { routineId: v.id("routines") },
+  handler: async (ctx, { routineId }) => {
+    const userId = await requireUserId(ctx);
+    const r = await ctx.db.get(routineId);
+    if (!r || r.userId !== userId) throw new Error("Not found");
+    await ctx.db.delete(routineId);
+  },
+});
+
+// ---------- coach tools ----------
+
+export const toolHowTo = internalQuery({
+  args: { userId: v.id("users"), exercise: v.string() },
+  handler: async (ctx, { userId, exercise }) => {
+    const found = matchExercise(await allExercises(ctx, userId), exercise);
+    return found ? describeExercise(found) : null;
+  },
+});
+
+export const toolFindExercises = internalQuery({
+  args: { userId: v.id("users"), category: v.optional(v.string()), equipment: v.optional(v.string()) },
+  handler: async (ctx, { userId, category, equipment }) => {
+    let list = await allExercises(ctx, userId);
+    if (category) {
+      const c = category.toLowerCase();
+      list = list.filter(
+        (e) => e.category.includes(c) || e.muscles.some((m) => m.includes(c) || c.includes(m)),
+      );
+    }
+    if (equipment) {
+      const eq = equipment.toLowerCase();
+      list = list.filter((e) => !e.equipment || e.equipment.toLowerCase().includes(eq));
+    }
+    return list.map((e) => `${e.name} [${e.category}, ${e.measure}${e.equipment ? `, ${e.equipment}` : ""}]`).join("\n");
+  },
+});
+
+export const toolAddExercise = internalMutation({
+  args: {
+    userId: v.id("users"),
+    name: v.string(),
+    category: v.string(),
+    measure: vMeasure,
+    equipment: v.optional(v.string()),
+    muscles: v.array(v.string()),
+    howTo: v.string(),
+    cues: v.array(v.string()),
+  },
+  handler: async (ctx, { userId, ...fields }) => {
+    const existing = await ctx.db
+      .query("exercises")
+      .withIndex("by_user_name", (q) => q.eq("userId", userId).eq("name", fields.name))
+      .unique();
+    const doc = { ...fields, userId, aliases: [] };
+    if (existing) await ctx.db.replace(existing._id, doc);
+    else await ctx.db.insert("exercises", doc);
+  },
+});
+
+export const toolSaveRoutine = internalMutation({
+  args: {
+    userId: v.id("users"),
+    name: v.string(),
+    focus: v.optional(v.string()),
+    notes: v.optional(v.string()),
+    items: v.array(vRoutineItem),
+  },
+  handler: async (ctx, { userId, ...fields }) => {
+    const existing = await ctx.db
+      .query("routines")
+      .withIndex("by_user_name", (q) => q.eq("userId", userId).eq("name", fields.name))
+      .unique();
+    if (existing) {
+      await ctx.db.replace(existing._id, { ...fields, userId });
+      return existing._id;
+    }
+    return await ctx.db.insert("routines", { ...fields, userId });
+  },
+});
+
+export function describeRoutine(r: Doc<"routines">) {
+  const items = r.items.map((i) => {
+    const bits = [i.exercise];
+    if (i.sets) bits.push(`${i.sets} sets`);
+    if (i.reps) bits.push(`${i.reps} reps`);
+    if (i.weight) bits.push(`${i.weight}${i.weightUnit ?? ""}`);
+    if (i.durationSec) bits.push(`${i.durationSec}s`);
+    if (i.distance) bits.push(`${i.distance}${i.distanceUnit ?? ""}`);
+    if (i.restSec) bits.push(`rest ${i.restSec}s`);
+    return bits.join(" ");
+  });
+  return `${r.name}${r.focus ? ` (${r.focus})` : ""}: ${items.join("; ")}`;
+}
