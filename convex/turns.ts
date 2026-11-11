@@ -11,7 +11,7 @@
 //
 // Things said while a turn runs join it (`injected`): the next model call sees them.
 
-import { VOICES } from "./voices";
+import { LIMIT_AGAIN, LIMIT_REPLY, VOICES } from "./voices";
 import { listMessages, saveMessages, type MessageDoc } from "@convex-dev/agent";
 import { cleanup, vWorkflowId, WorkflowManager } from "@convex-dev/workflow";
 import { vResultValidator } from "@convex-dev/workpool";
@@ -22,7 +22,12 @@ import { internalMutation, internalQuery, type MutationCtx, type QueryCtx } from
 import { STEP_TOOLS, WAIT_TOOLS, type WriteTool } from "./agent";
 import { recordTrace } from "./xray";
 
-export const workflow = new WorkflowManager(components.workflow);
+// One workflow component runs coach turns and timers (timerFlow.ts) through one shared queue.
+// Its default of 10 steps at a time capped the whole app at a few turns a second: a load test
+// with 100 users all talking at once waited 18s for a reply (convex/loadtest.ts). Both
+// managers must pass the same value, since the queue keeps whichever it saw last.
+export const WORKPOOL = { maxParallelism: 100 };
+export const workflow = new WorkflowManager(components.workflow, { workpoolOptions: WORKPOOL });
 
 const MAX_GENERATIONS = 8;
 const MAX_GENERATE_ATTEMPTS = 3;
@@ -426,10 +431,20 @@ export const finished = internalMutation({
 export const limited = internalMutation({
   args: { turnId: v.id("turns"), text: v.string() },
   returns: v.null(),
-  handler: async (ctx, { turnId, text }) => {
+  handler: async (ctx, { turnId, text: first }) => {
+    let text = first;
     await ctx.db.patch(turnId, { limited: true });
-    // Fixed lines (the limit reply is one) are recorded once per voice in cueClips: use the real voice.
     const t = await ctx.db.get(turnId);
+    // Said once; after that, the short version.
+    if (t) {
+      const said = await ctx.db
+        .query("messages")
+        .withIndex("by_user_at", (q) => q.eq("userId", t.userId).gte("at", Date.now() - 6 * 3600_000))
+        .filter((q) => q.or(q.eq(q.field("text"), LIMIT_REPLY), q.eq(q.field("text"), LIMIT_AGAIN)))
+        .first();
+      if (said) text = LIMIT_AGAIN;
+    }
+    // Fixed lines (the limit reply is one) are recorded once per voice in cueClips: use the real voice.
     const voiceId = (t && (await ctx.db.get(t.userId))?.voiceId) ?? VOICES[0].id;
     const clip = await ctx.db
       .query("cueClips")

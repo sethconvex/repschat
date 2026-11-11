@@ -7,6 +7,7 @@ import { internal } from "./_generated/api";
 import { action, internalAction, type ActionCtx } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
 import { CUES, VOICES } from "./voices";
+import { meterCost, SPEECH_NANOS_PER_CHAR } from "./budget";
 
 const DEFAULT_VOICE = VOICES[0].id;
 
@@ -14,13 +15,15 @@ const DEFAULT_VOICE = VOICES[0].id;
  * Speak `text` with ElevenLabs through the Convex AI Gateway (billed to the team, no key),
  * store the clip, and return its URL. Null on failure: the app uses the iPhone voice instead.
  */
-export async function speakText(ctx: ActionCtx, text: string, voiceId: string | null): Promise<string | null> {
+export async function speakText(ctx: ActionCtx, text: string, voiceId: string | null, userId: Id<"users">): Promise<string | null> {
+  const model = process.env.COACH_TTS_MODEL ?? "elevenlabs/eleven-flash-v2.5";
   try {
-    const { audio } = await generateSpeech({
-      model: convexGateway.speechModel(process.env.COACH_TTS_MODEL ?? "elevenlabs/eleven-multilingual-v2"),
-      text,
-      voice: voiceId ?? DEFAULT_VOICE,
-    });
+    // Charged to the user like a model call; over their cap this throws and they get the device voice.
+    const { audio } = await meterCost(
+      ctx,
+      { userId, model, action: "speech", what: text, costNanos: text.length * SPEECH_NANOS_PER_CHAR },
+      () => generateSpeech({ model: convexGateway.speechModel(model), text, voice: voiceId ?? DEFAULT_VOICE }),
+    );
     const id = await ctx.storage.store(new Blob([audio.uint8Array as BlobPart], { type: audio.mediaType ?? "audio/mpeg" }));
     return await ctx.storage.getUrl(id);
   } catch (e) {
@@ -41,7 +44,7 @@ export async function speakReply(ctx: ActionCtx, a: { turnId: Id<"turns">; speak
   const spoken = text || "Done.";
   const voice = await ctx.runQuery(internal.users.voiceOf, { userId: t.userId });
   const t1 = Date.now();
-  const audioUrl = a.speak === false ? null : await speakText(ctx, spoken, voice);
+  const audioUrl = a.speak === false ? null : await speakText(ctx, spoken, voice, t.userId);
   const ttsMs = Date.now() - t1;
   const saved = await ctx.runMutation(internal.training.saveReply, {
     turnId: a.turnId,
@@ -88,17 +91,20 @@ export const modelCheck = internalAction({
 
 /** Try a gateway speech model: `npx convex run coach:ttsCheck '{"model":"...","voice":"..."}'`. */
 export const ttsCheck = internalAction({
-  args: { model: v.string(), voice: v.optional(v.string()), text: v.optional(v.string()) },
+  args: { model: v.string(), voice: v.optional(v.string()), text: v.optional(v.string()), pcm: v.optional(v.boolean()) },
   returns: v.string(),
-  handler: async (ctx, { model, voice, text }): Promise<string> => {
+  handler: async (ctx, { model, voice, text, pcm }): Promise<string> => {
     const started = Date.now();
     try {
       const { audio } = await generateSpeech({
         model: convexGateway.speechModel(model),
         text: text ?? "Nice work. Rest for ninety seconds, then we'll hit the next set.",
         ...(voice ? { voice } : {}),
+        ...(pcm ? { outputFormat: "pcm" } : {}),
       });
-      const blob = new Blob([audio.uint8Array as BlobPart], { type: audio.mediaType ?? "audio/mpeg" });
+      // Raw 24kHz 16-bit mono PCM (Gemini) gets a WAV header so a browser can play it.
+      const bytes = pcm ? wav(audio.uint8Array) : audio.uint8Array;
+      const blob = new Blob([bytes as BlobPart], { type: pcm ? "audio/wav" : (audio.mediaType ?? "audio/mpeg") });
       const id = await ctx.storage.store(blob);
       return `ok ${Date.now() - started}ms ${audio.mediaType} ${await ctx.storage.getUrl(id)}`;
     } catch (e) {
@@ -190,4 +196,49 @@ export const checkCues = internalAction({
   args: { voiceId: v.string() },
   returns: v.array(v.object({ text: v.string(), url: v.string() })),
   handler: async (ctx, { voiceId }) => await cuesFor(ctx, voiceId, true),
+});
+
+/** What the gateway offers, filtered: `npx convex run coach:gatewayModels '{"match":"tts"}'`. */
+export const gatewayModels = internalAction({
+  args: { match: v.optional(v.string()) },
+  returns: v.any(),
+  handler: async (_ctx, { match }) => {
+    const { getServiceToken } = await import("convex/server");
+    const token = await (getServiceToken as any)("ai-gateway");
+    const r = await fetch("https://ai-gateway.convex.dev/v1/models", { headers: { Authorization: `Bearer ${token}` } });
+    const body = await r.json();
+    const ids: any[] = (body.data ?? body.models ?? body) as any[];
+    if (match?.startsWith("=")) return ids.filter((m: any) => m.id === match.slice(1));
+    return ids
+      .map((m: any) => (typeof m === "string" ? m : `${m.id}${m.type ? ` [${m.type}]` : ""}`))
+      .filter((id: string) => !match || new RegExp(match, "i").test(id));
+  },
+});
+
+function wav(pcm: Uint8Array, rate = 24000) {
+  const h = new DataView(new ArrayBuffer(44));
+  const str = (o: number, t: string) => [...t].forEach((c, i) => h.setUint8(o + i, c.charCodeAt(0)));
+  str(0, "RIFF"); h.setUint32(4, 36 + pcm.length, true); str(8, "WAVE"); str(12, "fmt ");
+  h.setUint32(16, 16, true); h.setUint16(20, 1, true); h.setUint16(22, 1, true); h.setUint32(24, rate, true);
+  h.setUint32(28, rate * 2, true); h.setUint16(32, 2, true); h.setUint16(34, 16, true); str(36, "data"); h.setUint32(40, pcm.length, true);
+  const out = new Uint8Array(44 + pcm.length);
+  out.set(new Uint8Array(h.buffer), 0);
+  out.set(pcm, 44);
+  return out;
+}
+
+/** Try a gateway transcription model on a clip: `npx convex run coach:sttCheck '{"model":"...","url":"..."}'`. */
+export const sttCheck = internalAction({
+  args: { model: v.string(), url: v.optional(v.string()), b64: v.optional(v.string()) },
+  returns: v.string(),
+  handler: async (_ctx, { model, url, b64 }): Promise<string> => {
+    const audio = b64 ? Uint8Array.from(atob(b64), (c) => c.charCodeAt(0)) : new Uint8Array(await (await fetch(url!)).arrayBuffer());
+    const started = Date.now();
+    try {
+      const r = await transcribe({ model: convexGateway.transcriptionModel(model), audio });
+      return `ok ${Date.now() - started}ms ${JSON.stringify(r.text)}`;
+    } catch (e) {
+      return `failed ${Date.now() - started}ms: ${e instanceof Error ? e.message.slice(0, 200) : String(e)}`;
+    }
+  },
 });

@@ -22,7 +22,10 @@ export const list = query({
 export const LIMIT_REPLY =
   "You've hit today's coaching limit, so I can't think this one through. Your timers and logged sets still work, and it resets tomorrow.";
 
-export const CUES = [LIMIT_REPLY, "Ten seconds.", "Five.", "Four.", "Three.", "Two.", "One.", "Time!", "Rest's over. Let's go.", "Starting.", "Switch sides."] as const;
+/** The limit reply again, shorter, so nobody hears the whole speech twice in a row. */
+export const LIMIT_AGAIN = "Still over today's limit. Your timers and sets still work.";
+
+export const CUES = [LIMIT_REPLY, LIMIT_AGAIN, "Ten seconds.", "Five.", "Four.", "Three.", "Two.", "One.", "Time!", "Rest's over. Let's go.", "Starting.", "Switch sides."] as const;
 
 export const cachedCue = internalQuery({
   args: { voiceId: v.string(), text: v.string() },

@@ -31,6 +31,7 @@ How to act:
 - History questions ("what did I bench last week", "how's my plank going"): getHistory or getBests, and answer with the actual numbers.
 - "I weigh 182": logBodyWeight.
 - "I'm done for today": endWorkout with a short title and one-line summary, then recap the session in a sentence.
+- Set counts and rep totals: say them only as "Done so far" in the current state gives them. Never count sets from the conversation, which repeats them.
 - The current state below is the truth. Trust the tool calls and results in earlier turns. Never apologize for or "correct" earlier turns unless the user says something was wrong.
 - Be encouraging but brief and real. You're not a doctor: for sharp pain, tell them to stop and get it checked.`;
 

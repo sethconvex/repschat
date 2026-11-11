@@ -15,7 +15,7 @@ import { recordTrace } from "./xray";
 
 const vSay = { text: v.string(), speak: v.optional(v.boolean()), localTime: v.optional(v.string()) };
 
-async function sayFor(
+export async function sayFor(
   ctx: MutationCtx,
   userId: Id<"users">,
   { text, speak, localTime }: { text: string; speak?: boolean; localTime?: string },

@@ -41,7 +41,7 @@ export const announce = internalAction({
   returns: v.null(),
   handler: async (ctx, { userId, text }) => {
     const voiceId = await ctx.runQuery(internal.users.voiceOf, { userId });
-    const audioUrl = await speakText(ctx, text, voiceId);
+    const audioUrl = await speakText(ctx, text, voiceId, userId);
     await ctx.runMutation(internal.watchdog.post, { userId, text, ...(audioUrl ? { audioUrl } : {}) });
     await ctx.runAction(internal.pushSend.toUser, { userId, title: "Coach", body: text, thread: "watchdog" });
     return null;

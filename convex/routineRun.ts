@@ -190,7 +190,7 @@ export const runInfo = internalQuery({
     const run = await ctx.db.get(runId);
     if (!run) return null;
     const user = await ctx.db.get(run.userId);
-    return { lines: run.lines, voiceId: user?.voiceId ?? null };
+    return { lines: run.lines, voiceId: user?.voiceId ?? null, userId: run.userId };
   },
 });
 
@@ -199,9 +199,10 @@ export const prepare = internalAction({
   args: { runId: v.id("routineRuns") },
   returns: v.null(),
   handler: async (ctx, { runId }) => {
-    const info = await ctx.runQuery(internal.routineRun.runInfo, { runId });
+    const info: { lines: Array<{ key: string; text: string }>; voiceId: string | null; userId: Id<"users"> } | null =
+      await ctx.runQuery(internal.routineRun.runInfo, { runId });
     if (!info) return null;
-    const urls = await Promise.all(info.lines.map((l) => speakText(ctx, l.text, info.voiceId)));
+    const urls = await Promise.all(info.lines.map((l) => speakText(ctx, l.text, info.voiceId, info.userId)));
     await ctx.runMutation(internal.routineRun.begin, {
       runId,
       lines: info.lines.map((l, i) => ({ key: l.key, text: l.text, ...(urls[i] ? { url: urls[i]! } : {}) })),

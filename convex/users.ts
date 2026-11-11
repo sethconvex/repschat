@@ -1,7 +1,7 @@
 import { getAuthUserId } from "@convex-dev/auth/server";
 import { v } from "convex/values";
 import { internalMutation, internalQuery, query, QueryCtx } from "./_generated/server";
-import { setUserLimits } from "./budget";
+import { ai, setUserLimits, TURN_NANOS } from "./budget";
 
 // A passkey sign-up makes a bare user; claimEmail then sets its address.
 export const createUser = internalMutation({
@@ -72,15 +72,26 @@ export const me = query({
       voiceId: v.union(v.string(), v.null()),
       chaos: v.boolean(),
       demo: v.boolean(),
+      // A demo account with less than a coach turn's worth of today's credit left.
+      outOfCredit: v.boolean(),
     }),
   ),
   handler: async (ctx) => {
     const userId = await getAuthUserId(ctx);
     if (userId === null) return null;
     const user = await ctx.db.get(userId);
-    return { id: userId, email: user?.email ?? null, voiceId: user?.voiceId ?? null, chaos: user?.chaos ?? false, demo: user?.demo ?? false };
+    const demo = user?.demo ?? false;
+    let outOfCredit = false;
+    if (demo) {
+      const b = await ai.users.get(ctx, { userId });
+      if (b?.dailySpendLimitNanos) outOfCredit = b.dailySpendLimitNanos - b.spendTodayNanos < TURN_NANOS;
+    }
+    return { id: userId, email: user?.email ?? null, voiceId: user?.voiceId ?? null, chaos: user?.chaos ?? false, demo, outOfCredit };
   },
 });
+
+/** The signed-in user, for actions. */
+export const currentId = internalQuery({ args: {}, returns: v.union(v.id("users"), v.null()), handler: async (ctx) => await getAuthUserId(ctx) });
 
 /** A user for CLI tests of the coach. */
 export const createTestUser = internalMutation({

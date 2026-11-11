@@ -115,7 +115,9 @@ function summarizeSets(sets: Doc<"sets">[]) {
   for (const s of sets) groups.set(s.exercise, [...(groups.get(s.exercise) ?? []), s]);
   return [...groups].map(([name, rows]) => {
     const each = rows.map((r) => describeSet({ ...r, exercise: "" }).trim() || "done");
-    return `${name} ${rows.length} set${rows.length > 1 ? "s" : ""}: ${each.join(", ")}`;
+    const reps = rows.reduce((n, r) => n + (r.reps ?? 0), 0);
+    // Totals spelled out: the model miscounted "Push-up 2 sets: 10 reps, 10 reps" as four sets.
+    return `${name}: exactly ${rows.length} set${rows.length > 1 ? "s" : ""}${reps ? `, ${reps} reps total` : ""} (${each.join(", ")})`;
   });
 }
 

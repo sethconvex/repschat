@@ -104,6 +104,9 @@ function Coach() {
     }
   };
   const mic = useListener(send);
+  useEffect(() => {
+    if (me?.outOfCredit && mic.on) mic.toggle();
+  }, [me?.outOfCredit]);
 
   // Arriving from "Start a free workout": that click was the gesture, so open listening.
   useEffect(() => {
@@ -198,30 +201,27 @@ function Coach() {
   return (
     <div className="app">
       <header>
-        <b>Coach</b>
+        <b className="logo">
+          <span className="dot" aria-hidden /> Coach
+        </b>
         <span className="grow" />
+        {locked && messages?.some((m) => m.role === "coach") && (
+          <button className="pill sound" onClick={() => { unlockAudio(); setTimeout(() => setLocked(audioLocked()), 100); }}>
+            Sound off · tap to hear
+          </button>
+        )}
         {me?.demo && (
           <button className="pill demo" onClick={() => setSettings(true)} title="Add your email to keep your workouts">
-            Demo
+            Demo · keep it
           </button>
         )}
         {me?.chaos && <span className="pill chaos" title="Each turn crashes once after the model answers">Chaos</span>}
-        <button onClick={() => setSettings(true)}>Settings</button>
+        <button className="icon" onClick={() => setSettings(true)} aria-label="Settings" title="Settings">
+          <GearIcon />
+        </button>
       </header>
 
-      {locked && messages?.some((m) => m.role === "coach") && (
-        <button className="banner" onClick={() => { unlockAudio(); setTimeout(() => setLocked(audioLocked()), 100); }}>
-          Sound is off. Tap anywhere to hear the coach.
-        </button>
-      )}
 
-      {me?.demo && !nudgeClosed && (current?.sets.length ?? 0) >= 2 && (
-        <div className="nudge">
-          <span>Nice work. Add your email to keep this workout and your history.</span>
-          <button className="primary" onClick={() => setSettings(true)}>Keep it</button>
-          <button className="ghost" aria-label="Not now" onClick={() => setNudgeClosed(true)}>✕</button>
-        </div>
-      )}
 
       <section className="side">
         {run && <RoutineCard run={run} />}
@@ -251,7 +251,15 @@ function Coach() {
         {messages?.map((m) => (
           <Message key={m._id} m={m} xray={xrayOn} onXray={() => setXrayFor(m._id)} />
         ))}
-        {mic.hearing && <div className="msg user hearing">{mic.hearing}…</div>}
+        {mic.hearing && (
+          <div className="msg user hearing" aria-label="Hearing you">
+            <span className="dots" aria-hidden>
+              <i />
+              <i />
+              <i />
+            </span>
+          </div>
+        )}
         {requests?.map((r) => (
           <DeviceRequest key={r._id} r={r} />
         ))}
@@ -260,7 +268,17 @@ function Coach() {
         )}
       </section>
 
-      <form
+      {me?.outOfCredit ? (
+        // Out of demo credit: the email is the way to keep going, so it takes the composer's place.
+        <KeepAccount bar gate message="That's the free demo for today. Add your email to keep going." />
+      ) : (
+        me?.demo &&
+        !nudgeClosed &&
+        (current?.sets.length ?? 0) >= 2 && (
+          <KeepAccount bar message="Add your email to keep this workout." onClose={() => setNudgeClosed(true)} />
+        )
+      )}
+      {!me?.outOfCredit && <form
         className="composer"
         onSubmit={(e) => {
           e.preventDefault();
@@ -288,10 +306,12 @@ function Coach() {
             <MicIcon />
           </button>
         )}
-        <button className="primary" type="submit" disabled={!text.trim()}>
-          Send
-        </button>
-      </form>
+        {text.trim() && (
+          <button className="primary" type="submit">
+            Send
+          </button>
+        )}
+      </form>}
       {(mic.error || sendError) && <p className="error composer-error">{mic.error ?? sendError}</p>}
       {!canListen && <p className="fine composer-error">This browser can't listen. Chrome, Edge or Safari can.</p>}
 
@@ -399,22 +419,29 @@ function RoutineCard({ run }: { run: Run }) {
   );
 }
 
+/** Today's sets, with repeats grouped: "Push-up · 3 × 10". */
 function Workout({ w, sets }: { w: Doc<"workouts">; sets: Doc<"sets">[] }) {
+  const groups: Array<{ key: string; exercise: string; detail: string; n: number }> = [];
+  for (const s of sets) {
+    const detail = [s.reps ? `${s.reps}` : "", s.weight ? `@ ${s.weight}${s.weightUnit ?? ""}` : "", s.durationSec ? `${s.durationSec}s` : ""]
+      .filter(Boolean)
+      .join(" ");
+    const key = `${s.exercise}|${detail}`;
+    const last = groups[groups.length - 1];
+    if (last?.key === key) last.n++;
+    else groups.push({ key, exercise: s.exercise, detail, n: 1 });
+  }
   return (
-    <div className="card">
+    <div className="card workout">
       <div className="row between">
-        <b>{w.title ?? w.focus ?? "Workout"}</b>
-        <span className="fine">{sets.length} sets</span>
+        <b>{w.title ?? w.focus ?? "Today"}</b>
+        <span className="fine">{sets.length} {sets.length === 1 ? "set" : "sets"}</span>
       </div>
       <ul className="sets">
-        {sets.slice(-6).map((s) => (
-          <li key={s._id}>
-            {s.exercise}
-            <span className="fine">
-              {s.reps ? ` ${s.reps} reps` : ""}
-              {s.weight ? ` @ ${s.weight}${s.weightUnit ?? ""}` : ""}
-              {s.durationSec ? ` ${s.durationSec}s` : ""}
-            </span>
+        {groups.slice(-5).map((g, i) => (
+          <li key={i}>
+            <span>{g.exercise}</span>
+            <span className="fine">{g.n > 1 ? `${g.n} × ${g.detail}` : g.detail}</span>
           </li>
         ))}
       </ul>
@@ -454,27 +481,26 @@ function Timer({ t }: { t: Doc<"timers"> }) {
   const left = waiting ? (per ?? t.durationSec * 1000) : Math.max(0, segEnd - now);
   const frac = Math.min(1, left / segLen);
   const s = Math.ceil(left / 1000);
+  const R = 88;
+  const C = 2 * Math.PI * R;
   return (
-    <div className="card timer">
-      <div className="row between">
-        <b>
-          {t.label}
-          {waiting ? (
-            <span className="fine"> · get ready</span>
-          ) : (
-            per !== null && <span className="fine"> · {secondSide ? "Side 2 of 2" : "Side 1 of 2"}</span>
-          )}
-        </b>
-        <span className="big">
-          {Math.floor(s / 60)}:{String(s % 60).padStart(2, "0")}
-        </span>
+    <div className={`timer-dial ${!waiting && s <= 5 ? "final" : ""}`}>
+      <div className="ring">
+        <svg viewBox="0 0 200 200">
+          <circle cx="100" cy="100" r={R} className="track" />
+          <circle cx="100" cy="100" r={R} className="fill" style={{ strokeDasharray: C, strokeDashoffset: C * (1 - frac) }} />
+        </svg>
+        <div className="face">
+          <div className="label">{waiting ? "Get ready" : per !== null ? (secondSide ? "Side 2 of 2" : "Side 1 of 2") : t.label}</div>
+          <div className="num">
+            {Math.floor(s / 60)}:{String(s % 60).padStart(2, "0")}
+          </div>
+          {(waiting || per !== null) && <div className="fine">{t.label}</div>}
+        </div>
       </div>
-      <div className="bar">
-        <div style={{ width: `${frac * 100}%` }} />
-      </div>
-      <div className="row end">
-        <button onClick={() => extend({ timerId: t._id, seconds: 15 })}>+15s</button>
-        <button onClick={() => cancel({ timerId: t._id })}>Stop</button>
+      <div className="row">
+        <button className="ghost" onClick={() => extend({ timerId: t._id, seconds: 15 })}>+15s</button>
+        <button className="ghost" onClick={() => cancel({ timerId: t._id })}>Stop</button>
       </div>
     </div>
   );
@@ -517,6 +543,15 @@ function Timeline({ events }: { events: TimerEvent[] }) {
         })}
       </ol>
     </div>
+  );
+}
+
+function GearIcon() {
+  return (
+    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+      <circle cx="12" cy="12" r="3" />
+      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+    </svg>
   );
 }
 
@@ -654,7 +689,11 @@ function Settings({ xray, setXray, onClose }: { xray: boolean; setXray: (v: bool
 }
 
 /** A demo account becomes a normal one by proving an email (the same code as sign-in). */
-function KeepAccount() {
+/**
+ * Add an email to a demo account (send a code, type it, claimEmail). In Settings it's a card;
+ * `bar` is the slim version above the composer, and `gate` (out of demo credit) can't be closed.
+ */
+function KeepAccount({ bar, gate, message, onClose }: { bar?: boolean; gate?: boolean; message?: string; onClose?: () => void } = {}) {
   const sendCode = useMutation(api.auth.sendEmailCode);
   const verify = useMutation(api.auth.verifyEmailCode);
   const claimEmail = useMutation(api.auth.claimEmail);
@@ -698,6 +737,58 @@ function KeepAccount() {
       }
       await claimEmail({ email: to, ticket: r.ticket });
     });
+
+  if (bar) {
+    return (
+      <div className={`nudge keep-bar ${gate ? "gate" : ""}`}>
+        {sentTo === null ? (
+          <form className="row" onSubmit={(e) => { e.preventDefault(); send(); }}>
+            <span className="msg-line">{error ?? message}</span>
+            <input
+              type="email"
+              inputMode="email"
+              placeholder="you@example.com"
+              autoCapitalize="none"
+              autoComplete="email"
+              value={email}
+              disabled={busy}
+              onChange={(e) => setEmail(e.target.value)}
+            />
+            <button className="primary" type="submit" disabled={busy || !email.includes("@")}>
+              {busy ? "…" : "Send code"}
+            </button>
+            {onClose && !gate && (
+              <button type="button" className="ghost" aria-label="Not now" onClick={onClose}>
+                ✕
+              </button>
+            )}
+          </form>
+        ) : (
+          <div className="row">
+            <span className="msg-line">{error ?? <>Code sent to <b>{sentTo}</b></>}</span>
+            <input
+              autoFocus
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={6}
+              placeholder="6-digit code"
+              className="code-small"
+              value={code}
+              disabled={busy}
+              onChange={(e) => {
+                const c = e.target.value.replace(/\D/g, "").slice(0, 6);
+                setCode(c);
+                if (c.length === 6) check(sentTo, c);
+              }}
+            />
+            <button type="button" className="ghost" disabled={busy} onClick={() => setSentTo(null)}>
+              Change
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
 
   return (
     <div className="keep">

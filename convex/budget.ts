@@ -21,9 +21,9 @@ export const ai = new AIBudget(components.aiBudget);
 const DOLLAR = 1_000_000_000; // nanodollars
 // One person's coaching: a long workout is ~100 model calls at well under a cent each.
 export const USER_LIMITS = { dailySpendLimitNanos: 2 * DOLLAR, requestsPerMinute: 40, maxConcurrent: 6, warnAtPct: 0.8 };
-// A demo account: enough for a short workout (about 15 coach turns), and it can't be refilled
-// by anyone but us.
-export const DEMO_LIMITS = { ...USER_LIMITS, dailySpendLimitNanos: DOLLAR / 4, requestsPerMinute: 20 };
+// A demo account: enough for a short workout (about 15 spoken coach turns at ~2.5 cents each),
+// and it can't be refilled by anyone but us. Past it, the app asks for an email (users.me outOfCredit).
+export const DEMO_LIMITS = { ...USER_LIMITS, dailySpendLimitNanos: (2 * DOLLAR) / 5, requestsPerMinute: 20 };
 // The whole deployment, as a backstop.
 const GLOBAL_DAILY_NANOS = 50 * DOLLAR;
 
@@ -38,6 +38,36 @@ function asMessages(prompt: any[]): Array<{ role: string; content: string }> {
         ? m.content
         : (m.content ?? []).map((p: any) => p.text ?? (p.type === "tool-result" ? JSON.stringify(p.output ?? "") : "")).join("\n"),
   }));
+}
+
+/** About what one coach turn costs with its voice (a Sonnet call, the fast path, a spoken line). */
+export const TURN_NANOS = (3 * DOLLAR) / 100;
+
+// Speech and transcription. The gateway's speech endpoint returns only audio, with no cost
+// (no header, no body field, and /v1/models lists no prices), so speech is charged at a
+// list-price estimate: ElevenLabs Flash at about $0.05 per 1,000 characters. Transcription
+// responses carry the real cost (convex/hear.ts); the per-second figure below only sizes the
+// reservation. Over the cap, ai.meter throws like any model call.
+export const SPEECH_NANOS_PER_CHAR = 50_000;
+export const HEARING_NANOS_PER_SEC = 170_000; // reservation only; observed ~$0.006/min
+
+/** Reserve `costNanos`, run, then charge the real cost if `actual` finds one (else the estimate). */
+export async function meterCost<T>(
+  ctx: ActionCtx,
+  opts: { userId: Id<"users">; model: string; action: string; what: string; costNanos: number },
+  run: () => Promise<T>,
+  actual?: (result: T) => number | undefined,
+): Promise<T> {
+  let out: T;
+  await ai.meter(
+    ctx,
+    { userId: opts.userId, model: opts.model, action: opts.action, messages: [{ role: "user", content: opts.what }] as any, estimatedCostNanos: opts.costNanos },
+    async () => {
+      out = await run();
+      return { text: "", costNanos: actual?.(out) ?? opts.costNanos };
+    },
+  );
+  return out!;
 }
 
 /** Meter every call through this model for `userId`, named `action` in the spend log. */
@@ -76,6 +106,10 @@ export const setup = internalMutation({
   returns: v.number(),
   handler: async (ctx) => {
     await ai.global.setLimits(ctx, { dailySpendLimitNanos: GLOBAL_DAILY_NANOS });
+    // The component has no price for Sonnet 5.5, so it reserved a worst case before each call
+    // and blocked a demo user who had spent $0.10 of $0.25. Same price as Sonnet 5; the
+    // charge itself still comes from the gateway's reported cost (metered()).
+    await ai.prices.set(ctx, { model: "anthropic/claude-sonnet-5.5", inputNanosPerMTok: 3 * DOLLAR, outputNanosPerMTok: 15 * DOLLAR });
     const users = await ctx.db.query("users").take(1000);
     for (const u of users) await setUserLimits(ctx, u._id, { demo: u.demo });
     return users.length;
@@ -104,5 +138,14 @@ export const setDailyLimit = internalMutation({
   handler: async (ctx, { userId, dollars }) => {
     await ai.users.setLimits(ctx, { userId, ...USER_LIMITS, ...(dollars !== undefined ? { dailySpendLimitNanos: Math.round(dollars * DOLLAR) } : {}) });
     return null;
+  },
+});
+
+/** From the CLI: the whole deployment's spend today against its cap. */
+export const globalStatus = internalQuery({
+  args: {},
+  handler: async (ctx) => {
+    const s = await ai.global.status(ctx);
+    return { spentTodayUsd: s.spentTodayNanos / DOLLAR, dailyLimitUsd: (s.dailySpendLimitNanos ?? 0) / DOLLAR };
   },
 });

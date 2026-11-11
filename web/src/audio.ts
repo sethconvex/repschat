@@ -12,9 +12,27 @@ const audible: string[] = []; // words being played right now, to tell the coach
 const speech = new Set<AudioScheduledSourceNode>(); // spoken replies playing, so they can be cut off
 let generation = 0; // bumped by stopSpeech(); queued replies from before it are dropped
 
-function audio(): AudioContext {
+export function audio(): AudioContext {
   if (!ctx) ctx = new AudioContext();
   return ctx;
+}
+
+// Spoken replies go through one gain node, so the coach can drop its voice the moment the user
+// starts talking over it (duckSpeech) and stop or carry on once we know what they said.
+let speechOut: GainNode | null = null;
+function speechNode() {
+  const c = audio();
+  if (!speechOut) {
+    speechOut = c.createGain();
+    speechOut.connect(c.destination);
+  }
+  return speechOut;
+}
+export function duckSpeech(on: boolean) {
+  const g = speechNode().gain;
+  const t = audio().currentTime;
+  g.cancelScheduledValues(t);
+  g.setTargetAtTime(on ? 0.25 : 1, t, 0.05);
 }
 
 /** Call from a user gesture. */
@@ -47,6 +65,7 @@ export function stopSpeech() {
     } catch {}
   });
   if (typeof speechSynthesis !== "undefined") speechSynthesis.cancel();
+  duckSpeech(false);
 }
 
 /** Tells the mic when sound is playing. */
@@ -140,7 +159,7 @@ function play(buf: AudioBuffer, at = 0, text = "", isSpeech = false) {
   const c = audio();
   const src = c.createBufferSource();
   src.buffer = buf;
-  src.connect(c.destination);
+  src.connect(isSpeech ? speechNode() : c.destination);
   const when = Math.max(c.currentTime, at);
   src.start(when);
   busyUntil = Math.max(busyUntil, when + buf.duration);

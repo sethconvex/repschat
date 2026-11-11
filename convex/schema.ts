@@ -34,6 +34,14 @@ export const setFields = {
 };
 
 export default defineSchema({
+  // Load tests (convex/loadtest.ts): a burst of throwaway users all talking at once.
+  loadRuns: defineTable({
+    label: v.string(),
+    text: v.string(),
+    startedAt: v.number(),
+    users: v.array(v.id("users")),
+    messages: v.array(v.id("messages")),
+  }),
   users: defineTable({
     email: v.optional(v.string()),
     emailVerified: v.optional(v.boolean()),

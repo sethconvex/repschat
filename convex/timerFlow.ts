@@ -21,8 +21,9 @@ import { currentState } from "./coachPrompt";
 import { readRequest, recordTrace } from "./xray";
 import { isBudgetLimit, metered } from "./budget";
 import { requireUserId } from "./users";
+import { WORKPOOL } from "./turns";
 
-const timerWorkflow = new WorkflowManager(components.workflow);
+const timerWorkflow = new WorkflowManager(components.workflow, { workpoolOptions: WORKPOOL });
 
 const START_LEAD_MS = 400;
 // How long before the end the follow-up line is written and recorded (a model call plus speech
@@ -193,7 +194,7 @@ async function composeFollowUp(
   const modelMs = Date.now() - t0;
   const text = result.text.trim() || "Nice work.";
   const t1 = Date.now();
-  const audioUrl = await speakText(ctx, text, c.voiceId);
+  const audioUrl = await speakText(ctx, text, c.voiceId, f.userId);
   return { text, audioUrl, modelMs, ttsMs: Date.now() - t1, voiceId: c.voiceId, model: followUpModel, result };
 }
 
