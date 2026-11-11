@@ -40,6 +40,11 @@ final class Listener: ObservableObject {
   @Published var level: Float = 0
 
   var onUtterance: ((String) -> Void)?
+  /// What the coach is saying or just said. Through the speaker the mic hears it too, so those
+  /// words are dropped from the front of what was heard (`userPart`).
+  var echo: () -> String = { "" }
+  /// The user started talking over the coach.
+  var onCutIn: (() -> Void)?
   /// How long a pause ends an utterance. Longer when the words so far trail off ("and I did"),
   /// since people catch their breath mid-sentence during a workout.
   var silence: TimeInterval = 2.0
@@ -103,7 +108,18 @@ final class Listener: ObservableObject {
         // words get sent twice.
         guard let self, self.isListening else { return }
         if let result {
-          self.partial = result.bestTranscription.formattedString
+          let echo = self.echo()
+          let mine = Self.userPart(result.bestTranscription.formattedString, echo: echo)
+          self.partial = mine
+          if mine.isEmpty {
+            // Only the coach's own voice so far. Keep listening.
+            if result.isFinal {
+              self.stop()
+              self.start()
+            }
+            return
+          }
+          if !echo.isEmpty, Self.isCutIn(mine) { self.onCutIn?() }
           self.armSilenceTimer()
           if result.isFinal { self.finish() }
         } else if error != nil {
@@ -145,6 +161,27 @@ final class Listener: ObservableObject {
     stop()
     partial = ""
     if !text.isEmpty { onUtterance?(text) }
+  }
+
+  private static func words(_ s: String) -> [String] {
+    s.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" }).map(String.init)
+  }
+
+  /// What's left of `heard` after dropping the leading words that are the coach's echo.
+  static func userPart(_ heard: String, echo: String) -> String {
+    guard !echo.isEmpty else { return heard.trimmed }
+    let said = Set(words(echo))
+    let parts = heard.split(separator: " ").map(String.init)
+    var i = 0
+    while i < parts.count, words(parts[i]).allSatisfy({ said.contains($0) }) { i += 1 }
+    return parts[i...].joined(separator: " ")
+  }
+
+  private static let cutInWords: Set<String> = ["stop", "wait", "pause", "hold", "hang", "shh", "quiet", "enough", "no"]
+  /// Enough of the user to stop the coach: two words, or one like "stop" or "wait".
+  static func isCutIn(_ s: String) -> Bool {
+    let w = words(s)
+    return w.count >= 2 || (w.count == 1 && cutInWords.contains(w[0]))
   }
 
   nonisolated private static func rms(_ buffer: AVAudioPCMBuffer) -> Float {
@@ -377,9 +414,24 @@ final class CoachSession: ObservableObject {
   private let startedAt = Date().timeIntervalSince1970 * 1000
   /// A timer's last ten seconds: the mic is off so the countdown isn't heard as speech.
   private var inCountdown = false
+  /// The line being spoken, and until when its echo may still reach the recognizer.
+  private var saying = ""
+  private var echoUntil = Date.distantPast
 
   init() {
     listener.onUtterance = { [weak self] text in self?.send(text) }
+    listener.echo = { [weak self] in
+      guard let self else { return "" }
+      return self.phase == .speaking || Date() < self.echoUntil ? self.saying : ""
+    }
+    // Talking over the coach cuts it off; what they said goes through as usual.
+    listener.onCutIn = { [weak self] in
+      guard let self, self.phase == .speaking else { return }
+      self.speaker.stop()
+      AudioSessionConfig.duck(false)
+      self.echoUntil = Date().addingTimeInterval(2.5)
+      self.phase = .listening
+    }
     // Views observe the session; pass the live transcript and mic level through.
     listener.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }
@@ -492,7 +544,9 @@ final class CoachSession: ObservableObject {
 
   /// Speak something, then go back to listening when hands-free.
   func speak(_ text: String, audioUrl: String?) {
-    listener.stop()
+    // Hands-free keeps the mic open so the user can cut in.
+    if !handsFree { listener.stop() } else if !listener.isListening, !inCountdown { listener.start() }
+    saying = text
     phase = .speaking
     Task { [weak self] in
       guard let self else { return }
@@ -505,6 +559,7 @@ final class CoachSession: ObservableObject {
   private func startSpeaking(_ text: String, audioUrl: String?) {
     speaker.say(text, audioUrl: audioUrl) { [weak self] in
       guard let self else { return }
+      self.echoUntil = Date().addingTimeInterval(2.5)
       if self.handsFree {
         Task { await self.listen() }
       } else {

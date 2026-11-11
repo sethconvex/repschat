@@ -7,6 +7,7 @@
 //   generation stops, and the turn workflow applies each one in a mutation that also saves its
 //   result to the thread (convex/turns.ts). That makes every write exactly-once.
 
+import { LIMIT_REPLY } from "./voices";
 import { Agent, createTool, isStepCount } from "@convex-dev/agent";
 import { wrapLanguageModel } from "ai";
 import { convexGateway } from "@convex-dev/ai-sdk-provider";
@@ -258,7 +259,6 @@ const agentOptions = {
  * (convex/modelCalls.ts), so a retry after a crash reuses the answer instead of paying again.
  */
 const LIMITED = Symbol("limited");
-const LIMIT_REPLY = "You've hit today's coaching limit, so I can't think this one through. Your timers and logged sets still work, and it resets tomorrow.";
 
 /** A call over the user's AI budget doesn't retry: it gets a plain answer. */
 async function generateOrLimit<T>(f: () => Promise<T>): Promise<T | typeof LIMITED> {

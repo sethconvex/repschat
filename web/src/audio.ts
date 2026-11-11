@@ -8,6 +8,9 @@ const decoded = new Map<string, Promise<AudioBuffer | null>>(); // url → clip
 let busyUntil = 0; // context time when the current sound ends
 const listeners = new Set<(playing: boolean) => void>();
 let playing = 0;
+const audible: string[] = []; // words being played right now, to tell the coach's echo from the user
+const speech = new Set<AudioScheduledSourceNode>(); // spoken replies playing, so they can be cut off
+let generation = 0; // bumped by stopSpeech(); queued replies from before it are dropped
 
 function audio(): AudioContext {
   if (!ctx) ctx = new AudioContext();
@@ -21,7 +24,32 @@ export function unlockAudio() {
 }
 export const audioLocked = () => !ctx || ctx.state !== "running";
 
-/** Mic pauses while the coach talks, so it doesn't hear itself. */
+/** What the speakers are saying right now (spoken replies and countdown words). */
+export const nowSaying = () => {
+  const now = Date.now();
+  while (recent.length && recent[0].until < now) recent.shift();
+  return [...audible, ...recent.map((r) => r.text)].join(" ");
+};
+// Recognition lags the speaker by a second or so, so the coach's words count as echo a bit longer.
+const recent: Array<{ text: string; until: number }> = [];
+function finishedSaying(text: string) {
+  audible.splice(audible.indexOf(text), 1);
+  recent.push({ text, until: Date.now() + 2500 });
+}
+export const isSpeaking = () => speech.size > 0 || (typeof speechSynthesis !== "undefined" && speechSynthesis.speaking);
+
+/** The user cut in: stop the reply that's playing and drop any queued behind it. Cues keep going. */
+export function stopSpeech() {
+  generation++;
+  speech.forEach((src) => {
+    try {
+      src.stop();
+    } catch {}
+  });
+  if (typeof speechSynthesis !== "undefined") speechSynthesis.cancel();
+}
+
+/** Tells the mic when sound is playing. */
 export function onPlaying(f: (playing: boolean) => void) {
   listeners.add(f);
   return () => {
@@ -29,16 +57,18 @@ export function onPlaying(f: (playing: boolean) => void) {
   };
 }
 /** Count a sound as playing from when it starts (it may be scheduled ahead) until it ends. */
-function track(src: AudioScheduledSourceNode, when = 0) {
+function track(src: AudioScheduledSourceNode, when = 0, text = "") {
   let began = false;
   const begin = () => {
     began = true;
+    if (text) audible.push(text);
     if (playing++ === 0) listeners.forEach((f) => f(true));
   };
   const delay = Math.max(0, (when - audio().currentTime) * 1000);
   const timer = delay > 5 ? setTimeout(begin, delay) : (begin(), null);
   src.addEventListener("ended", () => {
     if (timer) clearTimeout(timer);
+    if (began && text) finishedSaying(text);
     if (began && --playing === 0) listeners.forEach((f) => f(false));
   });
 }
@@ -73,7 +103,7 @@ export function scheduleCue(text: string | null, perfMs: number): (() => void) |
   src.connect(c.destination);
   src.start(at);
   busyUntil = Math.max(busyUntil, at + b.duration);
-  track(src, at);
+  track(src, at, text);
   return () => {
     try {
       src.stop();
@@ -106,7 +136,7 @@ export async function loadCueClips(list: Array<{ text: string; url: string }>) {
   );
 }
 
-function play(buf: AudioBuffer, at = 0) {
+function play(buf: AudioBuffer, at = 0, text = "", isSpeech = false) {
   const c = audio();
   const src = c.createBufferSource();
   src.buffer = buf;
@@ -114,14 +144,20 @@ function play(buf: AudioBuffer, at = 0) {
   const when = Math.max(c.currentTime, at);
   src.start(when);
   busyUntil = Math.max(busyUntil, when + buf.duration);
-  track(src, when);
-  return new Promise<void>((r) => src.addEventListener("ended", () => r()));
+  track(src, when, text);
+  if (isSpeech) speech.add(src);
+  return new Promise<void>((r) =>
+    src.addEventListener("ended", () => {
+      speech.delete(src);
+      r();
+    }),
+  );
 }
 
 /** A countdown word ("Five."), right now. Falls back to the browser's voice. */
 export function playCue(text: string) {
   const b = clips.get(text);
-  if (b) return play(b);
+  if (b) return play(b, 0, text);
   return browserSay(text);
 }
 
@@ -161,12 +197,14 @@ let queue: Promise<void> = Promise.resolve();
 
 /** A spoken reply: its ElevenLabs audio, or the browser's voice. Queued behind other speech. */
 export function speak(text: string, url?: string) {
+  const gen = generation;
   queue = queue.then(async () => {
     const b = url ? await load(url) : null;
     // Let a cue that's playing finish first.
     const wait = Math.max(0, busyUntil - audio().currentTime);
     if (wait) await new Promise((r) => setTimeout(r, wait * 1000 + 150));
-    if (b) await play(b);
+    if (gen !== generation) return; // the user cut in before this started
+    if (b) await play(b, 0, text, true);
     else await browserSay(text);
   });
   return queue;
@@ -177,8 +215,10 @@ function browserSay(text: string): Promise<void> {
   return new Promise((resolve) => {
     const u = new SpeechSynthesisUtterance(text);
     u.rate = 1.05;
+    audible.push(text);
     if (playing++ === 0) listeners.forEach((f) => f(true));
     const done = () => {
+      finishedSaying(text);
       if (--playing === 0) listeners.forEach((f) => f(false));
       resolve();
     };

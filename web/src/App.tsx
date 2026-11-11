@@ -105,6 +105,16 @@ function Coach() {
   };
   const mic = useListener(send);
 
+  // Arriving from "Start a free workout": that click was the gesture, so open listening.
+  useEffect(() => {
+    let arriving = false;
+    try {
+      arriving = sessionStorage.getItem("listenOnArrival") === "1";
+      sessionStorage.removeItem("listenOnArrival");
+    } catch {}
+    if (arriving && canListen && !mic.on) mic.toggle();
+  }, []);
+
   // Speak coach messages that arrive while the page is open (not the ones already here).
   const seen = useRef<Set<string> | null>(null);
   useEffect(() => {
@@ -199,9 +209,9 @@ function Coach() {
         <button onClick={() => setSettings(true)}>Settings</button>
       </header>
 
-      {locked && (
+      {locked && messages?.some((m) => m.role === "coach") && (
         <button className="banner" onClick={() => { unlockAudio(); setTimeout(() => setLocked(audioLocked()), 100); }}>
-          Tap to turn on sound for the coach's voice and countdowns.
+          Sound is off. Tap anywhere to hear the coach.
         </button>
       )}
 
@@ -229,7 +239,14 @@ function Coach() {
 
       <section className="chat" ref={chat}>
         {messages && !messages.some((m) => m.role === "user") && (
-          <Welcome mic={canListen} onPick={(t) => send(t)} />
+          <Welcome
+            canListen={canListen}
+            on={mic.on}
+            onMic={() => {
+              unlockAudio();
+              mic.toggle();
+            }}
+          />
         )}
         {messages?.map((m) => (
           <Message key={m._id} m={m} xray={xrayOn} onXray={() => setXrayFor(m._id)} />
@@ -295,28 +312,24 @@ function Coach() {
   );
 }
 
-const STARTERS = [
-  "Plan me a 10-minute core workout",
-  "Start a 30 second plank",
-  "I just did 10 push-ups",
-  "Give me 45 seconds rest",
-];
-
-/** The first screen: what the coach does, and one tap to try it. */
-function Welcome({ mic, onPick }: { mic: boolean; onPick: (t: string) => void }) {
+/** The first screen: the coach listening, and nothing else to read. */
+function Welcome({ canListen, on, onMic }: { canListen: boolean; on: boolean; onMic: () => void }) {
+  if (!canListen) {
+    return (
+      <div className="welcome">
+        <h2>What are you training today?</h2>
+        <p className="try">“I'm ready to plank. How long should I do?”</p>
+      </div>
+    );
+  }
   return (
     <div className="welcome">
-      <div className="msg coach">
-        Hey, I'm your coach. Tell me what you're training and I'll run the clock, count you down and log every set.
-        {mic ? " Tap the mic and just talk, or pick one:" : " Type it, or pick one:"}
-      </div>
-      <div className="starters">
-        {STARTERS.map((s) => (
-          <button key={s} onClick={() => onPick(s)}>
-            {s}
-          </button>
-        ))}
-      </div>
+      <button className={`big-mic ${on ? "on" : ""}`} onClick={onMic} aria-pressed={on} aria-label={on ? "Stop listening" : "Talk"}>
+        <MicIcon />
+      </button>
+      <h2>{on ? "I'm listening." : "Tap and talk."}</h2>
+      <p>Tell me what you're training, or just start. Interrupt me any time.</p>
+      <p className="try">“I'm ready to plank. How long should I do?”</p>
     </div>
   );
 }

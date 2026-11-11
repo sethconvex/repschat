@@ -11,6 +11,7 @@
 //
 // Things said while a turn runs join it (`injected`): the next model call sees them.
 
+import { VOICES } from "./voices";
 import { listMessages, saveMessages, type MessageDoc } from "@convex-dev/agent";
 import { cleanup, vWorkflowId, WorkflowManager } from "@convex-dev/workflow";
 import { vResultValidator } from "@convex-dev/workpool";
@@ -427,7 +428,15 @@ export const limited = internalMutation({
   returns: v.null(),
   handler: async (ctx, { turnId, text }) => {
     await ctx.db.patch(turnId, { limited: true });
-    await ctx.runMutation(internal.training.saveReply, { turnId, text, actions: [] });
+    // Fixed lines (the limit reply is one) are recorded once per voice in cueClips: use the real voice.
+    const t = await ctx.db.get(turnId);
+    const voiceId = (t && (await ctx.db.get(t.userId))?.voiceId) ?? VOICES[0].id;
+    const clip = await ctx.db
+      .query("cueClips")
+      .withIndex("by_voice_text", (q) => q.eq("voiceId", voiceId).eq("text", text))
+      .unique();
+    const audioUrl = (clip && (await ctx.storage.getUrl(clip.storageId))) ?? undefined;
+    await ctx.runMutation(internal.training.saveReply, { turnId, text, actions: [], audioUrl });
     return null;
   },
 });

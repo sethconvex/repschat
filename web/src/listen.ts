@@ -1,8 +1,28 @@
 // The microphone, through the browser's speech recognition (Chrome, Edge, Safari). Hands-free
-// keeps listening and sends each finished sentence; it pauses while the coach talks.
+// keeps listening and sends each finished sentence, including while the coach talks: the user
+// can cut in. Through a speaker the mic also hears the coach, so words the coach is saying (or
+// just said) are dropped from the front of what was heard, and the coach stops only when what's
+// left is the user (see userPart).
 
 import { useEffect, useRef, useState } from "react";
-import { onPlaying } from "./audio";
+import { isSpeaking, nowSaying, stopSpeech } from "./audio";
+
+const words = (s: string) => s.toLowerCase().replace(/[^a-z0-9' ]+/g, " ").split(/\s+/).filter(Boolean);
+const CUT_IN = new Set(["stop", "wait", "pause", "hold", "hang", "shh", "quiet", "enough", "no"]);
+
+/** What's left of `heard` after dropping the leading words that are the coach's own echo. */
+export function userPart(heard: string, echo: string): string {
+  const said = new Set(words(echo));
+  const parts = heard.trim().split(/\s+/);
+  let i = 0;
+  while (i < parts.length && words(parts[i]).every((w) => said.has(w))) i++;
+  return parts.slice(i).join(" ");
+}
+/** Enough of the user to stop the coach: two words, or one like "stop" or "wait". */
+const isCutIn = (part: string) => {
+  const w = words(part);
+  return w.length >= 2 || (w.length === 1 && CUT_IN.has(w[0]));
+};
 
 type Recognition = {
   continuous: boolean;
@@ -26,7 +46,6 @@ export function useListener(onFinal: (text: string) => void) {
   const [error, setError] = useState<string | null>(null);
   const rec = useRef<Recognition | null>(null);
   const wanted = useRef(false);
-  const paused = useRef(false);
   const final = useRef(onFinal);
   final.current = onFinal;
 
@@ -37,13 +56,14 @@ export function useListener(onFinal: (text: string) => void) {
     r.interimResults = true;
     r.lang = navigator.language || "en-US";
     r.onresult = (e: any) => {
-      if (paused.current) return;
       let interim = "";
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const res = e.results[i];
-        const text = res[0].transcript.trim();
+        const echo = nowSaying();
+        const text = echo ? userPart(res[0].transcript, echo) : res[0].transcript.trim();
+        if (text && isSpeaking() && isCutIn(text)) stopSpeech();
         if (res.isFinal) {
-          if (text) final.current(text);
+          if (text && (isCutIn(text) || !echo)) final.current(text);
           interim = "";
         } else interim += text + " ";
       }
@@ -60,7 +80,7 @@ export function useListener(onFinal: (text: string) => void) {
     r.onend = () => {
       rec.current = null;
       setHearing("");
-      if (wanted.current && !paused.current) setTimeout(begin, 150);
+      if (wanted.current) setTimeout(begin, 150);
     };
     rec.current = r;
     try {
@@ -77,15 +97,6 @@ export function useListener(onFinal: (text: string) => void) {
     setHearing("");
   }
 
-  useEffect(
-    () =>
-      onPlaying((playing) => {
-        paused.current = playing;
-        if (playing) end();
-        else if (wanted.current) setTimeout(begin, 250);
-      }),
-    [],
-  );
   useEffect(() => () => end(), []);
 
   return {

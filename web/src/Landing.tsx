@@ -19,6 +19,9 @@ export function Landing() {
 
   const start = async () => {
     unlockAudio(); // the click counts as the gesture, so the coach can talk right away
+    try {
+      sessionStorage.setItem("listenOnArrival", "1"); // and the app opens with the mic on
+    } catch {}
     setStarting(true);
     setError(null);
     try {
@@ -63,11 +66,11 @@ export function Landing() {
               <Dot /> A voice coach for your workouts
             </div>
             <h1>
-              Your coach, <span>in your ear.</span>
+              A coach that <span>listens.</span>
             </h1>
             <p className="lede">
-              Say what you're doing. Coach <b>starts the timer</b>, <b>counts you down</b>, <b>logs the set</b> and tells
-              you what's next. Your phone stays in your pocket.
+              Talk to it like a trainer standing next to you. Ask how long to hold, say your shoulder hurts, change your
+              mind mid-set. Coach <b>hears you and changes the plan</b>, and keeps the clock and the log while you train.
             </p>
             <Cta big />
             <div className="trust">
@@ -82,53 +85,21 @@ export function Landing() {
 
       <section className="section">
         <div className="wrap">
-          <h2>Made for the thirty seconds between sets.</h2>
-          <div className="grid">
-            <Feature title="Timers that start when you speak" quote="“Starting my plank.”">
-              The clock starts from the moment you said it, not when you found your phone. Say “done” and it stops.
-            </Feature>
-            <Feature title="Every set logged by voice" quote="“Ten squats at one thirty-five.”">
-              No typing, no spreadsheets. Your history fills itself in while you train.
-            </Feature>
-            <Feature title="It remembers" quote="“What did I bench last week?”">
-              Coach knows every set you've done and plans today from it: more weight, more reps, or a lighter day.
-            </Feature>
-            <Feature title="Counts you down out loud" quote="“Ten seconds… five, four, three…”">
-              Real countdowns in a real voice, in sync on your phone and your laptop.
-            </Feature>
-            <Feature title="Hands-free, start to finish" quote="“Give me ninety seconds.”">
-              Talk the whole workout. Add to what you said while it's thinking, and it keeps up.
-            </Feature>
-            <Feature title="Never loses your place" quote="“Wait, make that twelve.”">
-              Corrections land on the right set. A dropped signal mid-set doesn't drop a rep or start a timer twice.
-            </Feature>
-          </div>
-        </div>
-      </section>
-
-      <section className="section">
-        <div className="wrap steps">
-          <div>
-            <b>1</b>
-            <h3>Open it</h3>
-            <p>In your browser, or the iPhone app with Apple Health and your heart rate.</p>
-          </div>
-          <div>
-            <b>2</b>
-            <h3>Say what you're training</h3>
-            <p>“Core today.” “Upper body, thirty minutes.” Coach builds the session.</p>
-          </div>
-          <div>
-            <b>3</b>
-            <h3>Train</h3>
-            <p>It runs the clock and the log. You do the work.</p>
+          <h2>Say it the way it comes out.</h2>
+          <div className="said">
+            {SAID.map(([you, coach]) => (
+              <div key={you}>
+                <p className="you">{you}</p>
+                <p>{coach}</p>
+              </div>
+            ))}
           </div>
         </div>
       </section>
 
       <section className="closer">
         <div className="wrap">
-          <h2>Your next set starts now.</h2>
+          <h2>Try it on your next set.</h2>
           <Cta big note />
         </div>
       </section>
@@ -154,38 +125,43 @@ export function Landing() {
   );
 }
 
-function Feature({ title, quote, children }: { title: string; quote: string; children: React.ReactNode }) {
-  return (
-    <div className="feature">
-      {quote && <p className="quote">{quote}</p>}
-      <h3>{title}</h3>
-      <p>{children}</p>
-    </div>
-  );
-}
+const SAID: [string, string][] = [
+  ["“I'm ready to plank. How long should I do?”", "Looks at your last few planks and picks a time."],
+  ["“Ugh, my shoulder's bugging me.”", "Changes the exercise and keeps the clock running."],
+  ["“I've only got twenty minutes.”", "Cuts today's workout down to fit."],
+  ["“Wait, that was twelve, not ten.”", "Fixes the set you just logged."],
+  ["“Hang on, I'm starting now.”", "Restarts the timer from when you said it."],
+  ["“What did I bench last week?”", "Tells you, from your log."],
+];
 
 const Dot = () => <span className="dot" aria-hidden />;
 
 // ---------- the product, playing on a loop ----------
-// A fifteen-second plank in real time, in the real voices: the user's line, the start tone, the
-// coach's countdown cues and its reply. Silent until "Hear it"; then it restarts with sound.
+// A twenty-second plank in real time, in the real voices. The user asks how long to go, starts,
+// then says their shoulder hurts mid-set, and the coach adjusts without stopping the clock.
+// Silent until "Hear it"; then it restarts with sound.
 
-const LOOP = 26;
-const PLANK = { from: 3.8, secs: 15 };
-type Beat = { at: number; who: "you" | "coach"; text: string; clip?: string; tone?: boolean };
+const LOOP = 36;
+const PLANK = { from: 8.6, secs: 20 };
+const PICKED_AT = 4.0; // when the coach says how long
+const ADJUSTED_AT = 15.2; // when it switches to knees
+type Beat = { at: number; who: "you" | "coach"; text: string; clip: string; dur: number };
 const BEATS: Beat[] = [
-  { at: 0.4, who: "you", text: "Okay, starting my plank. Fifteen seconds.", clip: "u1" },
-  { at: 3.6, who: "coach", text: "Starting.", clip: "c1", tone: true },
-  { at: 8.8, who: "coach", text: "Ten seconds.", clip: "c10" },
-  { at: 13.8, who: "coach", text: "Five.", clip: "c5" },
-  { at: 14.8, who: "coach", text: "Four.", clip: "c4" },
-  { at: 15.8, who: "coach", text: "Three.", clip: "c3" },
-  { at: 16.8, who: "coach", text: "Two.", clip: "c2" },
-  { at: 17.8, who: "coach", text: "One.", clip: "c1b" },
-  { at: 18.8, who: "coach", text: "Time!", clip: "time" },
-  { at: 20.0, who: "coach", text: "Done. That's your longest plank this week. Take a minute, then side planks.", clip: "c2a" },
+  { at: 0.4, who: "you", text: "Hey coach, I'm ready to plank. How long should I do?", clip: "ask", dur: 3.1 },
+  { at: PICKED_AT, who: "coach", text: "Twenty seconds today. Say go when you're set.", clip: "howlong", dur: 2.8 },
+  { at: 7.4, who: "you", text: "Okay, go.", clip: "go", dur: 1.0 },
+  { at: PLANK.from + 0.38, who: "coach", text: "Starting.", clip: "c1", dur: 1.0 },
+  { at: 13.0, who: "you", text: "Ugh, my shoulder's bugging me.", clip: "ouch", dur: 1.7 },
+  { at: ADJUSTED_AT, who: "coach", text: "Drop to your knees. The clock's still going.", clip: "knees", dur: 2.4 },
+  { at: 23.6, who: "coach", text: "Five.", clip: "c5", dur: 0.8 },
+  { at: 24.6, who: "coach", text: "Four.", clip: "c4", dur: 0.8 },
+  { at: 25.6, who: "coach", text: "Three.", clip: "c3", dur: 0.8 },
+  { at: 26.6, who: "coach", text: "Two.", clip: "c2", dur: 0.8 },
+  { at: 27.6, who: "coach", text: "One.", clip: "c1b", dur: 0.8 },
+  { at: 28.6, who: "coach", text: "Time!", clip: "time", dur: 1.0 },
+  { at: 29.8, who: "coach", text: "Nice. We'll skip push-ups today and do glute bridges instead.", clip: "swap", dur: 3.7 },
 ];
-const LOGGED_AT = 20.0;
+const LOGGED_AT = 29.8;
 const R = 120;
 const C = 2 * Math.PI * R;
 
@@ -201,7 +177,7 @@ function Reel() {
     // Fetched and typed here: the static host serves .mp3 as application/octet-stream, which
     // Safari won't play.
     const urls: string[] = [];
-    for (const b of BEATS) if (b.clip) {
+    for (const b of BEATS) {
       const name = b.clip;
       fetch(`/demo/${name}.mp3`)
         .then((r) => r.arrayBuffer())
@@ -218,12 +194,12 @@ function Reel() {
     const tick = () => {
       const now = ((performance.now() - startRef.current) / 1000) % LOOP;
       const last = lastRef.current;
+      const crossed = (at: number) => (last <= now ? at > last && at <= now : at > last || at <= now);
       if (soundRef.current) {
+        if (crossed(PLANK.from)) playStartTone();
         for (const b of BEATS) {
-          const crossed = last <= now ? b.at > last && b.at <= now : b.at > last || b.at <= now;
-          if (!crossed) continue;
-          if (b.tone) playStartTone();
-          const a = b.clip && clips.current[b.clip];
+          if (!crossed(b.at)) continue;
+          const a = clips.current[b.clip];
           if (a) {
             a.currentTime = 0;
             a.play().catch(() => {});
@@ -259,22 +235,25 @@ function Reel() {
   const done = elapsed >= PLANK.secs;
   const frac = running ? elapsed / PLANK.secs : done ? 1 : 0;
   const left = running ? Math.ceil(PLANK.secs - elapsed) : done ? 0 : PLANK.secs;
-  const beat = [...BEATS].reverse().find((b) => b.at <= t && t - b.at < (b.text.length > 20 ? 5.5 : 1.6));
+  const beat = [...BEATS].reverse().find((b) => b.at <= t && t - b.at < b.dur + 0.8);
+  const hearing = !!beat && beat.who === "you" && t - beat.at < beat.dur;
   const final = left <= 5 && running;
+  const knees = t >= ADJUSTED_AT;
+  const label = done ? "Logged" : running ? (knees ? "Plank · knees" : "Plank") : hearing ? "Listening" : "Ready";
 
   return (
     <div className="stage">
-      <div className={`dial ${final ? "final" : ""} ${done ? "done" : ""}`}>
+      <div className={`dial ${final ? "final" : ""} ${done ? "done" : ""} ${hearing ? "hearing" : ""}`}>
         <svg viewBox="0 0 280 280">
           <circle cx="140" cy="140" r={R} className="track" />
           <circle cx="140" cy="140" r={R} className="fill" style={{ strokeDasharray: C, strokeDashoffset: running ? C * frac : 0 }} />
         </svg>
         <div className="face">
-          <div className="label">{done ? "Logged" : running ? "Plank" : "Ready"}</div>
-          <div className="num" key={done ? "done" : left}>
-            {done ? "✓" : `0:${String(left).padStart(2, "0")}`}
+          <div className="label">{label}</div>
+          <div className="num" key={done ? "done" : t < PICKED_AT ? "ask" : left}>
+            {done ? "✓" : t < PICKED_AT ? "0:––" : `0:${String(left).padStart(2, "0")}`}
           </div>
-          {done && t >= LOGGED_AT && <div className="logged">Plank · 15s</div>}
+          {done && t >= LOGGED_AT && <div className="logged">Plank on knees · 20s</div>}
         </div>
       </div>
       <div className="caption" aria-live="polite">
@@ -289,7 +268,7 @@ function Reel() {
       </div>
       <button className={`hear ${sound ? "on" : ""}`} onClick={toggleSound}>
         {sound ? <Bars /> : <Play />}
-        {sound ? "Sound on" : "Hear the coach"}
+        {sound ? "Sound on" : "Hear it"}
       </button>
     </div>
   );

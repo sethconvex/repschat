@@ -18,7 +18,11 @@ export const list = query({
 });
 
 /** The words the app speaks on its own during countdowns. */
-export const CUES = ["Ten seconds.", "Five.", "Four.", "Three.", "Two.", "One.", "Time!", "Rest's over. Let's go.", "Starting.", "Switch sides."] as const;
+/** Said when the day's AI budget is spent. Fixed text, so it's recorded once per voice like a cue. */
+export const LIMIT_REPLY =
+  "You've hit today's coaching limit, so I can't think this one through. Your timers and logged sets still work, and it resets tomorrow.";
+
+export const CUES = [LIMIT_REPLY, "Ten seconds.", "Five.", "Four.", "Three.", "Two.", "One.", "Time!", "Rest's over. Let's go.", "Starting.", "Switch sides."] as const;
 
 export const cachedCue = internalQuery({
   args: { voiceId: v.string(), text: v.string() },
