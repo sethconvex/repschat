@@ -78,6 +78,10 @@ const writeTools = {
         .boolean()
         .optional()
         .describe("True only for more time on the hold that just ended (\"fifteen more seconds\" right after the plank). Its time is added to that set instead of making a new one."),
+      perSide: z
+        .boolean()
+        .optional()
+        .describe("For \"X per side\": `seconds` is one side. One countdown runs both sides, says \"Switch sides.\" halfway, and logs a set per side."),
     }),
     outputSchema: done,
   }),
@@ -152,9 +156,35 @@ const writeTools = {
           distance: z.number().optional(),
           distanceUnit: z.string().optional(),
           restSec: z.number().optional(),
+          perSide: z.boolean().optional().describe("\"One minute per side\": durationSec is one side (or reps per side). Don't double the sets for sides."),
           notes: z.string().optional(),
         }),
       ),
+    }),
+    outputSchema: done,
+  }),
+  runRoutine: createTool({
+    description:
+      "Run a saved routine start to finish. The app announces each step, runs its countdown (switching sides), logs it, and moves on by itself. Steps with no time wait for the user to say done.",
+    inputSchema: z.object({ routineName: z.string() }),
+    outputSchema: done,
+  }),
+  routine: createTool({
+    description:
+      "Control the running routine. next: they finished this step (\"done\") or want to move on, logging it. skip: move on without logging. pause / resume. restart: start this set over now (\"wait, I'm starting now\"). stop: end the routine.",
+    inputSchema: z.object({
+      action: z.enum(["next", "skip", "pause", "resume", "restart", "stop"]),
+      step: z.number().optional().describe("For next and skip: the step number they're on now, from the current state"),
+    }),
+    outputSchema: done,
+  }),
+  adjustRoutineStep: createTool({
+    description: "Change the current routine step for this run (\"make it thirty seconds a side\", \"just two sets\"). The set starts over with the change.",
+    inputSchema: z.object({
+      durationSec: z.number().optional().describe("Per side if the step is per side"),
+      reps: z.number().optional(),
+      sets: z.number().optional(),
+      perSide: z.boolean().optional(),
     }),
     outputSchema: done,
   }),

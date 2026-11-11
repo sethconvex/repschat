@@ -15,6 +15,7 @@ import { internal } from "./_generated/api";
 import { setFields } from "./schema";
 import { requireUserId } from "./users";
 import { planStartTone, startTimerFlow, stopTimerFlow } from "./timerFlow";
+import { adjust as adjustRoutine, control as routineControl, describeRun, startRun } from "./routineRun";
 import { allExercises, describeRoutine, matchExercise } from "./library";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -33,7 +34,7 @@ async function openWorkout(ctx: QueryCtx, userId: Id<"users">) {
   return Date.now() - latest.startedAt < 12 * 60 * 60 * 1000 ? latest : null;
 }
 
-async function ensureWorkout(ctx: MutationCtx, userId: Id<"users">) {
+export async function ensureWorkout(ctx: MutationCtx, userId: Id<"users">) {
   const open = await openWorkout(ctx, userId);
   if (open) return open._id;
   // Close a stale one before starting fresh.
@@ -75,12 +76,12 @@ async function openActivities(ctx: QueryCtx, userId: Id<"users">) {
 }
 
 /** Use the library's name for an exercise when we recognize it. */
-async function canonicalName(ctx: QueryCtx, userId: Id<"users">, name: string) {
+export async function canonicalName(ctx: QueryCtx, userId: Id<"users">, name: string) {
   const match = matchExercise(await allExercises(ctx, userId), name);
   return match?.name ?? name.trim().replace(/^\w/, (c) => c.toUpperCase());
 }
 
-async function addSets(ctx: MutationCtx, userId: Id<"users">, fields: SetFields, count = 1) {
+export async function addSets(ctx: MutationCtx, userId: Id<"users">, fields: SetFields, count = 1) {
   const workoutId = await ensureWorkout(ctx, userId);
   const exercise = await canonicalName(ctx, userId, fields.exercise);
   const now = Date.now();
@@ -118,22 +119,26 @@ function summarizeSets(sets: Doc<"sets">[]) {
   });
 }
 
-async function startTimerFor(
+export async function startTimerFor(
   ctx: MutationCtx,
   userId: Id<"users">,
   label: string,
   durationSec: number,
   exercise?: string,
   continues?: boolean,
+  perSideSec?: number,
+  opts: { startsAt?: number; runId?: Id<"routineRuns"> } = {},
 ) {
   const seconds = Math.max(1, Math.min(Math.round(durationSec), 4 * 60 * 60));
-  const now = Date.now();
+  const now = opts.startsAt ?? Date.now();
   if (exercise) await ensureWorkout(ctx, userId);
   const timerId = await ctx.db.insert("timers", {
     userId,
     label,
     ...(exercise ? { exercise: await canonicalName(ctx, userId, exercise) } : {}),
     ...(continues ? { continues } : {}),
+    ...(perSideSec ? { perSideSec: Math.round(perSideSec) } : {}),
+    ...(opts.runId ? { runId: opts.runId } : {}),
     durationSec: seconds,
     startedAt: now,
     endsAt: now + seconds * 1000,
@@ -149,6 +154,13 @@ async function startTimerFor(
  */
 async function logTimedSet(ctx: MutationCtx, timer: Doc<"timers">, seconds: number) {
   if (!timer.exercise || seconds < 1) return null;
+  if (timer.perSideSec) {
+    // One set per side held: the first side, then whatever of the second.
+    const first = Math.min(seconds, timer.perSideSec);
+    const done = [await addSets(ctx, timer.userId, { exercise: timer.exercise, durationSec: first, side: "left" })];
+    if (seconds - first >= 1) done.push(await addSets(ctx, timer.userId, { exercise: timer.exercise, durationSec: seconds - first, side: "right" }));
+    return done.join("; ");
+  }
   const workout = await openWorkout(ctx, timer.userId);
   if (workout) {
     const last = await ctx.db
@@ -165,7 +177,14 @@ async function logTimedSet(ctx: MutationCtx, timer: Doc<"timers">, seconds: numb
   return await addSets(ctx, timer.userId, { exercise: timer.exercise, durationSec: seconds });
 }
 
-async function cancelTimerRow(ctx: MutationCtx, t: Doc<"timers">) {
+/** Stop a countdown without logging anything (a routine paused or restarting a step). */
+export async function dropTimerRow(ctx: MutationCtx, t: Doc<"timers">) {
+  if (t.status !== "running") return;
+  await stopTimerFlow(ctx, t);
+  await ctx.db.patch(t._id, { status: "cancelled" });
+}
+
+export async function cancelTimerRow(ctx: MutationCtx, t: Doc<"timers">) {
   if (t.status !== "running") return;
   await stopTimerFlow(ctx, t);
   await ctx.db.patch(t._id, { status: "cancelled" });
@@ -466,7 +485,10 @@ export const finishTimer = internalMutation({
     const t = await ctx.db.get(timerId);
     if (t?.status !== "running") return null;
     await ctx.db.patch(timerId, { status: "done" });
-    return await logTimedSet(ctx, t, t.durationSec);
+    const logged = await logTimedSet(ctx, t, t.durationSec);
+    // A routine's step: the run moves on.
+    if (t.runId) await ctx.scheduler.runAfter(0, internal.routineRun.stepEnded, { runId: t.runId, timerId });
+    return logged;
   },
 });
 
@@ -573,7 +595,8 @@ export const startMark = internalMutation({
       endsAt: now,
       status: "pending",
     });
-    await planStartTone(ctx, markId);
+    // The tone, then "Starting." right after it (said over the tone, it drowned the tone out).
+    await planStartTone(ctx, markId, "Starting.");
     return markId;
   },
 });
@@ -591,9 +614,10 @@ export const timerFromMark = internalMutation({
     durationSec: v.number(),
     exercise: v.optional(v.string()),
     continues: v.optional(v.boolean()),
+    perSideSec: v.optional(v.number()),
   },
   returns: v.union(v.null(), v.string()),
-  handler: async (ctx, { markId, label, durationSec, exercise, continues }) => {
+  handler: async (ctx, { markId, label, durationSec, exercise, continues, perSideSec }) => {
     const m = await pendingMark(ctx, markId);
     if (!m) return null;
     const seconds = Math.max(1, Math.min(Math.round(durationSec), 4 * 60 * 60));
@@ -602,13 +626,15 @@ export const timerFromMark = internalMutation({
       label,
       ...(exercise ? { exercise: await canonicalName(ctx, m.userId, exercise) } : {}),
       ...(continues ? { continues } : {}),
+      ...(perSideSec ? { perSideSec: Math.round(perSideSec) } : {}),
       durationSec: seconds,
       endsAt: m.startedAt + seconds * 1000,
       status: "running",
     });
     await startTimerFlow(ctx, m._id, { isNew: false });
     const ago = Math.round((Date.now() - m.startedAt) / 1000);
-    return `Started a ${formatDuration(seconds)} ${label} countdown from when they said it (${ago}s ago).`;
+    const sides = perSideSec ? `, ${formatDuration(perSideSec)} per side with "Switch sides." halfway` : "";
+    return `Started a ${formatDuration(seconds)} ${label} countdown${sides}, from when they said it (${ago}s ago).`;
   },
 });
 
@@ -629,11 +655,11 @@ export const stopwatchFromMark = internalMutation({
 
 export const dropMark = internalMutation({
   args: { markId: v.id("timers") },
-  returns: v.null(),
+  returns: v.boolean(),
   handler: async (ctx, { markId }) => {
     const m = await pendingMark(ctx, markId);
     if (m) await ctx.db.patch(m._id, { status: "cancelled" });
-    return null;
+    return !!m;
   },
 });
 
@@ -712,10 +738,18 @@ export const toolStopActivity = internalMutation({
 });
 
 export const toolStartTimer = internalMutation({
-  args: { ...vUser, label: v.string(), durationSec: v.number(), exercise: v.optional(v.string()), continues: v.optional(v.boolean()) },
+  args: {
+    ...vUser,
+    label: v.string(),
+    durationSec: v.number(),
+    exercise: v.optional(v.string()),
+    continues: v.optional(v.boolean()),
+    perSideSec: v.optional(v.number()),
+  },
   returns: v.string(),
-  handler: async (ctx, { userId, label, durationSec, exercise, continues }) => {
-    await startTimerFor(ctx, userId, label, durationSec, exercise, continues);
+  handler: async (ctx, { userId, label, durationSec, exercise, continues, perSideSec }) => {
+    await startTimerFor(ctx, userId, label, durationSec, exercise, continues, perSideSec);
+    if (perSideSec) return `Started ${label}: ${formatDuration(perSideSec)} per side, both sides in one countdown (${formatDuration(durationSec)}); it says "Switch sides." halfway${exercise ? ` and logs ${exercise} per side` : ""}.`;
     return exercise
       ? `Started a ${formatDuration(durationSec)} ${label} timer; it logs ${exercise} when it ends.`
       : `Started a ${formatDuration(durationSec)} ${label} timer.`;
@@ -885,7 +919,15 @@ export const coachContext = internalQuery({
             secondsSinceLastSet: lastSet ? Math.round((now - lastSet.at) / 1000) : null,
           }
         : null,
-      timers: timers.map((t) => `${t.label}, ${Math.round((t.endsAt - now) / 1000)}s left`),
+      timers: timers.map((t) => {
+        const left = Math.max(0, Math.round((t.endsAt - now) / 1000));
+        if (!t.perSideSec) return `${t.label}: ${left} seconds remaining of ${t.durationSec}`;
+        const into = Math.round((now - t.startedAt) / 1000);
+        const side = into < t.perSideSec ? 1 : 2;
+        const sideLeft = side === 1 ? t.perSideSec - into : left;
+        return `${t.label}: side ${side} of 2, ${sideLeft} seconds remaining on this side (${left} seconds total)`;
+      }),
+      run: await describeRun(ctx, userId, now),
       stopwatches: activities.map((a) => `${a.exercise}, running ${Math.round((now - a.startedAt) / 1000)}s`),
       recentDays: [...byDay].map(([day, rows]) => `${day}: ${summarizeSets(rows.reverse()).join("; ")}`),
       routines: routines.map(describeRoutine),
@@ -907,4 +949,40 @@ export const replyFor = internalQuery({
     if (!r || !asked) return null;
     return { ms: r.at - asked.at, text: r.text, actions: r.actions, audio: !!r.audioUrl };
   },
+});
+
+// ---------- the routine runner's tools (convex/routineRun.ts) ----------
+
+export const toolRunRoutine = internalMutation({
+  args: { ...vUser, routineName: v.string(), turnId: v.optional(v.id("turns")) },
+  returns: v.string(),
+  handler: async (ctx, { userId, routineName, turnId }) => {
+    const all = await ctx.db
+      .query("routines")
+      .withIndex("by_user_name", (q) => q.eq("userId", userId))
+      .collect();
+    const n = routineName.toLowerCase();
+    const routine = all.find((r) => r.name.toLowerCase() === n) ?? all.find((r) => r.name.toLowerCase().includes(n));
+    if (!routine) return `No saved routine called ${routineName}.`;
+    await startRun(ctx, userId, routine, turnId);
+    return `Running ${routine.name}: the app is recording its lines and will announce and start the first step in a few seconds. Keep your reply to one short sentence; don't describe the first step, the app says it.`;
+  },
+});
+
+export const toolRoutine = internalMutation({
+  args: {
+    ...vUser,
+    action: v.union(v.literal("next"), v.literal("skip"), v.literal("pause"), v.literal("resume"), v.literal("restart"), v.literal("stop")),
+    step: v.optional(v.number()),
+    startsAt: v.optional(v.number()),
+  },
+  returns: v.string(),
+  handler: async (ctx, { userId, action, step, startsAt }) =>
+    await routineControl(ctx, userId, action, { ...(step !== undefined ? { item: step } : {}), ...(startsAt ? { startsAt } : {}) }),
+});
+
+export const toolAdjustRoutineStep = internalMutation({
+  args: { ...vUser, durationSec: v.optional(v.number()), reps: v.optional(v.number()), sets: v.optional(v.number()), perSide: v.optional(v.boolean()) },
+  returns: v.string(),
+  handler: async (ctx, { userId, ...change }) => await adjustRoutine(ctx, userId, change),
 });

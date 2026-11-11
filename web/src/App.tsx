@@ -1,4 +1,5 @@
 import { useAction, useConvexAuth, useMutation, useQuery } from "convex/react";
+import type { FunctionReturnType } from "convex/server";
 import { useAuthActions } from "@convex-dev/auth/react";
 import { ConvexError } from "convex/values";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -7,37 +8,13 @@ import type { Doc, Id } from "../../convex/_generated/dataModel";
 import { audioLocked, loadCueClips, playCue, scheduleCue, speak, unlockAudio } from "./audio";
 import { keepClockSynced, serverToPerf } from "./clock";
 import { canListen, useListener } from "./listen";
-import { EMAIL_LINK, SignIn } from "./SignIn";
+import { Landing } from "./Landing";
 import { fmtMs, Xray } from "./Xray";
 
 export function App() {
   const { isAuthenticated, isLoading } = useConvexAuth();
   if (isLoading) return <main className="center fine">Loading…</main>;
-  return isAuthenticated ? <Coach /> : <Home />;
-}
-
-function Home() {
-  return (
-    <main className="home">
-      <h1>
-        Your coach, <span>in your ear.</span>
-      </h1>
-      <p>
-        Talk to it while you work out. It runs your timers, logs every set, remembers your history, and tells you what
-        to do next. Works here in the browser, or as an iPhone app with Apple Health.
-      </p>
-      <SignIn />
-      {!EMAIL_LINK && (
-        <ul className="examples">
-          <li>“I'm doing core today.”</li>
-          <li>“Starting my plank.” … “Done.”</li>
-          <li>“Ten squats at one thirty-five. Give me ninety seconds.”</li>
-          <li>“What's next?”</li>
-          <li>“What did I bench last week?”</li>
-        </ul>
-      )}
-    </main>
-  );
+  return isAuthenticated ? <Coach /> : <Landing />;
 }
 
 type Msg = Doc<"messages">;
@@ -79,13 +56,14 @@ function Coach() {
   const events = useQuery(api.timerFlow.events) as TimerEvent[] | undefined;
   const requests = useQuery(api.device.pending);
   const me = useQuery(api.users.me);
+  const run = useQuery(api.routineRun.current);
   const say = useMutation(api.conversation.say);
   const cueClips = useAction(api.coach.cueClips);
   const [xrayOn, setXrayOn] = useState(() => {
     try {
-      return localStorage.getItem("xray") !== "0";
+      return localStorage.getItem("xray") === "1";
     } catch {
-      return true;
+      return false;
     }
   });
   const [xrayFor, setXrayFor] = useState<Id<"messages"> | null>(null);
@@ -93,6 +71,7 @@ function Coach() {
   const [text, setText] = useState("");
   const [locked, setLocked] = useState(audioLocked());
   const [sendError, setSendError] = useState<string | null>(null);
+  const [nudgeClosed, setNudgeClosed] = useState(false);
 
   // Unlock sound on the first gesture anywhere.
   useEffect(() => {
@@ -138,7 +117,8 @@ function Coach() {
       if (seen.current.has(m._id)) continue;
       seen.current.add(m._id);
       if (m.role !== "coach") continue;
-      if (m.ack) playCue(m.text);
+      // An ack ("Starting.") is played by the cue scheduler, right after the start tone.
+      if (m.ack) continue;
       else {
         speak(m.text, m.audioUrl);
         if (!m.replyTo) notify("Coach", m.text);
@@ -225,20 +205,31 @@ function Coach() {
         </button>
       )}
 
+      {me?.demo && !nudgeClosed && (current?.sets.length ?? 0) >= 2 && (
+        <div className="nudge">
+          <span>Nice work. Add your email to keep this workout and your history.</span>
+          <button className="primary" onClick={() => setSettings(true)}>Keep it</button>
+          <button className="ghost" aria-label="Not now" onClick={() => setNudgeClosed(true)}>✕</button>
+        </div>
+      )}
+
       <section className="side">
-        {current?.workout && <Workout w={current.workout} sets={current.sets} />}
+        {run && <RoutineCard run={run} />}
+        {current?.workout && (current.sets.length > 0 || current.workout.title || current.workout.focus) && (
+          <Workout w={current.workout} sets={current.sets} />
+        )}
         {current?.activities.map((a) => (
           <Stopwatch key={a._id} a={a} />
         ))}
         {timers.map((t) => (
           <Timer key={t._id} t={t} />
         ))}
-        <Timeline events={events ?? []} />
+        {xrayOn && <Timeline events={events ?? []} />}
       </section>
 
       <section className="chat" ref={chat}>
-        {messages?.length === 0 && (
-          <p className="fine center">Say “I'm doing legs today” or “start a 45 second plank”.</p>
+        {messages && !messages.some((m) => m.role === "user") && (
+          <Welcome mic={canListen} onPick={(t) => send(t)} />
         )}
         {messages?.map((m) => (
           <Message key={m._id} m={m} xray={xrayOn} onXray={() => setXrayFor(m._id)} />
@@ -304,17 +295,93 @@ function Coach() {
   );
 }
 
+const STARTERS = [
+  "Plan me a 10-minute core workout",
+  "Start a 30 second plank",
+  "I just did 10 push-ups",
+  "Give me 45 seconds rest",
+];
+
+/** The first screen: what the coach does, and one tap to try it. */
+function Welcome({ mic, onPick }: { mic: boolean; onPick: (t: string) => void }) {
+  return (
+    <div className="welcome">
+      <div className="msg coach">
+        Hey, I'm your coach. Tell me what you're training and I'll run the clock, count you down and log every set.
+        {mic ? " Tap the mic and just talk, or pick one:" : " Type it, or pick one:"}
+      </div>
+      <div className="starters">
+        {STARTERS.map((s) => (
+          <button key={s} onClick={() => onPick(s)}>
+            {s}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function Message({ m, xray, onXray }: { m: Msg; xray: boolean; onXray: () => void }) {
   if (m.ack) return <div className="ack">⚡ {m.text}</div>;
   return (
     <div className={`msg ${m.role}`}>
       <div>{m.text}</div>
-      {m.actions?.length ? <div className="actions">{m.actions.join(" · ")}</div> : null}
+      {xray && m.actions?.length ? <div className="actions">{m.actions.join(" · ")}</div> : null}
       {xray && (
         <button className="xray-btn" onClick={onXray}>
           X-ray
         </button>
       )}
+    </div>
+  );
+}
+
+type Run = NonNullable<FunctionReturnType<typeof api.routineRun.current>>;
+
+/** The routine as it runs: what's done, what's on, what's left, and the buttons to steer it. */
+function RoutineCard({ run }: { run: Run }) {
+  const press = useMutation(api.routineRun.press);
+  const go = (action: "next" | "skip" | "pause" | "resume" | "stop") => press({ action, item: run.item + 1 });
+  const status =
+    run.status === "preparing" ? "Starting…" : run.status === "paused" ? "Paused" : run.status === "waiting" ? "Say “done” when finished" : null;
+  return (
+    <div className="card routine">
+      <div className="row between">
+        <b>{run.name}</b>
+        <span className="fine">
+          {status ?? `Step ${Math.min(run.item + 1, run.items.length)} of ${run.items.length}`}
+        </span>
+      </div>
+      <ol className="steps-list">
+        {run.items.map((it, i) => {
+          const state = i < run.item ? "done" : i === run.item ? "now" : "next";
+          const sets = Math.max(1, it.sets ?? 1);
+          return (
+            <li key={i} className={state}>
+              <span className="mark">{state === "done" ? "✓" : i + 1}</span>
+              <span className="what">{it.label}</span>
+              {state === "now" && sets > 1 && <span className="fine">set {run.set + 1} of {sets}</span>}
+            </li>
+          );
+        })}
+      </ol>
+      <div className="row end">
+        {run.status === "waiting" && (
+          <button className="primary" onClick={() => go("next")}>
+            Done
+          </button>
+        )}
+        {run.status === "running" && <button onClick={() => go("pause")}>Pause</button>}
+        {run.status === "paused" && (
+          <button className="primary" onClick={() => go("resume")}>
+            Resume
+          </button>
+        )}
+        {run.status !== "preparing" && <button onClick={() => go("skip")}>Skip</button>}
+        <button className="ghost" onClick={() => go("stop")}>
+          Stop
+        </button>
+      </div>
     </div>
   );
 }
@@ -365,13 +432,26 @@ function Timer({ t }: { t: Doc<"timers"> }) {
   const now = useNow(200);
   const extend = useMutation(api.training.extendTimer);
   const cancel = useMutation(api.training.cancelTimer);
-  const left = Math.max(0, t.endsAt - now);
-  const frac = Math.min(1, left / (t.durationSec * 1000));
+  // Per side: the clock shows the side you're on, and switches at the halfway point.
+  const per = t.perSideSec ? t.perSideSec * 1000 : null;
+  const secondSide = per !== null && now - t.startedAt >= per;
+  const segEnd = per !== null && !secondSide ? t.startedAt + per : t.endsAt;
+  const segLen = per ?? t.durationSec * 1000;
+  const waiting = now < t.startedAt; // a routine step, about to start
+  const left = waiting ? (per ?? t.durationSec * 1000) : Math.max(0, segEnd - now);
+  const frac = Math.min(1, left / segLen);
   const s = Math.ceil(left / 1000);
   return (
     <div className="card timer">
       <div className="row between">
-        <b>{t.label}</b>
+        <b>
+          {t.label}
+          {waiting ? (
+            <span className="fine"> · get ready</span>
+          ) : (
+            per !== null && <span className="fine"> · {secondSide ? "Side 2 of 2" : "Side 1 of 2"}</span>
+          )}
+        </b>
         <span className="big">
           {Math.floor(s / 60)}:{String(s % 60).padStart(2, "0")}
         </span>

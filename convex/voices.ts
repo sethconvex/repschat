@@ -18,22 +18,24 @@ export const list = query({
 });
 
 /** The words the app speaks on its own during countdowns. */
-export const CUES = ["Ten seconds.", "Five.", "Four.", "Three.", "Two.", "One.", "Time!", "Rest's over. Let's go.", "Starting."] as const;
+export const CUES = ["Ten seconds.", "Five.", "Four.", "Three.", "Two.", "One.", "Time!", "Rest's over. Let's go.", "Starting.", "Switch sides."] as const;
 
 export const cachedCue = internalQuery({
   args: { voiceId: v.string(), text: v.string() },
-  returns: v.union(v.null(), v.string()),
+  returns: v.union(v.null(), v.object({ url: v.string(), verified: v.union(v.boolean(), v.null()) })),
   handler: async (ctx, { voiceId, text }) => {
     const row = await ctx.db
       .query("cueClips")
       .withIndex("by_voice_text", (q) => q.eq("voiceId", voiceId).eq("text", text))
       .unique();
-    return row ? await ctx.storage.getUrl(row.storageId) : null;
+    const url = row && (await ctx.storage.getUrl(row.storageId));
+    return url ? { url, verified: row.verified ?? null } : null;
   },
 });
 
+/** Save (or replace) a voice's clip for a cue. */
 export const saveCue = internalMutation({
-  args: { voiceId: v.string(), text: v.string(), storageId: v.id("_storage") },
+  args: { voiceId: v.string(), text: v.string(), storageId: v.id("_storage"), verified: v.boolean() },
   returns: v.null(),
   handler: async (ctx, args) => {
     const row = await ctx.db
@@ -41,6 +43,22 @@ export const saveCue = internalMutation({
       .withIndex("by_voice_text", (q) => q.eq("voiceId", args.voiceId).eq("text", args.text))
       .unique();
     if (!row) await ctx.db.insert("cueClips", args);
+    else {
+      if (row.storageId !== args.storageId) await ctx.storage.delete(row.storageId);
+      await ctx.db.patch(row._id, { storageId: args.storageId, verified: args.verified });
+    }
     return null;
   },
+});
+
+export const cueRow = internalQuery({
+  args: { voiceId: v.string(), text: v.string() },
+  returns: v.union(v.null(), v.id("_storage")),
+  handler: async (ctx, { voiceId, text }) =>
+    (
+      await ctx.db
+        .query("cueClips")
+        .withIndex("by_voice_text", (q) => q.eq("voiceId", voiceId).eq("text", text))
+        .unique()
+    )?.storageId ?? null,
 });

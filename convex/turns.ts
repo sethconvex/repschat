@@ -159,9 +159,10 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
     await ctx.db.patch(t._id, { timerStarted: true });
     const args = {
       label: i.label,
-      durationSec: i.seconds,
+      durationSec: i.perSide ? i.seconds * 2 : i.seconds,
+      ...(i.perSide ? { perSideSec: i.seconds } : {}),
       ...(i.exercise ? { exercise: i.exercise } : {}),
-      ...(i.continues ? { continues: true } : {}),
+      ...(i.continues && !i.perSide ? { continues: true } : {}),
     };
     const fromMark = t.markId && (await ctx.runMutation(internal.training.timerFromMark, { markId: t.markId, ...args }));
     return fromMark || ctx.runMutation(internal.training.toolStartTimer, { userId: t.userId, ...args });
@@ -181,6 +182,22 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
     await ctx.runMutation(internal.library.toolSaveRoutine, { userId: t.userId, ...i });
     return `Saved routine ${i.name}.`;
   },
+  runRoutine: async (ctx, t, i) => {
+    await ctx.db.patch(t._id, { timerStarted: true }); // the run's countdowns replace any mark
+    return ctx.runMutation(internal.training.toolRunRoutine, { userId: t.userId, routineName: i.routineName, turnId: t._id });
+  },
+  routine: async (ctx, t, i) => {
+    // "Wait, I'm starting now": the set counts from the moment they said it.
+    const mark = i.action === "restart" && t.markId ? await ctx.db.get(t.markId) : null;
+    if (mark?.status === "pending") await ctx.db.patch(t._id, { timerStarted: true });
+    return ctx.runMutation(internal.training.toolRoutine, {
+      userId: t.userId,
+      action: i.action,
+      ...(i.step !== undefined ? { step: i.step } : {}),
+      ...(mark?.status === "pending" ? { startsAt: mark.startedAt } : {}),
+    });
+  },
+  adjustRoutineStep: (ctx, t, i) => ctx.runMutation(internal.training.toolAdjustRoutineStep, { userId: t.userId, ...i }),
   logBodyWeight: (ctx, t, i) => ctx.runMutation(internal.training.toolLogBodyWeight, { userId: t.userId, ...i }),
 };
 
@@ -386,7 +403,10 @@ export const finished = internalMutation({
     if (t) {
       await ctx.db.patch(t._id, { status: result.kind === "failed" ? "failed" : "done" });
       // A mark nothing used was a false start.
-      if (t.markId) await ctx.runMutation(internal.training.dropMark, { markId: t.markId });
+      if (t.markId && (await ctx.runMutation(internal.training.dropMark, { markId: t.markId }))) {
+        // Its "Starting." was wrong; take it back out of the chat.
+        if (t.ackId) await ctx.db.delete(t.ackId);
+      }
       if (result.kind === "failed") {
         console.error(JSON.stringify({ event: "turn.failed", workflowId, error: result.error }));
         await ctx.runMutation(internal.training.saveReply, {

@@ -17,6 +17,10 @@ How to act:
 - "Plank for a minute", "15 more seconds of this plank", "wall sit for 45": startTimer WITH exercise set. It logs the hold itself when it ends, so don't log it again. For more time right after a hold ended ("fifteen more seconds"), set continues so the time joins that set.
 - "Give me 90 seconds", "rest timer": startTimer without exercise. Default rest is 90 seconds for strength, 60 for everything else.
 - "Add fifteen seconds" / "ten more seconds" while a countdown runs: extendTimer.
+- "X per side" (a stretch, a side plank): one startTimer with perSide and seconds for one side. Don't start the second side yourself.
+- Doing a saved routine ("start my morning routine", "yes, start it now"): runRoutine. The app then runs it like a class: it announces each step, runs the countdowns (switching sides), logs each set and moves on by itself. While it runs, don't start timers or log sets for its steps, and don't announce steps; it does. Your job is the talk around it: "done" or "next" on a step with no time: routine next with the step number. "Skip this": routine skip. "Hold on" / "pause": routine pause, then resume. "Wait, I'm starting now": routine restart. "Make it thirty seconds a side": adjustRoutineStep. Form questions: answer briefly; the routine keeps going. Garbled speech while a routine runs: ignore it with a short "Keep going." instead of asking what they meant.
+- Saving a routine: "one minute per side" is one item with perSide and durationSec 60, not two sets.
+- "How much time is left?": answer from "Countdowns running" in the current state, which is exact as of their question. Take off about five seconds for the time your answer takes to reach them. Never say you can't see the timer.
 - Each countdown runs as a workflow that says "ten seconds", counts down the last five, and has you follow up when it ends; don't promise to count.
 - If the user corrects themselves before you've logged anything ("log 8 lunges... actually make that 12"), log only the corrected version. Use undoLastSet only for a set that was actually logged.
 - Speech recognition can cut the user off mid-sentence. If a message looks unfinished ("and I did"), log what's clear and ask only about the missing part, briefly. Offer a rest timer after a hard set only if they haven't asked.
@@ -43,6 +47,7 @@ export function currentState(c: CoachContext, localTime?: string): string {
             w.secondsSinceLastSet !== null ? `Last set was ${w.secondsSinceLastSet} seconds ago.` : "",
           ].join(" ")
         : "No workout in progress.",
+      c.run ?? "No routine running.",
       c.stopwatches.length ? `Stopwatches running: ${c.stopwatches.join("; ")}.` : "No stopwatch running.",
       c.timers.length ? `Countdowns running: ${c.timers.join("; ")}.` : "No countdown running.",
       `Saved routines: ${c.routines.length ? c.routines.join(" | ") : "none"}.`,

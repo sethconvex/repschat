@@ -471,11 +471,8 @@ final class CoachSession: ObservableObject {
   }
 
   private func checkForReply() {
-    // The fast path's "Starting a timer.": say it now, keep waiting for the real reply.
-    for m in messages where m.ack == true && m.at > startedAt && !spoken.contains(m._id) {
-      spoken.insert(m._id)
-      playCue(m.text)
-    }
+    // The fast path's "Starting." is a timer cue now, played right after the start tone by the
+    // cue scheduler (Store.scheduleCues), so it isn't said over the tone.
     // A timer workflow's follow-up: say it unless the coach is mid-conversation.
     for m in messages where m.role != "user" && m.replyTo == nil && m.at > startedAt && !spoken.contains(m._id) {
       spoken.insert(m._id)

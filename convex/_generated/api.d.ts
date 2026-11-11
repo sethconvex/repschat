@@ -26,6 +26,7 @@ import type * as library from "../library.js";
 import type * as modelCalls from "../modelCalls.js";
 import type * as push from "../push.js";
 import type * as pushSend from "../pushSend.js";
+import type * as routineRun from "../routineRun.js";
 import type * as timerFlow from "../timerFlow.js";
 import type * as training from "../training.js";
 import type * as turns from "../turns.js";
@@ -59,6 +60,7 @@ declare const fullApi: ApiFromModules<{
   modelCalls: typeof modelCalls;
   push: typeof push;
   pushSend: typeof pushSend;
+  routineRun: typeof routineRun;
   timerFlow: typeof timerFlow;
   training: typeof training;
   turns: typeof turns;

@@ -14,6 +14,8 @@ export const vRoutineItem = v.object({
   distance: v.optional(v.number()),
   distanceUnit: v.optional(v.string()),
   restSec: v.optional(v.number()),
+  // durationSec is one side; the routine runner times both sides in one countdown.
+  perSide: v.optional(v.boolean()),
   notes: v.optional(v.string()),
 });
 
@@ -66,6 +68,8 @@ export default defineSchema({
     joinedIds: v.optional(v.array(v.string())),
     // The moment the fast path marked ("OK, starting"): a pending timer row (convex/fast.ts).
     markId: v.optional(v.id("timers")),
+    // The fast path's "Starting." message: removed if the coach didn't use the mark.
+    ackId: v.optional(v.id("messages")),
     // The coach call was over the user's AI budget: the turn ends with a plain answer.
     limited: v.optional(v.boolean()),
     timerStarted: v.optional(v.boolean()),
@@ -141,6 +145,30 @@ export default defineSchema({
     items: v.array(vRoutineItem),
   }).index("by_user_name", ["userId", "name"]),
 
+  // A routine being run (convex/routineRun.ts): where it is, and its spoken transitions.
+  routineRuns: defineTable({
+    userId: v.id("users"),
+    routineId: v.id("routines"),
+    name: v.string(),
+    items: v.array(vRoutineItem),
+    status: v.union(
+      v.literal("preparing"),
+      v.literal("running"),
+      v.literal("waiting"),
+      v.literal("paused"),
+      v.literal("done"),
+      v.literal("stopped"),
+    ),
+    item: v.number(),
+    set: v.number(),
+    timerId: v.optional(v.id("timers")),
+    // Each transition line, recorded when the run starts so moving on never waits on speech.
+    lines: v.array(v.object({ key: v.string(), text: v.string(), url: v.optional(v.string()) })),
+    startedAt: v.number(),
+    // The coach turn that started it: the first line waits for that turn's reply.
+    turnId: v.optional(v.id("turns")),
+  }).index("by_user_status", ["userId", "status"]),
+
   // A workout session, from "let's go" to "I'm done".
   workouts: defineTable({
     userId: v.id("users"),
@@ -192,6 +220,14 @@ export default defineSchema({
     status: v.union(v.literal("pending"), v.literal("running"), v.literal("done"), v.literal("cancelled")),
     // More time on the hold that just ended: its time is added to that set.
     continues: v.optional(v.boolean()),
+    // "One minute per side": the countdown covers both sides, says "Switch sides." after this
+    // many seconds, and logs a set per side.
+    perSideSec: v.optional(v.number()),
+    // A routine run's step (convex/routineRun.ts): when it ends, the run moves on.
+    runId: v.optional(v.id("routineRuns")),
+    // The follow-up line, written and recorded before the end (convex/timerFlow.ts). Used only
+    // if nothing changed since: same end time, and the user hasn't said anything.
+    prepared: v.optional(v.object({ text: v.string(), audioUrl: v.optional(v.string()), at: v.number(), endsAt: v.number() })),
     // The workflow that drives this countdown (convex/timerFlow.ts).
     workflowId: v.optional(v.string()),
   }).index("by_user_status", ["userId", "status"]),
@@ -240,6 +276,8 @@ export default defineSchema({
     voiceId: v.string(),
     text: v.string(),
     storageId: v.id("_storage"),
+    // A transcription of the clip said its words. False: no attempt did; it's the best we have.
+    verified: v.optional(v.boolean()),
   }).index("by_voice_text", ["voiceId", "text"]),
 
   messages: defineTable({

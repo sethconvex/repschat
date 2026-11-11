@@ -1,0 +1,372 @@
+// The routine runner: a saved routine played straight through, like a class.
+//
+// "Start my Morning routine" makes a run. Every line it will say between steps ("First up:
+// seated side bend, one minute a side.", "Set two of three.", "Next: cat-cow, ten reps. Say done
+// when you finish.") is recorded once, up front, so moving on never waits for a model or for
+// speech. Then each step plays by itself: the line, a short lead-in, the start tone, the
+// countdown with its cues ("Switch sides." for a per-side hold), the set logged, the next line.
+// A step with no time (reps) waits for "done" (said, or the Done button). The coach model only
+// handles talk: pause, skip, restart, "make it thirty seconds", form questions.
+
+import { v } from "convex/values";
+import { internal } from "./_generated/api";
+import type { Doc, Id } from "./_generated/dataModel";
+import { internalAction, internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";
+import { speakText } from "./coach";
+import { addSets, canonicalName, cancelTimerRow, dropTimerRow, ensureWorkout, startTimerFor } from "./training";
+import { requireUserId } from "./users";
+
+type Item = Doc<"routineRuns">["items"][number];
+type Pos = { item: number; set: number };
+
+const ACTIVE = ["preparing", "running", "waiting", "paused"] as const;
+
+const timed = (it: Item) => !!it.durationSec && it.durationSec > 0;
+const setsOf = (it: Item) => Math.max(1, Math.round(it.sets ?? 1));
+
+const WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve"];
+const num = (n: number) => WORDS[n] ?? String(n);
+
+function spokenDuration(sec: number) {
+  const s = Math.round(sec);
+  if (s < 60) return `${num(s)} seconds`;
+  const m = Math.floor(s / 60), r = s % 60;
+  const mins = m === 1 ? "one minute" : `${num(m)} minutes`;
+  return r ? `${mins} ${num(r)} seconds` : mins;
+}
+
+/** "Threaded needle, ten seconds a side, three sets" */
+function phrase(it: Item) {
+  const parts = [it.exercise];
+  if (timed(it)) parts.push(`${spokenDuration(it.durationSec!)}${it.perSide ? " a side" : ""}`);
+  else if (it.reps) parts.push(`${num(it.reps)} reps${it.perSide ? " a side" : ""}`);
+  if (setsOf(it) > 1) parts.push(`${num(setsOf(it))} sets`);
+  return parts.join(", ");
+}
+
+const DONE_HINT = " Say done when you finish.";
+
+function planLines(items: Item[]) {
+  const lines: Array<{ key: string; text: string }> = [];
+  items.forEach((it, i) => {
+    const hint = timed(it) ? "" : DONE_HINT;
+    lines.push({ key: `${i}:0`, text: `${i === 0 ? "First up" : "Next"}: ${phrase(it)}.${hint}` });
+    for (let s = 1; s < setsOf(it); s++) {
+      lines.push({ key: `${i}:${s}`, text: `Set ${num(s + 1)} of ${num(setsOf(it))}.${hint}` });
+    }
+  });
+  lines.push({ key: "end", text: "That's the whole routine. Nice work." });
+  return lines;
+}
+
+/** Roughly how long a line takes to say, so the countdown starts after it. */
+const speechMs = (text: string) => 700 + text.split(/\s+/).length * 330;
+const GET_READY_MS = 1500;
+
+async function activeRun(ctx: QueryCtx, userId: Id<"users">) {
+  for (const status of ACTIVE) {
+    const r = await ctx.db
+      .query("routineRuns")
+      .withIndex("by_user_status", (q) => q.eq("userId", userId).eq("status", status))
+      .first();
+    if (r) return r;
+  }
+  return null;
+}
+
+/** How long until the coach finishes what it's saying now (apps queue speech, never overlap). */
+async function talkingFor(ctx: QueryCtx, userId: Id<"users">, now: number) {
+  const recent = await ctx.db
+    .query("messages")
+    .withIndex("by_user_at", (q) => q.eq("userId", userId).gt("at", now - 15_000))
+    .collect();
+  let busyUntil = now;
+  for (const m of recent) if (m.role === "coach" && !m.ack) busyUntil = Math.max(busyUntil, m.at + speechMs(m.text));
+  return busyUntil - now;
+}
+
+/** Post a line. Returns how long until it has been said: after anything still being said. */
+async function say(ctx: MutationCtx, run: Doc<"routineRuns">, key: string) {
+  const line = run.lines.find((l) => l.key === key);
+  if (!line) return 0;
+  const now = Date.now();
+  const before = await talkingFor(ctx, run.userId, now);
+  await ctx.db.insert("messages", {
+    userId: run.userId,
+    role: "coach",
+    text: line.text,
+    ...(line.url ? { audioUrl: line.url } : {}),
+    at: now,
+  });
+  return before + speechMs(line.text);
+}
+
+async function stopCurrentTimer(ctx: MutationCtx, run: Doc<"routineRuns">, log: boolean) {
+  const t = run.timerId ? await ctx.db.get(run.timerId) : null;
+  if (t?.status === "running") await (log ? cancelTimerRow(ctx, t) : dropTimerRow(ctx, t));
+}
+
+/**
+ * Play a step: say its line (unless `quiet`), then start its countdown after the line and a
+ * short lead-in, or wait for "done" if it has no time. `startsAt` starts the countdown at a
+ * given moment instead (the moment they said "starting").
+ */
+async function playStep(ctx: MutationCtx, run: Doc<"routineRuns">, pos: Pos, opts: { quiet?: boolean; startsAt?: number } = {}) {
+  const it = run.items[pos.item];
+  if (!it) {
+    await ctx.db.patch(run._id, { status: "done", timerId: undefined });
+    await say(ctx, run, "end");
+    return;
+  }
+  const spoken = opts.quiet ? 0 : await say(ctx, run, `${pos.item}:${pos.set}`);
+  if (!timed(it)) {
+    await ctx.db.patch(run._id, { ...pos, status: "waiting", timerId: undefined });
+    return;
+  }
+  const rest = pos.set > 0 && it.restSec ? it.restSec * 1000 : 0;
+  const startsAt = opts.startsAt ?? Date.now() + Math.max(spoken + GET_READY_MS, rest);
+  const perSide = it.perSide ? it.durationSec! : undefined;
+  const timerId = await startTimerFor(
+    ctx,
+    run.userId,
+    it.exercise,
+    perSide ? perSide * 2 : it.durationSec!,
+    it.exercise,
+    false,
+    perSide,
+    { startsAt, runId: run._id },
+  );
+  await ctx.db.patch(run._id, { ...pos, status: "running", timerId });
+}
+
+function nextPos(run: Doc<"routineRuns">, pos: Pos): Pos {
+  const it = run.items[pos.item];
+  return it && pos.set + 1 < setsOf(it) ? { item: pos.item, set: pos.set + 1 } : { item: pos.item + 1, set: 0 };
+}
+
+/** Log a step with no countdown (reps) as done. */
+async function logUntimed(ctx: MutationCtx, run: Doc<"routineRuns">) {
+  const it = run.items[run.item];
+  if (!it) return;
+  await addSets(ctx, run.userId, {
+    exercise: it.exercise,
+    ...(it.reps ? { reps: it.reps } : {}),
+    ...(it.weight ? { weight: it.weight, weightUnit: it.weightUnit } : {}),
+    ...(it.distance ? { distance: it.distance, distanceUnit: it.distanceUnit } : {}),
+  });
+}
+
+// ---------- starting ----------
+
+export async function startRun(ctx: MutationCtx, userId: Id<"users">, routine: Doc<"routines">, turnId?: Id<"turns">) {
+  const old = await activeRun(ctx, userId);
+  if (old) await stopRun(ctx, old);
+  const workoutId = await ensureWorkout(ctx, userId);
+  await ctx.db.patch(workoutId, { routineId: routine._id, ...(routine.focus ? { focus: routine.focus } : {}) });
+  const runId = await ctx.db.insert("routineRuns", {
+    userId,
+    routineId: routine._id,
+    name: routine.name,
+    items: routine.items,
+    status: "preparing",
+    item: 0,
+    set: 0,
+    lines: planLines(routine.items),
+    startedAt: Date.now(),
+    ...(turnId ? { turnId } : {}),
+  });
+  await ctx.scheduler.runAfter(0, internal.routineRun.prepare, { runId });
+  return runId;
+}
+
+async function stopRun(ctx: MutationCtx, run: Doc<"routineRuns">) {
+  await stopCurrentTimer(ctx, run, true);
+  await ctx.db.patch(run._id, { status: "stopped", timerId: undefined });
+}
+
+export const runInfo = internalQuery({
+  args: { runId: v.id("routineRuns") },
+  handler: async (ctx, { runId }) => {
+    const run = await ctx.db.get(runId);
+    if (!run) return null;
+    const user = await ctx.db.get(run.userId);
+    return { lines: run.lines, voiceId: user?.voiceId ?? null };
+  },
+});
+
+/** Record every transition line at once (in parallel), then play the first step. */
+export const prepare = internalAction({
+  args: { runId: v.id("routineRuns") },
+  returns: v.null(),
+  handler: async (ctx, { runId }) => {
+    const info = await ctx.runQuery(internal.routineRun.runInfo, { runId });
+    if (!info) return null;
+    const urls = await Promise.all(info.lines.map((l) => speakText(ctx, l.text, info.voiceId)));
+    await ctx.runMutation(internal.routineRun.begin, {
+      runId,
+      lines: info.lines.map((l, i) => ({ key: l.key, text: l.text, ...(urls[i] ? { url: urls[i]! } : {}) })),
+    });
+    return null;
+  },
+});
+
+export const begin = internalMutation({
+  args: { runId: v.id("routineRuns"), lines: v.array(v.object({ key: v.string(), text: v.string(), url: v.optional(v.string()) })) },
+  returns: v.null(),
+  handler: async (ctx, { runId, lines }) => {
+    const run = await ctx.db.get(runId);
+    if (!run || run.status !== "preparing") return null;
+    await ctx.db.patch(runId, { lines });
+    // The coach's "Here we go" first, then the routine (give up waiting after 15 seconds).
+    const turn = run.turnId ? await ctx.db.get(run.turnId) : null;
+    if (turn && !turn.replied && turn.status === "running" && Date.now() - run.startedAt < 15_000) {
+      await ctx.scheduler.runAfter(300, internal.routineRun.begin, { runId, lines });
+      return null;
+    }
+    await playStep(ctx, { ...run, lines }, { item: 0, set: 0 });
+    return null;
+  },
+});
+
+/** A step's countdown ended (training.finishTimer): on to the next. */
+export const stepEnded = internalMutation({
+  args: { runId: v.id("routineRuns"), timerId: v.id("timers") },
+  returns: v.null(),
+  handler: async (ctx, { runId, timerId }) => {
+    const run = await ctx.db.get(runId);
+    if (!run || run.status !== "running" || run.timerId !== timerId) return null;
+    await playStep(ctx, run, nextPos(run, run));
+    return null;
+  },
+});
+
+// ---------- control (the coach's tools, the fast path and the app's buttons) ----------
+
+export type Action = "next" | "skip" | "pause" | "resume" | "restart" | "stop";
+
+/**
+ * `item` (1-based) is the step the caller thinks is current: "next" from the coach and from the
+ * fast path can both arrive for one "done", and only the first moves on.
+ */
+export async function control(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+  action: Action,
+  opts: { item?: number; startsAt?: number } = {},
+): Promise<string> {
+  const run = await activeRun(ctx, userId);
+  if (!run) return "No routine is running.";
+  const here = run.items[run.item];
+  if (opts.item !== undefined && opts.item !== run.item + 1) {
+    return `Already on step ${run.item + 1} (${here?.exercise ?? "the end"}); nothing changed.`;
+  }
+  if (run.status === "preparing" && action !== "stop") return "The routine is still starting.";
+  switch (action) {
+    case "next":
+    case "skip": {
+      if (run.status === "waiting" && action === "next") await logUntimed(ctx, run);
+      await stopCurrentTimer(ctx, run, action === "next"); // "next" keeps the time held
+      await playStep(ctx, run, nextPos(run, run));
+      const after = await ctx.db.get(run._id);
+      return after?.status === "done"
+        ? "That was the last step; the routine is done."
+        : `Moved on to ${describePos(after!)}; its line is playing.`;
+    }
+    case "pause":
+      await stopCurrentTimer(ctx, run, false);
+      await ctx.db.patch(run._id, { status: "paused", timerId: undefined });
+      return `Paused on ${describePos(run)}. The current set will start over on resume.`;
+    case "resume":
+    case "restart":
+      await stopCurrentTimer(ctx, run, false);
+      await playStep(ctx, run, run, { quiet: true, startsAt: opts.startsAt });
+      return `${action === "resume" ? "Resumed" : "Restarted"} ${describePos(run)}${opts.startsAt ? ", counting from when they said it" : ""}.`;
+    case "stop":
+      await stopRun(ctx, run);
+      return "Stopped the routine; anything held so far is logged.";
+  }
+}
+
+/** Change the current step ("make it thirty seconds a side") and start it over. */
+export async function adjust(
+  ctx: MutationCtx,
+  userId: Id<"users">,
+  change: { durationSec?: number; reps?: number; sets?: number; perSide?: boolean },
+): Promise<string> {
+  const run = await activeRun(ctx, userId);
+  if (!run || run.status === "preparing") return "No routine is running.";
+  const items = run.items.map((it, i) => (i === run.item ? { ...it, ...change } : it));
+  await ctx.db.patch(run._id, { items });
+  const updated = { ...run, items };
+  await stopCurrentTimer(ctx, run, false);
+  if (run.status !== "paused") await playStep(ctx, updated, run, { quiet: true });
+  return `Changed ${run.items[run.item]?.exercise} to ${phrase(items[run.item]!)} for this run${run.status === "paused" ? "" : "; this set starts over"}.`;
+}
+
+function describePos(run: Doc<"routineRuns">) {
+  const it = run.items[run.item];
+  if (!it) return "the end";
+  return `${it.exercise}${setsOf(it) > 1 ? `, set ${run.set + 1} of ${setsOf(it)}` : ""}`;
+}
+
+/** For the coach's current state: exactly where the run is. */
+export async function describeRun(ctx: QueryCtx, userId: Id<"users">, now: number): Promise<string | null> {
+  const run = await activeRun(ctx, userId);
+  if (!run) return null;
+  const it = run.items[run.item];
+  const t = run.timerId ? await ctx.db.get(run.timerId) : null;
+  let where = `step ${run.item + 1} of ${run.items.length}, ${describePos(run)}`;
+  if (run.status === "preparing") where = "starting (recording its lines)";
+  else if (run.status === "waiting") where += `: waiting for them to say done (${phrase(it!)})`;
+  else if (run.status === "paused") where += ": paused";
+  else if (t) {
+    if (now < t.startedAt) where += `: about to start (in ${Math.ceil((t.startedAt - now) / 1000)} seconds)`;
+    else {
+      const left = Math.max(0, Math.round((t.endsAt - now) / 1000));
+      if (t.perSideSec) {
+        const into = Math.round((now - t.startedAt) / 1000);
+        const side = into < t.perSideSec ? 1 : 2;
+        where += `, side ${side} of 2: ${side === 1 ? t.perSideSec - into : left} seconds remaining on this side`;
+      } else where += `: ${left} seconds remaining`;
+    }
+  }
+  const rest = run.items.slice(run.item + 1).map(phrase);
+  return `Routine "${run.name}" is running itself: ${where}. ${rest.length ? `Still to come: ${rest.join("; ")}.` : "This is the last step."}`;
+}
+
+// ---------- the app ----------
+
+export const current = query({
+  args: {},
+  handler: async (ctx) => {
+    const userId = await requireUserId(ctx);
+    const run = await activeRun(ctx, userId);
+    if (!run) return null;
+    return {
+      _id: run._id,
+      name: run.name,
+      status: run.status,
+      item: run.item,
+      set: run.set,
+      items: await Promise.all(
+        run.items.map(async (it) => ({ ...it, canonical: await canonicalName(ctx, userId, it.exercise), label: phrase(it) })),
+      ),
+    };
+  },
+});
+
+export const press = mutation({
+  args: { action: v.union(v.literal("next"), v.literal("skip"), v.literal("pause"), v.literal("resume"), v.literal("stop")), item: v.number() },
+  returns: v.string(),
+  handler: async (ctx, { action, item }) => {
+    const userId = await requireUserId(ctx);
+    return await control(ctx, userId, action, { item });
+  },
+});
+
+export const activeRunOf = internalQuery({
+  args: { userId: v.id("users") },
+  handler: async (ctx, { userId }) => await activeRun(ctx, userId),
+});
+
+export { activeRun };

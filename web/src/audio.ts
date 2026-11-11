@@ -140,7 +140,7 @@ function toneAt(t: number) {
     o.type = "sine";
     const s = t + i * 0.16;
     g.gain.setValueAtTime(0, s);
-    g.gain.linearRampToValueAtTime(0.35, s + 0.01);
+    g.gain.linearRampToValueAtTime(0.6, s + 0.01);
     g.gain.exponentialRampToValueAtTime(0.001, s + 0.14);
     o.connect(g).connect(c.destination);
     o.start(s);
