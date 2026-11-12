@@ -310,12 +310,17 @@ export const forDelivery = internalQuery({
 /** The finished turn's spoken reply and the writes it made, for `messages`. */
 export const outcome = internalQuery({
   args: { threadId: v.string(), promptMessageId: v.string(), joinedIds: v.optional(v.array(v.string())) },
-  returns: v.object({ text: v.string(), actions: v.array(v.string()) }),
+  returns: v.object({ text: v.string(), actions: v.array(v.string()), shows: v.array(v.string()) }),
   handler: async (ctx, { threadId, promptMessageId, joinedIds }) => {
     const { mine } = await turnMessages(ctx, threadId, promptMessageId, joinedIds);
     const actions: string[] = [];
+    const shows: string[] = [];
     for (const m of mine) {
       for (const p of partsOf(m)) {
+        const input = p.type === "tool-call" ? (p.input ?? p.args) : null;
+        if (p.type === "tool-call" && p.toolName === "howTo" && typeof input?.exercise === "string" && !shows.includes(input.exercise)) {
+          shows.push(input.exercise);
+        }
         if (p.type === "tool-result" && STEP_TOOLS.has(p.toolName)) {
           const out = p.output?.value ?? p.output ?? p.result;
           const s = typeof out === "string" ? out : JSON.stringify(out);
@@ -324,7 +329,7 @@ export const outcome = internalQuery({
       }
     }
     const last = mine.filter((m) => m.message?.role === "assistant").at(-1);
-    return { text: (last?.text ?? "").trim(), actions };
+    return { text: (last?.text ?? "").trim(), actions, shows };
   },
 });
 

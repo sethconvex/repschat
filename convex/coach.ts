@@ -40,7 +40,7 @@ export async function speakText(ctx: ActionCtx, text: string, voiceId: string | 
 export async function speakReply(ctx: ActionCtx, a: { turnId: Id<"turns">; speak?: boolean }) {
   const t = await ctx.runQuery(internal.turns.forDelivery, { turnId: a.turnId });
   if (t.replied) return;
-  const { text, actions } = await ctx.runQuery(internal.turns.outcome, { threadId: t.threadId, promptMessageId: t.promptMessageId, joinedIds: t.joinedIds });
+  const { text, actions, shows } = await ctx.runQuery(internal.turns.outcome, { threadId: t.threadId, promptMessageId: t.promptMessageId, joinedIds: t.joinedIds });
   const spoken = text || "Done.";
   const voice = await ctx.runQuery(internal.users.voiceOf, { userId: t.userId });
   const t1 = Date.now();
@@ -51,6 +51,7 @@ export async function speakReply(ctx: ActionCtx, a: { turnId: Id<"turns">; speak
     replyTo: t.replyTo,
     text: spoken,
     actions,
+    ...(shows.length ? { shows } : {}),
     ...(audioUrl ? { audioUrl } : {}),
   });
   await ctx.runMutation(internal.xray.record, {

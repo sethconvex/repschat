@@ -312,6 +312,8 @@ export default defineSchema({
     text: v.string(),
     // What the coach's tools did on this turn, so later turns know it really happened.
     actions: v.optional(v.array(v.string())),
+    // Exercises whose pictures appear with this reply (the coach looked them up with howTo).
+    shows: v.optional(v.array(v.string())),
     // A coach reply points at the user message it answers; the app waits for it.
     replyTo: v.optional(v.id("messages")),
     audioUrl: v.optional(v.string()),

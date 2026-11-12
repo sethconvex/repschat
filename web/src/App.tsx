@@ -452,6 +452,9 @@ function Message({
   return (
     <div className={`msg ${m.role}`}>
       <div>{m.text}</div>
+      {m.shows?.map((name) => (
+        <ExercisePicture key={name} name={name} />
+      ))}
       {xray && m.actions?.length ? (
         <div className="actions">{m.actions.join(" · ")}</div>
       ) : null}

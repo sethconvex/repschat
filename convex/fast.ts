@@ -13,12 +13,12 @@ import { generateText, tool, wrapLanguageModel } from "ai";
 import { v } from "convex/values";
 import { z } from "zod";
 import { internal } from "./_generated/api";
-import { internalAction, internalMutation } from "./_generated/server";
+import { internalAction, internalMutation, internalQuery } from "./_generated/server";
 import { isBudgetLimit, metered } from "./budget";
 import { recordTrace } from "./xray";
 import { activeRun, control as routineControl } from "./routineRun";
 
-const FAST_MODEL = process.env.COACH_FAST_MODEL ?? "anthropic/claude-haiku-4.5";
+const FAST_MODEL = process.env.COACH_FAST_MODEL ?? "anthropic/claude-haiku-5.5";
 
 export const ACK = "Starting.";
 
@@ -27,6 +27,10 @@ export const run = internalAction({
   returns: v.null(),
   handler: async (ctx, { turnId, userId, text }) => {
     const started = Date.now();
+    // The last few exchanges, so the message is read in context: "20." answering "how many did
+    // you get?" or "I didn't start, reset it all" isn't someone starting. The start tone can't
+    // be taken back, so this decision gets the same conversation a person would hear.
+    const recent = await ctx.runQuery(internal.fast.recentTalk, { userId });
     let starting = false;
     let finished = false;
     try {
@@ -34,7 +38,7 @@ export const run = internalAction({
         model: wrapLanguageModel({ model: convexGateway(FAST_MODEL), middleware: metered(ctx, { userId, model: FAST_MODEL, action: "fast path" }) }),
         instructions:
           "You hear one spoken message from someone working out. Call startingNow if they are starting something timed right now: an exercise, a hold, a rest, or a countdown (\"OK, starting\", \"starting my plank\", \"give me thirty seconds\", \"go\"). Call finishedThis if they're saying they finished what they're doing or want the next thing (\"done\", \"finished\", \"next\", \"OK done with those\"). Call notStarting for anything else: questions, logging a set with numbers, chat.",
-        prompt: text,
+        prompt: `${recent ? `The conversation so far:\n${recent}\n\n` : ""}Their new message: "${text}"`,
         toolChoice: "required",
         tools: {
           startingNow: tool({ inputSchema: z.object({}) }),
@@ -50,6 +54,26 @@ export const run = internalAction({
     }
     await ctx.runMutation(internal.fast.apply, { turnId, ms: Date.now() - started, model: FAST_MODEL, starting, finished });
     return null;
+  },
+});
+
+export const recentTalk = internalQuery({
+  args: { userId: v.id("users") },
+  returns: v.union(v.string(), v.null()),
+  handler: async (ctx, { userId }) => {
+    const recent = await ctx.db
+      .query("messages")
+      .withIndex("by_user_at", (q) => q.eq("userId", userId))
+      .order("desc")
+      .take(10);
+    // The newest message is the one being decided; it's passed on its own.
+    const lines = recent
+      .slice(1)
+      .filter((m) => !m.ack)
+      .slice(0, 6)
+      .reverse()
+      .map((m) => `${m.role === "user" ? "Them" : "Coach"}: ${m.text}`);
+    return lines.length ? lines.join("\n") : null;
   },
 });
 

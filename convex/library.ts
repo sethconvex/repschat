@@ -23,16 +23,16 @@ export async function allExercises(ctx: QueryCtx, userId: Id<"users">) {
 }
 
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
+/** Case, punctuation and a plural don't matter: "push ups" is "Push-up", "lunges" is "Lunge". */
+const sameName = (a: string, b: string) => {
+  const [x, y] = [norm(a), norm(b)];
+  return x === y || x === y + "s" || y === x + "s" || x === y + "es" || y === x + "es";
+};
 
+/** The library entry with this name or alias. Only the same name counts: a loose match turned
+ * "High plank" into "Plank" and "Cossack squat" into "Squat", which are different exercises. */
 export function matchExercise(list: Doc<"exercises">[], name: string) {
-  const n = norm(name);
-  const all = (e: Doc<"exercises">) => [e.name, ...e.aliases].map(norm);
-  return (
-    list.find((e) => all(e).includes(n)) ??
-    list.find((e) => all(e).some((a) => a.startsWith(n) || n.startsWith(a))) ??
-    list.find((e) => all(e).some((a) => a.includes(n) || n.includes(a))) ??
-    null
-  );
+  return list.find((e) => [e.name, ...e.aliases].some((a) => sameName(a, name))) ?? null;
 }
 
 export function describeExercise(e: Doc<"exercises">) {

@@ -19,13 +19,16 @@ import {
 } from "./_generated/server";
 import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
-import { allExercises, matchExercise } from "./library";
+import { allExercises } from "./library";
 
 const IMAGE_MODEL = process.env.COACH_IMAGE_MODEL ?? "openai/gpt-image-1";
-const PICK_MODEL = process.env.COACH_FAST_MODEL ?? "anthropic/claude-haiku-4.5";
+// Done once per exercise and shared, so it can use the main model: the small one picked
+// "barbell glute bridge" for a glute bridge.
+const PICK_MODEL = process.env.COACH_MODEL ?? "anthropic/claude-sonnet-5.5";
 /** In order of preference. */
 const SOURCES = ["gymvisual", "free-exercise-db"];
 
+const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 const keyOf = (name: string) => name.trim().toLowerCase().replace(/\s+/g, " ");
 type Picture = { urls: string[]; credit: string | null } | null;
 type Found = {
@@ -63,7 +66,12 @@ export const lookup = internalQuery({
     ),
   }),
   handler: async (ctx, { userId, name }) => {
-    const ex = matchExercise(await allExercises(ctx, userId), name);
+    // Only the library entry with this exact name or alias: a loose match would show "Plank"
+    // for "High plank", and a variation looks different.
+    const n = squash(name);
+    const ex = (await allExercises(ctx, userId)).find((e) =>
+      [e.name, ...e.aliases].some((a) => squash(a) === n),
+    );
     const key = keyOf(ex?.name ?? name);
     const row = await ctx.db
       .query("exerciseImages")
@@ -185,58 +193,68 @@ async function pictureFor(
   });
   if (ex.saved) return ex.saved.urls.length ? ex.saved : null;
 
-  const store = async (urls: string[]) => {
+  const keep = async (imgs: Img[], source: string, credit?: string | null) => {
     const files: Id<"_storage">[] = [];
-    for (const url of urls) {
-      const r = await fetch(url);
-      if (!r.ok) throw new Error(`${url}: ${r.status}`);
-      const type = url.endsWith(".gif")
-        ? "image/gif"
-        : url.endsWith(".jpg")
-          ? "image/jpeg"
-          : (r.headers.get("content-type") ?? "image/png");
+    for (const i of imgs)
       files.push(
-        await ctx.storage.store(new Blob([await r.arrayBuffer()], { type })),
+        await ctx.storage.store(
+          new Blob([i.bytes as BlobPart], { type: i.type }),
+        ),
       );
-    }
-    return files;
+    await ctx.runMutation(internal.images.save, {
+      key: ex.key,
+      files,
+      source,
+      ...(credit ? { credit } : {}),
+    });
   };
 
   try {
     const found: Candidate[] = await ctx.runQuery(internal.images.candidates, {
       name: ex.name,
     });
-    const pick = found.length
-      ? await pickSame(
-          ex.name,
-          found.map((f) => f.name),
-        )
-      : null;
+    // The same name is the same exercise; a model decides only between different names.
+    const exact = found.findIndex((f) => squash(f.name) === squash(ex.name));
+    const pick =
+      exact >= 0
+        ? exact
+        : found.length
+          ? await pickSame(
+              ex.name,
+              found.map((f) => f.name),
+            )
+          : null;
     const chosen = pick === null ? null : found[pick];
-    if (chosen) {
-      await ctx.runMutation(internal.images.save, {
-        key: ex.key,
-        files: await store(chosen.files),
-        source: chosen.source,
-        ...(chosen.credit ? { credit: chosen.credit } : {}),
-      });
+    // Names can mislead ("Plank" is a forearm plank, not a high plank), so a picture is kept
+    // only after a model has looked at it and agrees it shows the exercise.
+    const libraryPics = chosen ? await download(chosen.files) : null;
+    if (chosen && libraryPics && (await shows(ex.name, libraryPics))) {
+      await keep(libraryPics, chosen.source, chosen.credit);
     } else {
-      const { image } = await generateImage({
-        model: convexGateway.imageModel(IMAGE_MODEL),
-        prompt:
-          `A clear instructional illustration of one person doing "${ex.name}", shown from the side at the key position of the movement. ` +
-          (ex.howTo ? `How it's done: ${ex.howTo} ` : "") +
-          "Flat, minimal style: a light grey figure with soft orange accents on a plain near-black background. Correct form, whole body in frame, no text, no labels, no arrows.",
-        size: "1024x1024",
-      });
-      const file = await ctx.storage.store(
-        new Blob([image.uint8Array as BlobPart], { type: image.mediaType }),
-      );
-      await ctx.runMutation(internal.images.save, {
-        key: ex.key,
-        files: [file],
-        source: "generated",
-      });
+      let drawn: Img | null = null;
+      for (let attempt = 0; attempt < 2 && !drawn; attempt++) {
+        const { image } = await generateImage({
+          model: convexGateway.imageModel(IMAGE_MODEL),
+          prompt:
+            `A clear instructional illustration of one person doing "${ex.name}", shown from the side at the key position of the movement. ` +
+            (ex.howTo ? `How it's done: ${ex.howTo} ` : "") +
+            "Flat, minimal style: a light grey figure with soft orange accents on a plain near-black background. Correct form, whole body in frame, no text, no labels, no arrows.",
+          size: "1024x1024",
+        });
+        const img = {
+          bytes: image.uint8Array,
+          type: image.mediaType ?? "image/png",
+        };
+        if (await shows(ex.name, [img])) drawn = img;
+      }
+      // Nothing that passes: save that, so it isn't remade on every request.
+      if (drawn) await keep([drawn], "generated");
+      else
+        await ctx.runMutation(internal.images.save, {
+          key: ex.key,
+          files: [],
+          source: "none",
+        });
     }
   } catch (e) {
     console.warn(`no picture for ${ex.name}`, e);
@@ -247,6 +265,47 @@ async function pictureFor(
     name,
   });
   return after.saved?.urls.length ? after.saved : null;
+}
+
+type Img = { bytes: Uint8Array; type: string };
+
+async function download(urls: string[]): Promise<Img[]> {
+  return await Promise.all(
+    urls.map(async (url) => {
+      const r = await fetch(url);
+      if (!r.ok) throw new Error(`${url}: ${r.status}`);
+      const type = url.endsWith(".gif")
+        ? "image/gif"
+        : url.endsWith(".jpg")
+          ? "image/jpeg"
+          : (r.headers.get("content-type") ?? "image/png");
+      return { bytes: new Uint8Array(await r.arrayBuffer()), type };
+    }),
+  );
+}
+
+/** Whether the pictures (one image, or frames of the movement) show `name` as it's normally done. */
+async function shows(name: string, imgs: Img[]): Promise<boolean> {
+  const { text } = await generateText({
+    model: convexGateway(PICK_MODEL),
+    messages: [
+      {
+        role: "user",
+        content: [
+          ...imgs.map((i) => ({
+            type: "image" as const,
+            image: i.bytes,
+            mediaType: i.type,
+          })),
+          {
+            type: "text" as const,
+            text: `Someone about to do "${name}" will see ${imgs.length > 1 ? "these frames" : "this picture"} to know what to do. Does it show that exercise, and not a different variation of it? Answer only yes or no.`,
+          },
+        ],
+      },
+    ],
+  });
+  return /^\W*yes/i.test(text);
 }
 
 /** Which of `options` is the same exercise as `name` (a variation with other equipment isn't), or null. */
@@ -261,6 +320,22 @@ async function pickSame(
       `a different stance or an added movement is not the same.\n${options.map((o, i) => `${i + 1}. ${o}`).join("\n")}\n` +
       "If several are the same, answer the first. Answer with only the number, or 0 if none is the same.",
   });
-  const n = parseInt(text.trim(), 10);
+  const n = parseInt(text.match(/\d+/)?.[0] ?? "", 10);
   return n >= 1 && n <= options.length ? n - 1 : null;
 }
+
+/** Drop an exercise's saved picture so the next request matches or makes it again. */
+export const forget = internalMutation({
+  args: { name: v.string() },
+  returns: v.boolean(),
+  handler: async (ctx, { name }) => {
+    const row = await ctx.db
+      .query("exerciseImages")
+      .withIndex("by_key", (q) => q.eq("key", keyOf(name)))
+      .unique();
+    if (!row) return false;
+    for (const f of row.files) await ctx.storage.delete(f);
+    await ctx.db.delete(row._id);
+    return true;
+  },
+});

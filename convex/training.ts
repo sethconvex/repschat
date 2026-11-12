@@ -564,6 +564,7 @@ export const saveReply = internalMutation({
     replyTo: v.optional(v.id("messages")),
     text: v.string(),
     actions: v.array(v.string()),
+    shows: v.optional(v.array(v.string())),
     audioUrl: v.optional(v.string()),
   },
   returns: v.boolean(),

@@ -222,7 +222,7 @@ export const STEP_TOOLS = new Set<string>([...WRITE_TOOLS, ...WAIT_TOOLS]);
 /** Read-only tools: run inside the generation. */
 const readTools = {
   howTo: createTool({
-    description: "Look up how to do an exercise and its form cues.",
+    description: "Show the user a picture of an exercise on their screen, and look up how to do it and its form cues.",
     inputSchema: z.object({ exercise: z.string() }),
     execute: async (ctx, { exercise }): Promise<string> =>
       (await ctx.runQuery(internal.library.toolHowTo, { userId: userOf(ctx), exercise })) ??
