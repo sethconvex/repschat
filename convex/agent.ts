@@ -70,11 +70,10 @@ const writeTools = {
     description: "Start a countdown timer on the user's phone.",
     inputSchema: z.object({
       seconds: z.number(),
-      label: z.string().describe("Short name, e.g. 'Rest' or 'Plank'"),
       exercise: z
         .string()
         .optional()
-        .describe("Set when the countdown times an exercise (plank, wall sit, hold); the set is logged automatically when it ends or is stopped. Leave out for rest."),
+        .describe("What the countdown times (plank, wall sit, a stretch or hold); the set is logged automatically when it ends or is stopped. Leave out only for rest."),
       continues: z
         .boolean()
         .optional()
@@ -108,6 +107,11 @@ const writeTools = {
   repeatLastSet: createTool({
     description: "Log the same set again ('same again', 'one more like that').",
     inputSchema: z.object({ count: z.number().optional() }),
+    outputSchema: done,
+  }),
+  editLastSet: createTool({
+    description: "Change or add details on the most recently logged set, including one a timer or stopwatch logged: reps done in a timed set, a corrected weight, a different exercise.",
+    inputSchema: z.object({ exercise: z.string().optional(), ...setFields }),
     outputSchema: done,
   }),
   undoLastSet: createTool({

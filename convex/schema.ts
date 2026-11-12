@@ -145,6 +145,24 @@ export default defineSchema({
     cues: v.array(v.string()),
   }).index("by_user_name", ["userId", "name"]),
 
+  /** What an exercise looks like, shared by every user: the frames of a GIF or photos, or one
+   * generated picture. Keyed by the library's name when it has one. Empty `files` means
+   * nothing could be found or made. */
+  exerciseImages: defineTable({
+    key: v.string(),
+    files: v.array(v.id("_storage")),
+    source: v.string(),
+    credit: v.optional(v.string()),
+  }).index("by_key", ["key"]),
+
+  /** Exercise media libraries we can draw from, by name (see convex/images.ts). */
+  mediaIndex: defineTable({
+    source: v.string(),
+    name: v.string(),
+    files: v.array(v.string()),
+    credit: v.optional(v.string()),
+  }).searchIndex("search_name", { searchField: "name", filterFields: ["source"] }),
+
   routines: defineTable({
     userId: v.id("users"),
     name: v.string(),

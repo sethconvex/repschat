@@ -139,7 +139,7 @@ const Dot = () => <span className="dot" aria-hidden />;
 // ---------- the product, playing on a loop ----------
 // A twenty-second plank in real time, in the real voices. The user asks how long to go, starts,
 // then says their shoulder hurts mid-set, and the coach adjusts without stopping the clock.
-// Silent until "Hear it"; then it restarts with sound.
+// Silent until "Hear it"; then it restarts from the top and plays once with sound.
 
 const LOOP = 36;
 const PLANK = { from: 8.6, secs: 20 };
@@ -195,6 +195,11 @@ function Reel() {
       const now = ((performance.now() - startRef.current) / 1000) % LOOP;
       const last = lastRef.current;
       const crossed = (at: number) => (last <= now ? at > last && at <= now : at > last || at <= now);
+      // Sound plays the story once; the picture keeps looping silently after that.
+      if (soundRef.current && now < last) {
+        soundRef.current = false;
+        setSound(false);
+      }
       if (soundRef.current) {
         if (crossed(PLANK.from)) playStartTone();
         for (const b of BEATS) {

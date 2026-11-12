@@ -705,6 +705,23 @@ export const toolUndoLastSet = internalMutation({
   },
 });
 
+/** Change or add details on the most recent set, including one a timer logged. */
+export const toolEditLastSet = internalMutation({
+  args: { ...vUser, ...setFields, exercise: v.optional(v.string()) },
+  returns: v.string(),
+  handler: async (ctx, { userId, ...changes }) => {
+    const last = await ctx.db
+      .query("sets")
+      .withIndex("by_user_at", (q) => q.eq("userId", userId))
+      .order("desc")
+      .first();
+    if (!last) return "No set to change.";
+    const patch = { ...changes, ...(changes.exercise ? { exercise: await canonicalName(ctx, userId, changes.exercise) } : {}) };
+    await ctx.db.patch(last._id, patch);
+    return `Changed the last set to ${describeSet({ ...last, ...patch })}`;
+  },
+});
+
 export const toolStartActivity = internalMutation({
   args: { ...vUser, exercise: v.string() },
   returns: v.string(),

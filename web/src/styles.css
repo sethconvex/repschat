@@ -47,7 +47,7 @@ main.center { padding: 80px 16px; }
 .app { max-width: 720px; margin: 0 auto; height: 100dvh; display: flex; flex-direction: column; }
 .app > * { flex-shrink: 0; }
 .app > .chat { flex: 1 1 auto; flex-shrink: 1; }
-header { display: flex; gap: 8px; align-items: center; padding: 10px 16px; height: 56px; }
+.app > header { display: flex; gap: 8px; align-items: center; padding: 10px 16px; height: 56px; }
 .app .logo { display: flex; align-items: center; gap: 8px; font-size: 17px; }
 .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); display: inline-block; }
 button.icon { background: transparent; border: none; padding: 6px; color: var(--muted); display: grid; place-items: center; border-radius: 99px; }
@@ -57,8 +57,10 @@ button.icon:hover { color: var(--fg); background: #ffffff0d; }
 .pill.sound { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 35%, transparent); }
 .pill.demo { cursor: pointer; }
 .pill.demo:hover { color: var(--fg); }
-.side { display: grid; gap: 12px; padding: 4px 16px 8px; align-content: start; max-height: 55dvh; overflow-y: auto; }
+.side { display: grid; gap: 12px; padding: 4px 16px 8px; align-content: start; max-height: 32dvh; overflow-y: auto; flex-shrink: 0; }
 .side:empty { display: none; }
+.live { display: grid; gap: 12px; padding: 0 16px; flex-shrink: 0; }
+.live:empty { display: none; }
 
 .chat { overflow-y: auto; padding: 12px 16px 16px; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
 .msg { max-width: 85%; position: relative; font-size: 17px; line-height: 1.45; }
@@ -272,3 +274,11 @@ button.xl:hover:not(:disabled) { transform: translateY(-2px); box-shadow: 0 18px
 .routine li.done .what { text-decoration: line-through; }
 .routine li.now { color: var(--fg); font-weight: 600; }
 .routine li.now .mark { background: var(--accent); border-color: var(--accent); color: #fff; }
+
+/* exercise pictures. Gym visual's GIFs may be shown no larger than 180x180, with their credit. */
+.dial-row { display: flex; align-items: center; justify-content: center; gap: 16px; flex-wrap: wrap; }
+.exercise-pic { margin: 0; display: grid; gap: 4px; justify-items: center; }
+.exercise-pic img { width: min(180px, 40vw); aspect-ratio: 1; object-fit: contain; border-radius: 14px; background: #fff; }
+.exercise-pic figcaption { font-size: 11px; color: var(--muted); }
+.exercise-pic figcaption a { color: inherit; }
+.card .exercise-pic { justify-items: start; margin-top: 8px; }

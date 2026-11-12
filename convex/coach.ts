@@ -149,8 +149,10 @@ async function makeCue(ctx: ActionCtx, voiceId: string, text: string): Promise<s
     const { audio } = await generateSpeech({ model: convexGateway.speechModel(model), text: read, voice: voiceId });
     const storageId = await ctx.storage.store(new Blob([audio.uint8Array as BlobPart], { type: audio.mediaType ?? "audio/mpeg" }));
     const url = (await ctx.storage.getUrl(storageId))!;
+    // Only a clip the check heard correctly counts. If the check itself failed, try again;
+    // passing it unheard is how a bad clip gets cached as good.
     const ok = await saysIt(ctx, url, text);
-    if (ok !== false) {
+    if (ok === true) {
       if (last) await ctx.storage.delete(last.storageId);
       await ctx.runMutation(internal.voices.saveCue, { voiceId, text, storageId, verified: true });
       return url;
@@ -180,7 +182,7 @@ async function cuesFor(ctx: ActionCtx, voiceId: string, retryFailed = false): Pr
       const cached: { url: string; verified: boolean | null } | null = await ctx.runQuery(internal.voices.cachedCue, { voiceId, text });
       if (cached && (cached.verified === true || (cached.verified === false && !retryFailed))) return cached.url;
       // Clips cached before checking existed: check them once.
-      if (cached && cached.verified === null && (await saysIt(ctx, cached.url, text)) !== false) {
+      if (cached && cached.verified === null && (await saysIt(ctx, cached.url, text)) === true) {
         const row = await ctx.runQuery(internal.voices.cueRow, { voiceId, text });
         if (row) await ctx.runMutation(internal.voices.saveCue, { voiceId, text, storageId: row, verified: true });
         return cached.url;

@@ -164,7 +164,8 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
   startTimer: async (ctx, t, i) => {
     await ctx.db.patch(t._id, { timerStarted: true });
     const args = {
-      label: i.label,
+      // The screen shows what's being timed; a countdown with no exercise is a rest.
+      label: i.exercise ?? "Rest",
       durationSec: i.perSide ? i.seconds * 2 : i.seconds,
       ...(i.perSide ? { perSideSec: i.seconds } : {}),
       ...(i.exercise ? { exercise: i.exercise } : {}),
@@ -176,6 +177,7 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
   extendTimer: (ctx, t, i) => ctx.runMutation(internal.training.toolExtendTimer, { userId: t.userId, seconds: i.seconds }),
   cancelTimers: (ctx, t) => ctx.runMutation(internal.training.toolCancelTimers, { userId: t.userId }),
   logSet: (ctx, t, i) => ctx.runMutation(internal.training.toolLogSet, { userId: t.userId, ...i }),
+  editLastSet: (ctx, t, i) => ctx.runMutation(internal.training.toolEditLastSet, { userId: t.userId, ...i }),
   repeatLastSet: (ctx, t, i) => ctx.runMutation(internal.training.toolRepeatLastSet, { userId: t.userId, ...i }),
   undoLastSet: (ctx, t) => ctx.runMutation(internal.training.toolUndoLastSet, { userId: t.userId }),
   startWorkout: (ctx, t, i) => ctx.runMutation(internal.training.toolStartWorkout, { userId: t.userId, ...i }),

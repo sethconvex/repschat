@@ -5,7 +5,14 @@ import { ConvexError } from "convex/values";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
-import { audioLocked, loadCueClips, playCue, scheduleCue, speak, unlockAudio } from "./audio";
+import {
+  audioLocked,
+  loadCueClips,
+  playCue,
+  scheduleCue,
+  speak,
+  unlockAudio,
+} from "./audio";
 import { keepClockSynced, serverToPerf } from "./clock";
 import { canListen, useListener } from "./listen";
 import { Landing } from "./Landing";
@@ -44,7 +51,12 @@ function localTime() {
 }
 
 function notify(title: string, body: string) {
-  if (!document.hidden || !("Notification" in window) || Notification.permission !== "granted") return;
+  if (
+    !document.hidden ||
+    !("Notification" in window) ||
+    Notification.permission !== "granted"
+  )
+    return;
   try {
     new Notification(title, { body, tag: "coach" });
   } catch {}
@@ -89,7 +101,8 @@ function Coach() {
 
   // Countdown clips in the coach's voice.
   useEffect(() => {
-    if (me) cueClips({}).then(loadCueClips, (e) => console.warn("cue clips", e));
+    if (me)
+      cueClips({}).then(loadCueClips, (e) => console.warn("cue clips", e));
   }, [me?.voiceId]);
 
   const send = async (t: string) => {
@@ -168,7 +181,10 @@ function Coach() {
           scheduled.set(e._id, () => {});
           continue;
         }
-        scheduled.set(e._id, scheduleCue(e.kind === "start" ? null : e.text, perf) ?? (() => {}));
+        scheduled.set(
+          e._id,
+          scheduleCue(e.kind === "start" ? null : e.text, perf) ?? (() => {}),
+        );
       }
     };
     run();
@@ -180,7 +196,8 @@ function Coach() {
   }, []);
 
   useEffect(() => {
-    if (requests?.length) notify("Coach", "Coach is asking you something. Open the tab to answer.");
+    if (requests?.length)
+      notify("Coach", "Coach is asking you something. Open the tab to answer.");
   }, [requests?.length]);
 
   // Scroll to the newest message.
@@ -194,7 +211,9 @@ function Coach() {
     if (!messages?.length) return false;
     const last = [...messages].reverse().find((m) => m.role === "user");
     if (!last || Date.now() - last.at > 120_000) return false;
-    return !messages.some((m) => m.role === "coach" && !m.ack && m.at >= last.at);
+    return !messages.some(
+      (m) => m.role === "coach" && !m.ack && m.at >= last.at,
+    );
   }, [messages]);
 
   const timers = current?.timers ?? [];
@@ -206,35 +225,62 @@ function Coach() {
         </b>
         <span className="grow" />
         {locked && messages?.some((m) => m.role === "coach") && (
-          <button className="pill sound" onClick={() => { unlockAudio(); setTimeout(() => setLocked(audioLocked()), 100); }}>
+          <button
+            className="pill sound"
+            onClick={() => {
+              unlockAudio();
+              setTimeout(() => setLocked(audioLocked()), 100);
+            }}
+          >
             Sound off · tap to hear
           </button>
         )}
         {me?.demo && (
-          <button className="pill demo" onClick={() => setSettings(true)} title="Add your email to keep your workouts">
+          <button
+            className="pill demo"
+            onClick={() => setSettings(true)}
+            title="Add your email to keep your workouts"
+          >
             Demo · keep it
           </button>
         )}
-        {me?.chaos && <span className="pill chaos" title="Each turn crashes once after the model answers">Chaos</span>}
-        <button className="icon" onClick={() => setSettings(true)} aria-label="Settings" title="Settings">
+        {me?.chaos && (
+          <span
+            className="pill chaos"
+            title="Each turn crashes once after the model answers"
+          >
+            Chaos
+          </span>
+        )}
+        <button
+          className="icon"
+          onClick={() => setSettings(true)}
+          aria-label="Settings"
+          title="Settings"
+        >
           <GearIcon />
         </button>
       </header>
 
-
-
       <section className="side">
         {run && <RoutineCard run={run} />}
-        {current?.workout && (current.sets.length > 0 || current.workout.title || current.workout.focus) && (
-          <Workout w={current.workout} sets={current.sets} />
-        )}
+        {current?.workout &&
+          (current.sets.length > 0 ||
+            current.workout.title ||
+            current.workout.focus) && (
+            <Workout w={current.workout} sets={current.sets} />
+          )}
+        {xrayOn && <Timeline events={events ?? []} />}
+      </section>
+
+      {/* What's running now sits outside the scrolling cards, so it's never cut off. */}
+      <section className="live">
         {current?.activities.map((a) => (
           <Stopwatch key={a._id} a={a} />
         ))}
         {timers.map((t) => (
           <Timer key={t._id} t={t} />
         ))}
-        {xrayOn && <Timeline events={events ?? []} />}
       </section>
 
       <section className="chat" ref={chat}>
@@ -249,7 +295,12 @@ function Coach() {
           />
         )}
         {messages?.map((m) => (
-          <Message key={m._id} m={m} xray={xrayOn} onXray={() => setXrayFor(m._id)} />
+          <Message
+            key={m._id}
+            m={m}
+            xray={xrayOn}
+            onXray={() => setXrayFor(m._id)}
+          />
         ))}
         {mic.hearing && (
           <div className="msg user hearing" aria-label="Hearing you">
@@ -264,56 +315,77 @@ function Coach() {
           <DeviceRequest key={r._id} r={r} />
         ))}
         {thinking && !requests?.length && (
-          <div className="status">Coach is thinking… {mic.on ? "(still listening, you can add to it)" : ""}</div>
+          <div className="status">
+            Coach is thinking…{" "}
+            {mic.on ? "(still listening, you can add to it)" : ""}
+          </div>
         )}
       </section>
 
       {me?.outOfCredit ? (
         // Out of demo credit: the email is the way to keep going, so it takes the composer's place.
-        <KeepAccount bar gate message="That's the free demo for today. Add your email to keep going." />
+        <KeepAccount
+          bar
+          gate
+          message="That's the free demo for today. Add your email to keep going."
+        />
       ) : (
         me?.demo &&
         !nudgeClosed &&
         (current?.sets.length ?? 0) >= 2 && (
-          <KeepAccount bar message="Add your email to keep this workout." onClose={() => setNudgeClosed(true)} />
+          <KeepAccount
+            bar
+            message="Add your email to keep this workout."
+            onClose={() => setNudgeClosed(true)}
+          />
         )
       )}
-      {!me?.outOfCredit && <form
-        className="composer"
-        onSubmit={(e) => {
-          e.preventDefault();
-          send(text);
-          setText("");
-        }}
-      >
-        <input
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          placeholder={mic.on ? "Listening… or type" : "Talk or type to the coach"}
-        />
-        {canListen && (
-          <button
-            type="button"
-            className={mic.on ? "mic on" : "mic"}
-            onClick={() => {
-              unlockAudio();
-              mic.toggle();
-            }}
-            aria-pressed={mic.on}
-            aria-label={mic.on ? "Stop listening" : "Talk"}
-            title={mic.on ? "Listening. Tap to stop." : "Talk hands-free"}
-          >
-            <MicIcon />
-          </button>
-        )}
-        {text.trim() && (
-          <button className="primary" type="submit">
-            Send
-          </button>
-        )}
-      </form>}
-      {(mic.error || sendError) && <p className="error composer-error">{mic.error ?? sendError}</p>}
-      {!canListen && <p className="fine composer-error">This browser can't listen. Chrome, Edge or Safari can.</p>}
+      {!me?.outOfCredit && (
+        <form
+          className="composer"
+          onSubmit={(e) => {
+            e.preventDefault();
+            send(text);
+            setText("");
+          }}
+        >
+          <input
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            placeholder={
+              mic.on ? "Listening… or type" : "Talk or type to the coach"
+            }
+          />
+          {canListen && (
+            <button
+              type="button"
+              className={mic.on ? "mic on" : "mic"}
+              onClick={() => {
+                unlockAudio();
+                mic.toggle();
+              }}
+              aria-pressed={mic.on}
+              aria-label={mic.on ? "Stop listening" : "Talk"}
+              title={mic.on ? "Listening. Tap to stop." : "Talk hands-free"}
+            >
+              <MicIcon />
+            </button>
+          )}
+          {text.trim() && (
+            <button className="primary" type="submit">
+              Send
+            </button>
+          )}
+        </form>
+      )}
+      {(mic.error || sendError) && (
+        <p className="error composer-error">{mic.error ?? sendError}</p>
+      )}
+      {!canListen && (
+        <p className="fine composer-error">
+          This browser can't listen. Chrome, Edge or Safari can.
+        </p>
+      )}
 
       {xrayFor && <Xray messageId={xrayFor} onClose={() => setXrayFor(null)} />}
       {settings && (
@@ -333,7 +405,15 @@ function Coach() {
 }
 
 /** The first screen: the coach listening, and nothing else to read. */
-function Welcome({ canListen, on, onMic }: { canListen: boolean; on: boolean; onMic: () => void }) {
+function Welcome({
+  canListen,
+  on,
+  onMic,
+}: {
+  canListen: boolean;
+  on: boolean;
+  onMic: () => void;
+}) {
   if (!canListen) {
     return (
       <div className="welcome">
@@ -344,7 +424,12 @@ function Welcome({ canListen, on, onMic }: { canListen: boolean; on: boolean; on
   }
   return (
     <div className="welcome">
-      <button className={`big-mic ${on ? "on" : ""}`} onClick={onMic} aria-pressed={on} aria-label={on ? "Stop listening" : "Talk"}>
+      <button
+        className={`big-mic ${on ? "on" : ""}`}
+        onClick={onMic}
+        aria-pressed={on}
+        aria-label={on ? "Stop listening" : "Talk"}
+      >
         <MicIcon />
       </button>
       <h2>{on ? "I'm listening." : "Tap and talk."}</h2>
@@ -354,12 +439,22 @@ function Welcome({ canListen, on, onMic }: { canListen: boolean; on: boolean; on
   );
 }
 
-function Message({ m, xray, onXray }: { m: Msg; xray: boolean; onXray: () => void }) {
+function Message({
+  m,
+  xray,
+  onXray,
+}: {
+  m: Msg;
+  xray: boolean;
+  onXray: () => void;
+}) {
   if (m.ack) return <div className="ack">⚡ {m.text}</div>;
   return (
     <div className={`msg ${m.role}`}>
       <div>{m.text}</div>
-      {xray && m.actions?.length ? <div className="actions">{m.actions.join(" · ")}</div> : null}
+      {xray && m.actions?.length ? (
+        <div className="actions">{m.actions.join(" · ")}</div>
+      ) : null}
       {xray && (
         <button className="xray-btn" onClick={onXray}>
           X-ray
@@ -374,15 +469,23 @@ type Run = NonNullable<FunctionReturnType<typeof api.routineRun.current>>;
 /** The routine as it runs: what's done, what's on, what's left, and the buttons to steer it. */
 function RoutineCard({ run }: { run: Run }) {
   const press = useMutation(api.routineRun.press);
-  const go = (action: "next" | "skip" | "pause" | "resume" | "stop") => press({ action, item: run.item + 1 });
+  const go = (action: "next" | "skip" | "pause" | "resume" | "stop") =>
+    press({ action, item: run.item + 1 });
   const status =
-    run.status === "preparing" ? "Starting…" : run.status === "paused" ? "Paused" : run.status === "waiting" ? "Say “done” when finished" : null;
+    run.status === "preparing"
+      ? "Starting…"
+      : run.status === "paused"
+        ? "Paused"
+        : run.status === "waiting"
+          ? "Say “done” when finished"
+          : null;
   return (
     <div className="card routine">
       <div className="row between">
         <b>{run.name}</b>
         <span className="fine">
-          {status ?? `Step ${Math.min(run.item + 1, run.items.length)} of ${run.items.length}`}
+          {status ??
+            `Step ${Math.min(run.item + 1, run.items.length)} of ${run.items.length}`}
         </span>
       </div>
       <ol className="steps-list">
@@ -393,24 +496,35 @@ function RoutineCard({ run }: { run: Run }) {
             <li key={i} className={state}>
               <span className="mark">{state === "done" ? "✓" : i + 1}</span>
               <span className="what">{it.label}</span>
-              {state === "now" && sets > 1 && <span className="fine">set {run.set + 1} of {sets}</span>}
+              {state === "now" && sets > 1 && (
+                <span className="fine">
+                  set {run.set + 1} of {sets}
+                </span>
+              )}
             </li>
           );
         })}
       </ol>
+      {run.status === "waiting" && run.items[run.item] && (
+        <ExercisePicture name={run.items[run.item].label} />
+      )}
       <div className="row end">
         {run.status === "waiting" && (
           <button className="primary" onClick={() => go("next")}>
             Done
           </button>
         )}
-        {run.status === "running" && <button onClick={() => go("pause")}>Pause</button>}
+        {run.status === "running" && (
+          <button onClick={() => go("pause")}>Pause</button>
+        )}
         {run.status === "paused" && (
           <button className="primary" onClick={() => go("resume")}>
             Resume
           </button>
         )}
-        {run.status !== "preparing" && <button onClick={() => go("skip")}>Skip</button>}
+        {run.status !== "preparing" && (
+          <button onClick={() => go("skip")}>Skip</button>
+        )}
         <button className="ghost" onClick={() => go("stop")}>
           Stop
         </button>
@@ -421,9 +535,18 @@ function RoutineCard({ run }: { run: Run }) {
 
 /** Today's sets, with repeats grouped: "Push-up · 3 × 10". */
 function Workout({ w, sets }: { w: Doc<"workouts">; sets: Doc<"sets">[] }) {
-  const groups: Array<{ key: string; exercise: string; detail: string; n: number }> = [];
+  const groups: Array<{
+    key: string;
+    exercise: string;
+    detail: string;
+    n: number;
+  }> = [];
   for (const s of sets) {
-    const detail = [s.reps ? `${s.reps}` : "", s.weight ? `@ ${s.weight}${s.weightUnit ?? ""}` : "", s.durationSec ? `${s.durationSec}s` : ""]
+    const detail = [
+      s.reps ? `${s.reps}` : "",
+      s.weight ? `@ ${s.weight}${s.weightUnit ?? ""}` : "",
+      s.durationSec ? `${s.durationSec}s` : "",
+    ]
       .filter(Boolean)
       .join(" ");
     const key = `${s.exercise}|${detail}`;
@@ -435,13 +558,17 @@ function Workout({ w, sets }: { w: Doc<"workouts">; sets: Doc<"sets">[] }) {
     <div className="card workout">
       <div className="row between">
         <b>{w.title ?? w.focus ?? "Today"}</b>
-        <span className="fine">{sets.length} {sets.length === 1 ? "set" : "sets"}</span>
+        <span className="fine">
+          {sets.length} {sets.length === 1 ? "set" : "sets"}
+        </span>
       </div>
       <ul className="sets">
         {groups.slice(-5).map((g, i) => (
           <li key={i}>
             <span>{g.exercise}</span>
-            <span className="fine">{g.n > 1 ? `${g.n} × ${g.detail}` : g.detail}</span>
+            <span className="fine">
+              {g.n > 1 ? `${g.n} × ${g.detail}` : g.detail}
+            </span>
           </li>
         ))}
       </ul>
@@ -461,10 +588,58 @@ function Stopwatch({ a }: { a: Doc<"activities"> }) {
           {Math.floor(s / 60)}:{String(s % 60).padStart(2, "0")}
         </span>
       </div>
+      <ExercisePicture name={a.exercise} />
       <div className="row end">
         <button onClick={() => finish({ activityId: a._id })}>Done</button>
       </div>
     </div>
+  );
+}
+
+type Picture = { urls: string[]; credit: string | null } | null;
+const pictures = new Map<string, Promise<Picture>>(); // one request per exercise per page load
+
+/** What the exercise looks like: a GIF, photos shown in turn, or a drawing. Nothing until it's ready. */
+function ExercisePicture({ name }: { name: string }) {
+  const get = useAction(api.images.forExercise);
+  const [pic, setPic] = useState<Picture>(null);
+  const [frame, setFrame] = useState(0);
+  useEffect(() => {
+    let live = true;
+    const key = name.trim().toLowerCase();
+    let p = pictures.get(key);
+    if (!p) {
+      p = get({ name }).catch(() => null);
+      pictures.set(key, p);
+    }
+    void p.then((r) => live && setPic(r));
+    return () => {
+      live = false;
+    };
+  }, [name, get]);
+  useEffect(() => {
+    if (!pic || pic.urls.length < 2) return;
+    const t = setInterval(() => setFrame((f) => f + 1), 1000);
+    return () => clearInterval(t);
+  }, [pic]);
+  if (!pic) return null;
+  // Credits look like "© Gym visual — https://gymvisual.com/".
+  const [who, link] = pic.credit?.split(" — ") ?? [];
+  return (
+    <figure className="exercise-pic">
+      <img src={pic.urls[frame % pic.urls.length]} alt={name} />
+      {who && (
+        <figcaption>
+          {link ? (
+            <a href={link} target="_blank" rel="noreferrer">
+              {who}
+            </a>
+          ) : (
+            who
+          )}
+        </figcaption>
+      )}
+    </figure>
   );
 }
 
@@ -478,29 +653,55 @@ function Timer({ t }: { t: Doc<"timers"> }) {
   const segEnd = per !== null && !secondSide ? t.startedAt + per : t.endsAt;
   const segLen = per ?? t.durationSec * 1000;
   const waiting = now < t.startedAt; // a routine step, about to start
-  const left = waiting ? (per ?? t.durationSec * 1000) : Math.max(0, segEnd - now);
+  const left = waiting
+    ? (per ?? t.durationSec * 1000)
+    : Math.max(0, segEnd - now);
   const frac = Math.min(1, left / segLen);
   const s = Math.ceil(left / 1000);
   const R = 88;
   const C = 2 * Math.PI * R;
   return (
     <div className={`timer-dial ${!waiting && s <= 5 ? "final" : ""}`}>
-      <div className="ring">
-        <svg viewBox="0 0 200 200">
-          <circle cx="100" cy="100" r={R} className="track" />
-          <circle cx="100" cy="100" r={R} className="fill" style={{ strokeDasharray: C, strokeDashoffset: C * (1 - frac) }} />
-        </svg>
-        <div className="face">
-          <div className="label">{waiting ? "Get ready" : per !== null ? (secondSide ? "Side 2 of 2" : "Side 1 of 2") : t.label}</div>
-          <div className="num">
-            {Math.floor(s / 60)}:{String(s % 60).padStart(2, "0")}
+      <div className="dial-row">
+        {t.exercise && <ExercisePicture name={t.exercise} />}
+        <div className="ring">
+          <svg viewBox="0 0 200 200">
+            <circle cx="100" cy="100" r={R} className="track" />
+            <circle
+              cx="100"
+              cy="100"
+              r={R}
+              className="fill"
+              style={{ strokeDasharray: C, strokeDashoffset: C * (1 - frac) }}
+            />
+          </svg>
+          <div className="face">
+            <div className="label">
+              {waiting
+                ? "Get ready"
+                : per !== null
+                  ? secondSide
+                    ? "Side 2 of 2"
+                    : "Side 1 of 2"
+                  : t.label}
+            </div>
+            <div className="num">
+              {Math.floor(s / 60)}:{String(s % 60).padStart(2, "0")}
+            </div>
+            {(waiting || per !== null) && <div className="fine">{t.label}</div>}
           </div>
-          {(waiting || per !== null) && <div className="fine">{t.label}</div>}
         </div>
       </div>
       <div className="row">
-        <button className="ghost" onClick={() => extend({ timerId: t._id, seconds: 15 })}>+15s</button>
-        <button className="ghost" onClick={() => cancel({ timerId: t._id })}>Stop</button>
+        <button
+          className="ghost"
+          onClick={() => extend({ timerId: t._id, seconds: 15 })}
+        >
+          +15s
+        </button>
+        <button className="ghost" onClick={() => cancel({ timerId: t._id })}>
+          Stop
+        </button>
       </div>
     </div>
   );
@@ -512,8 +713,11 @@ function Timeline({ events }: { events: TimerEvent[] }) {
   if (!events.length) return null;
   const last = events[events.length - 1];
   // Show the latest timer's plan while it runs and for a minute after.
-  if (last.status !== "scheduled" && now - (last.firedAt ?? last.at) > 60_000) return null;
-  const rows = events.filter((e) => e.timerId === last.timerId || e.status === "scheduled");
+  if (last.status !== "scheduled" && now - (last.firedAt ?? last.at) > 60_000)
+    return null;
+  const rows = events.filter(
+    (e) => e.timerId === last.timerId || e.status === "scheduled",
+  );
   return (
     <div className="card timeline">
       <div className="row between">
@@ -526,7 +730,11 @@ function Timeline({ events }: { events: TimerEvent[] }) {
           return (
             <li key={e._id} className={e.status}>
               <span className="dot" />
-              <span className="what">{e.kind === "followUp" ? (e.detail ?? "Coach follow-up (AI step)") : e.text}</span>
+              <span className="what">
+                {e.kind === "followUp"
+                  ? (e.detail ?? "Coach follow-up (AI step)")
+                  : e.text}
+              </span>
               <span className="when fine">
                 {e.status === "scheduled"
                   ? e.at > now
@@ -548,7 +756,17 @@ function Timeline({ events }: { events: TimerEvent[] }) {
 
 function GearIcon() {
   return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <svg
+      width="20"
+      height="20"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden
+    >
       <circle cx="12" cy="12" r="3" />
       <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
     </svg>
@@ -557,7 +775,17 @@ function GearIcon() {
 
 function MicIcon() {
   return (
-    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg
+      width="20"
+      height="20"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
       <rect x="9" y="3" width="6" height="12" rx="3" />
       <path d="M5 11a7 7 0 0 0 14 0M12 18v3" />
     </svg>
@@ -565,7 +793,11 @@ function MicIcon() {
 }
 
 /** The coach's workflow waits (awaitEvent) until this is answered or the 30s run out. */
-function DeviceRequest({ r }: { r: { _id: Id<"deviceRequests">; kind: string; at: number; expiresAt: number } }) {
+function DeviceRequest({
+  r,
+}: {
+  r: { _id: Id<"deviceRequests">; kind: string; at: number; expiresAt: number };
+}) {
   const now = useNow(200);
   const respond = useMutation(api.device.respond);
   const [bpm, setBpm] = useState("");
@@ -576,8 +808,20 @@ function DeviceRequest({ r }: { r: { _id: Id<"deviceRequests">; kind: string; at
   if (r.kind !== "readHeartRate") {
     return (
       <div className="msg coach ask">
-        <div>The coach is asking this device for {r.kind}, which the web app can't do.</div>
-        <button onClick={() => respond({ requestId: r._id, answer: "Not available in the web app." })}>OK</button>
+        <div>
+          The coach is asking this device for {r.kind}, which the web app can't
+          do.
+        </div>
+        <button
+          onClick={() =>
+            respond({
+              requestId: r._id,
+              answer: "Not available in the web app.",
+            })
+          }
+        >
+          OK
+        </button>
       </div>
     );
   }
@@ -586,11 +830,18 @@ function DeviceRequest({ r }: { r: { _id: Id<"deviceRequests">; kind: string; at
       className="msg coach ask"
       onSubmit={(e) => {
         e.preventDefault();
-        if (valid) respond({ requestId: r._id, answer: `Heart rate ${Math.round(n)} bpm (the user typed it in).` });
+        if (valid)
+          respond({
+            requestId: r._id,
+            answer: `Heart rate ${Math.round(n)} bpm (the user typed it in).`,
+          });
       }}
     >
       <div className="ask-q">
-        <span className="heart" aria-hidden="true">♥</span> What's your heart rate?
+        <span className="heart" aria-hidden="true">
+          ♥
+        </span>{" "}
+        What's your heart rate?
       </div>
       <div className="ask-row">
         <label className="bpm">
@@ -611,7 +862,12 @@ function DeviceRequest({ r }: { r: { _id: Id<"deviceRequests">; kind: string; at
         <button
           type="button"
           className="linkish"
-          onClick={() => respond({ requestId: r._id, answer: "The user doesn't have a heart rate reading right now." })}
+          onClick={() =>
+            respond({
+              requestId: r._id,
+              answer: "The user doesn't have a heart rate reading right now.",
+            })
+          }
         >
           Skip
         </button>
@@ -619,29 +875,47 @@ function DeviceRequest({ r }: { r: { _id: Id<"deviceRequests">; kind: string; at
       <div className="ask-bar" aria-hidden="true">
         <div style={{ width: `${(left / total) * 100}%` }} />
       </div>
-      <div className="fine">Check your watch. The coach waits {Math.ceil(left / 1000)}s more, then carries on without it.</div>
+      <div className="fine">
+        Check your watch. The coach waits {Math.ceil(left / 1000)}s more, then
+        carries on without it.
+      </div>
     </form>
   );
 }
 
-function Settings({ xray, setXray, onClose }: { xray: boolean; setXray: (v: boolean) => void; onClose: () => void }) {
+function Settings({
+  xray,
+  setXray,
+  onClose,
+}: {
+  xray: boolean;
+  setXray: (v: boolean) => void;
+  onClose: () => void;
+}) {
   const me = useQuery(api.users.me);
   const voices = useQuery(api.voices.list);
   const setVoice = useMutation(api.training.setVoice);
   const setChaos = useMutation(api.conversation.setChaos);
   const { signOut } = useAuthActions();
-  const [perm, setPerm] = useState("Notification" in window ? Notification.permission : "unsupported");
+  const [perm, setPerm] = useState(
+    "Notification" in window ? Notification.permission : "unsupported",
+  );
   return (
     <div className="modal" onClick={onClose}>
       <div className="sheet" onClick={(e) => e.stopPropagation()}>
         <div className="row between">
           <h3>Settings</h3>
-          <button onClick={onClose} aria-label="Close">✕</button>
+          <button onClick={onClose} aria-label="Close">
+            ✕
+          </button>
         </div>
         {me?.demo ? <KeepAccount /> : <p className="fine">{me?.email}</p>}
         <label className="field">
           Coach voice
-          <select value={me?.voiceId ?? voices?.[0]?.id ?? ""} onChange={(e) => setVoice({ voiceId: e.target.value })}>
+          <select
+            value={me?.voiceId ?? voices?.[0]?.id ?? ""}
+            onChange={(e) => setVoice({ voiceId: e.target.value })}
+          >
             {voices?.map((v) => (
               <option key={v.id} value={v.id}>
                 {v.name}: {v.style}
@@ -650,17 +924,29 @@ function Settings({ xray, setXray, onClose }: { xray: boolean; setXray: (v: bool
           </select>
         </label>
         <label className="toggle">
-          <input type="checkbox" checked={xray} onChange={(e) => setXray(e.target.checked)} />
+          <input
+            type="checkbox"
+            checked={xray}
+            onChange={(e) => setXray(e.target.checked)}
+          />
           <span>
             X-ray
             <span className="fine"> Show what each reply saw and did.</span>
           </span>
         </label>
         <label className="toggle">
-          <input type="checkbox" checked={me?.chaos ?? false} onChange={(e) => setChaos({ on: e.target.checked })} />
+          <input
+            type="checkbox"
+            checked={me?.chaos ?? false}
+            onChange={(e) => setChaos({ on: e.target.checked })}
+          />
           <span>
             Chaos mode
-            <span className="fine"> Crash every turn once, right after the model answers. The workflow retries and reuses the saved answer.</span>
+            <span className="fine">
+              {" "}
+              Crash every turn once, right after the model answers. The workflow
+              retries and reuses the saved answer.
+            </span>
           </span>
         </label>
         {perm !== "unsupported" && (
@@ -674,15 +960,23 @@ function Settings({ xray, setXray, onClose }: { xray: boolean; setXray: (v: bool
             <span>
               Notifications
               <span className="fine">
-                {perm === "denied" ? " Blocked in the browser's site settings." : " When the coach speaks up or needs you and this tab is in the background."}
+                {perm === "denied"
+                  ? " Blocked in the browser's site settings."
+                  : " When the coach speaks up or needs you and this tab is in the background."}
               </span>
             </span>
           </label>
         )}
         <div className="row end">
-          <button onClick={() => signOut()}>{me?.demo ? "Leave the demo" : "Sign out"}</button>
+          <button onClick={() => signOut()}>
+            {me?.demo ? "Leave the demo" : "Sign out"}
+          </button>
         </div>
-        {me?.demo && <p className="fine">Leaving the demo without adding an email loses its workouts.</p>}
+        {me?.demo && (
+          <p className="fine">
+            Leaving the demo without adding an email loses its workouts.
+          </p>
+        )}
       </div>
     </div>
   );
@@ -693,7 +987,17 @@ function Settings({ xray, setXray, onClose }: { xray: boolean; setXray: (v: bool
  * Add an email to a demo account (send a code, type it, claimEmail). In Settings it's a card;
  * `bar` is the slim version above the composer, and `gate` (out of demo credit) can't be closed.
  */
-function KeepAccount({ bar, gate, message, onClose }: { bar?: boolean; gate?: boolean; message?: string; onClose?: () => void } = {}) {
+function KeepAccount({
+  bar,
+  gate,
+  message,
+  onClose,
+}: {
+  bar?: boolean;
+  gate?: boolean;
+  message?: string;
+  onClose?: () => void;
+} = {}) {
   const sendCode = useMutation(api.auth.sendEmailCode);
   const verify = useMutation(api.auth.verifyEmailCode);
   const claimEmail = useMutation(api.auth.claimEmail);
@@ -709,7 +1013,11 @@ function KeepAccount({ bar, gate, message, onClose }: { bar?: boolean; gate?: bo
     try {
       await f();
     } catch (e) {
-      setError(e instanceof ConvexError ? String(e.data) : "Something went wrong. Try again.");
+      setError(
+        e instanceof ConvexError
+          ? String(e.data)
+          : "Something went wrong. Try again.",
+      );
     } finally {
       setBusy(false);
     }
@@ -732,7 +1040,9 @@ function KeepAccount({ bar, gate, message, onClose }: { bar?: boolean; gate?: bo
         return;
       }
       if (r.next === "signin") {
-        setError("That email already has an account. Leave the demo and sign in with it.");
+        setError(
+          "That email already has an account. Leave the demo and sign in with it.",
+        );
         return;
       }
       await claimEmail({ email: to, ticket: r.ticket });
@@ -742,7 +1052,13 @@ function KeepAccount({ bar, gate, message, onClose }: { bar?: boolean; gate?: bo
     return (
       <div className={`nudge keep-bar ${gate ? "gate" : ""}`}>
         {sentTo === null ? (
-          <form className="row" onSubmit={(e) => { e.preventDefault(); send(); }}>
+          <form
+            className="row"
+            onSubmit={(e) => {
+              e.preventDefault();
+              send();
+            }}
+          >
             <span className="msg-line">{error ?? message}</span>
             <input
               type="email"
@@ -754,18 +1070,33 @@ function KeepAccount({ bar, gate, message, onClose }: { bar?: boolean; gate?: bo
               disabled={busy}
               onChange={(e) => setEmail(e.target.value)}
             />
-            <button className="primary" type="submit" disabled={busy || !email.includes("@")}>
+            <button
+              className="primary"
+              type="submit"
+              disabled={busy || !email.includes("@")}
+            >
               {busy ? "…" : "Send code"}
             </button>
             {onClose && !gate && (
-              <button type="button" className="ghost" aria-label="Not now" onClick={onClose}>
+              <button
+                type="button"
+                className="ghost"
+                aria-label="Not now"
+                onClick={onClose}
+              >
                 ✕
               </button>
             )}
           </form>
         ) : (
           <div className="row">
-            <span className="msg-line">{error ?? <>Code sent to <b>{sentTo}</b></>}</span>
+            <span className="msg-line">
+              {error ?? (
+                <>
+                  Code sent to <b>{sentTo}</b>
+                </>
+              )}
+            </span>
             <input
               autoFocus
               inputMode="numeric"
@@ -781,7 +1112,12 @@ function KeepAccount({ bar, gate, message, onClose }: { bar?: boolean; gate?: bo
                 if (c.length === 6) check(sentTo, c);
               }}
             />
-            <button type="button" className="ghost" disabled={busy} onClick={() => setSentTo(null)}>
+            <button
+              type="button"
+              className="ghost"
+              disabled={busy}
+              onClick={() => setSentTo(null)}
+            >
               Change
             </button>
           </div>
@@ -793,10 +1129,17 @@ function KeepAccount({ bar, gate, message, onClose }: { bar?: boolean; gate?: bo
   return (
     <div className="keep">
       <p>
-        <b>This is a demo account.</b> Add your email to keep your workouts and sign in from anywhere.
+        <b>This is a demo account.</b> Add your email to keep your workouts and
+        sign in from anywhere.
       </p>
       {sentTo === null ? (
-        <form className="row" onSubmit={(e) => { e.preventDefault(); send(); }}>
+        <form
+          className="row"
+          onSubmit={(e) => {
+            e.preventDefault();
+            send();
+          }}
+        >
           <input
             type="email"
             inputMode="email"
@@ -806,13 +1149,19 @@ function KeepAccount({ bar, gate, message, onClose }: { bar?: boolean; gate?: bo
             disabled={busy}
             onChange={(e) => setEmail(e.target.value)}
           />
-          <button className="primary" type="submit" disabled={busy || !email.includes("@")}>
+          <button
+            className="primary"
+            type="submit"
+            disabled={busy || !email.includes("@")}
+          >
             {busy ? "…" : "Send code"}
           </button>
         </form>
       ) : (
         <>
-          <p className="fine">We sent a 6-digit code to <b>{sentTo}</b>.</p>
+          <p className="fine">
+            We sent a 6-digit code to <b>{sentTo}</b>.
+          </p>
           <input
             autoFocus
             inputMode="numeric"
@@ -828,7 +1177,12 @@ function KeepAccount({ bar, gate, message, onClose }: { bar?: boolean; gate?: bo
               if (c.length === 6) check(sentTo, c);
             }}
           />
-          <button type="button" className="linkish" disabled={busy} onClick={() => setSentTo(null)}>
+          <button
+            type="button"
+            className="linkish"
+            disabled={busy}
+            onClick={() => setSentTo(null)}
+          >
             Use a different email
           </button>
         </>
