@@ -117,13 +117,13 @@ async function playStep(
   ctx: MutationCtx,
   run: Doc<"routineRuns">,
   pos: Pos,
-  opts: { quiet?: boolean; startsAt?: number; turnId?: Id<"turns"> } = {},
+  opts: { quiet?: boolean; startsAt?: number; turnId?: Id<"turns">; now?: boolean } = {},
 ) {
   const it = run.items[pos.item];
   if (opts.turnId && !opts.quiet) {
     const turn = await ctx.db.get(opts.turnId);
     if (turn && turn.status === "running" && !turn.replied) {
-      await ctx.db.patch(run._id, { ...pos, status: it ? (timed(it) ? "running" : "waiting") : "done", timerId: undefined, heldFor: opts.turnId });
+      await ctx.db.patch(run._id, { ...pos, status: it ? (timed(it) ? "running" : "waiting") : "done", timerId: undefined, heldFor: opts.turnId, ...(opts.now ? { startNow: true } : {}) });
       await ctx.scheduler.runAfter(300, internal.routineRun.release, { runId: run._id, turnId: opts.turnId, since: Date.now() });
       return;
     }
@@ -136,10 +136,12 @@ async function playStep(
   // Quiet: someone else is saying it, so start after whatever is being said.
   const spoken = opts.quiet ? await talkingFor(ctx, run.userId, Date.now()) : await say(ctx, run, lineKey(run, pos));
   if (!timed(it)) {
-    await ctx.db.patch(run._id, { ...pos, status: "waiting", timerId: undefined, heldFor: undefined });
+    await ctx.db.patch(run._id, { ...pos, status: "waiting", timerId: undefined, heldFor: undefined, startNow: undefined, stepAt: Date.now(), holding: undefined });
     return;
   }
-  const rest = pos.set > 0 ? restMs(it) : 0;
+  // The rest between sets comes only when the routine moves on by itself. A set they asked for
+  // ("let me do set two again", "restart") starts as soon as its line is said.
+  const rest = pos.set > 0 && !opts.now && !run.startNow ? restMs(it) : 0;
   const startsAt = opts.startsAt ?? Date.now() + Math.max(spoken + GET_READY_MS, rest);
   const perSide = it.perSide ? it.durationSec! : undefined;
   const timerId = await startTimerFor(
@@ -152,7 +154,7 @@ async function playStep(
     perSide,
     { startsAt, runId: run._id },
   );
-  await ctx.db.patch(run._id, { ...pos, status: "running", timerId, heldFor: undefined });
+  await ctx.db.patch(run._id, { ...pos, status: "running", timerId, heldFor: undefined, startNow: undefined, holding: undefined });
 }
 
 /** The turn that moved the routine has replied (or given up): play the step it moved to. */
@@ -204,8 +206,10 @@ function nextPos(run: Doc<"routineRuns">, pos: Pos): Pos {
 async function logUntimed(ctx: MutationCtx, run: Doc<"routineRuns">) {
   const it = run.items[run.item];
   if (!it) return;
+  const held = run.holding && run.stepAt ? Math.round((Date.now() - run.stepAt) / 1000) : 0;
   await addSets(ctx, run.userId, {
     exercise: it.exercise,
+    ...(held ? { durationSec: held } : {}),
     ...(it.reps ? { reps: it.reps } : {}),
     ...(it.weight ? { weight: it.weight, weightUnit: it.weightUnit } : {}),
     ...(it.distance ? { distance: it.distance, distanceUnit: it.distanceUnit } : {}),
@@ -242,6 +246,10 @@ async function stopRun(ctx: MutationCtx, run: Doc<"routineRuns">) {
 
 /** Hand the step's announcement to the reply: the routine won't say it, and starts after it. */
 async function announce(ctx: MutationCtx, run: Doc<"routineRuns">, turnId: Id<"turns">) {
+  // The reply was already said with the tool call: the routine announces the step after it.
+  if ((await ctx.db.get(turnId))?.spokeWithTools) {
+    return run.items[run.item] ? `Now on ${describePos(run)}. The routine announces it right after your reply.` : "That was the last step; the routine is done.";
+  }
   await ctx.db.patch(turnId, { routineLine: true });
   const where = run.items[run.item] ? `Now on ${describePos(run)}` : "That was the last step; the routine is done";
   return `${where}. Your reply is its only announcement (the routine stays quiet and starts the countdown after you finish), so say this, in these or your own words, plus anything else they asked: "${lineText(run, run)}"`;
@@ -311,7 +319,7 @@ export async function control(
   ctx: MutationCtx,
   userId: Id<"users">,
   action: Action,
-  opts: { item?: number; startsAt?: number; to?: number; turnId?: Id<"turns"> } = {},
+  opts: { item?: number; startsAt?: number; to?: number; set?: number; turnId?: Id<"turns"> } = {},
 ): Promise<string> {
   const run = await activeRun(ctx, userId);
   if (!run) return "No routine is running.";
@@ -343,19 +351,21 @@ export async function control(
     case "resume":
     case "restart":
       await stopCurrentTimer(ctx, run, false);
-      await playStep(ctx, run, run, { quiet: true, startsAt: opts.startsAt });
+      await playStep(ctx, run, run, { quiet: true, startsAt: opts.startsAt, now: true });
       return `${action === "resume" ? "Resumed" : "Restarted"} ${describePos(run)}${opts.startsAt ? ", counting from when they said it" : ""}.`;
     case "stop":
       await stopRun(ctx, run);
       return "Stopped the routine; anything held so far is logged.";
     case "goTo": {
-      const to = (opts.to ?? 0) - 1;
+      const to = (opts.to ?? run.item + 1) - 1;
       if (!run.items[to]) return `There is no step ${opts.to}; the routine has ${run.items.length}.`;
+      const sets = setsOf(run.items[to]);
+      const set = Math.max(0, Math.min(sets - 1, (opts.set ?? 1) - 1));
       await stopCurrentTimer(ctx, run, false);
-      await playStep(ctx, run, { item: to, set: 0 }, { turnId: opts.turnId });
+      await playStep(ctx, run, { item: to, set }, { turnId: opts.turnId, now: true });
       const after = (await ctx.db.get(run._id))!;
       if (opts.turnId && after.heldFor === opts.turnId) return await announce(ctx, after, opts.turnId);
-      return `Went to step ${to + 1}, ${describePos({ ...run, item: to, set: 0 })}; its line is playing, and the routine carries on from there.`;
+      return `Went to step ${to + 1}, ${describePos({ ...run, item: to, set })}; it starts now (no rest), and the routine carries on from there.`;
     }
   }
 }
@@ -427,6 +437,7 @@ export async function currentRunFor(ctx: QueryCtx, userId: Id<"users">) {
       status: run.status,
       item: run.item,
       set: run.set,
+      stepAt: run.stepAt,
       items: await Promise.all(
         run.items.map(async (it) => ({ ...it, canonical: await canonicalName(ctx, userId, it.exercise), label: phrase(it) })),
       ),
@@ -448,3 +459,12 @@ export const activeRunOf = internalQuery({
 });
 
 export { activeRun };
+
+/**
+ * They kept going past this step's countdown ("keep holding"): drop the countdown and wait for
+ * "done", counting from when it started. "Done" logs the whole hold (logUntimed).
+ */
+export async function holdPast(ctx: MutationCtx, run: Doc<"routineRuns">, timer: Doc<"timers">) {
+  await dropTimerRow(ctx, timer);
+  await ctx.db.patch(run._id, { status: "waiting", timerId: undefined, heldFor: undefined, stepAt: timer.startedAt, holding: true });
+}

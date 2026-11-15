@@ -25,6 +25,8 @@ struct CoachView: View {
     .onAppear {
       back.session = session
       pose.follow()
+      // `-listen` on launch (devicectl … launch com.magicseth.repschat -listen) opens the mic.
+      if ProcessInfo.processInfo.arguments.contains("-listen"), session.phase == .idle { session.toggle() }
     }
     .onDisappear { back.stop() }
   }
@@ -34,11 +36,13 @@ struct CoachView: View {
     case "transcript": return AnyView(transcript)
     case "mic": return AnyView(micBar)
     case "sensors": return AnyView(sensorChips.padding(.horizontal).padding(.top, 8))
-    case "camera":
-      return AnyView(CameraStage(
-        pose: pose,
-        coachSaid: session.messages.last(where: { $0.role == "coach" && $0.ack != true })?.text,
-        hearing: session.phase == .listening ? session.listener.partial : nil))
+    case "camera": return AnyView(CameraStage(pose: pose, coachSaid: nil, hearing: nil))
+    case "heard": return AnyView(heard)
+    case "coachSaid":
+      return AnyView(Text(session.messages.last(where: { $0.role == "coach" && $0.ack != true })?.text ?? "")
+        .font(.callout).foregroundStyle(.secondary).lineLimit(1...3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .layoutPriority(-1))
     case "heartRateAsk": return AnyView(HeartRateCard())
     case "timerWorkflow": return AnyView(WorkflowTimeline())
     case "hints": return AnyView(hints)
@@ -58,6 +62,25 @@ struct CoachView: View {
     case "xray": xrayMessage = session.messages.first { $0._id == arg }
     default: break
     }
+  }
+
+  /// What the phone heard: the words as they come while listening, else their last message. Big,
+  /// so a mishearing can be caught from across the room.
+  private var heard: some View {
+    let live = session.phase == .listening && !session.listener.partial.isEmpty
+    let words = live ? session.listener.partial : session.messages.last(where: { $0.role == "user" })?.text
+    return HStack(alignment: .top, spacing: 8) {
+      Image(systemName: live ? "waveform" : "ear").foregroundStyle(live ? Color.red : .secondary)
+      Text(words.map { "“\($0)”" } ?? "Heard nothing yet")
+        .font(.title2.weight(.semibold))
+        .italic(!live)
+        .foregroundStyle(live ? .primary : .secondary)
+        .lineLimit(3)
+        .minimumScaleFactor(0.7)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .layoutPriority(1)
   }
 
   private var transcript: some View {

@@ -84,6 +84,8 @@ export default defineSchema({
     timerStarted: v.optional(v.boolean()),
     // A routine tool handed the reply the step's announcement, so the routine won't say it.
     routineLine: v.optional(v.boolean()),
+    // The model said its reply in the same response as its writes (convex/turns.ts).
+    spokeWithTools: v.optional(v.boolean()),
     // Chaos already crashed this turn once.
     crashed: v.optional(v.boolean()),
     startedAt: v.number(),
@@ -210,6 +212,13 @@ export default defineSchema({
     // A step that something the user said moved to waits for that turn's reply, so the coach
     // and the routine never announce the same step one after the other (routineRun.release).
     heldFor: v.optional(v.id("turns")),
+    // The held step was asked for by name, so it starts without the rest between sets.
+    startNow: v.optional(v.boolean()),
+    // When the current untimed step began, for the clock counting up while they do it.
+    stepAt: v.optional(v.number()),
+    // A timed step they kept going past ("keep holding"): it waits for "done" and logs the
+    // time from stepAt.
+    holding: v.optional(v.boolean()),
   }).index("by_user_status", ["userId", "status"]),
 
   // A workout session, from "let's go" to "I'm done".
@@ -406,5 +415,31 @@ export default defineSchema({
     userId: v.id("users"),
     at: v.number(),
     reading: vPoseReading,
+  }).index("by_user_at", ["userId", "at"]),
+  // What a turn will say, recorded ahead (convex/turnSpeech.ts).
+  turnSpeech: defineTable({
+    turnId: v.id("turns"),
+    userId: v.id("users"),
+    // The reply, or a line a write adds after it.
+    kind: v.union(v.literal("reply"), v.literal("after")),
+    text: v.string(),
+    status: v.union(v.literal("recording"), v.literal("ready"), v.literal("failed")),
+    audioUrl: v.optional(v.string()),
+    posted: v.optional(v.boolean()),
+    at: v.number(),
+  })
+    .index("by_turn", ["turnId"])
+    .index("by_user", ["userId"]),
+  // What the phone actually played and when, on the server's clock (convex/audioLog.ts).
+  audioLog: defineTable({
+    userId: v.id("users"),
+    at: v.number(),
+    kind: v.string(),
+    text: v.optional(v.string()),
+    // When it was meant to be heard (a cue's planned time), to compare with `at`.
+    planned: v.optional(v.number()),
+    // How long it ran (a clip's length, or how far it got before it was cut).
+    ms: v.optional(v.number()),
+    detail: v.optional(v.string()),
   }).index("by_user_at", ["userId", "at"]),
 });

@@ -117,6 +117,7 @@ final class Listener: ObservableObject {
       return
     }
     isListening = true
+    AudioLog.shared.note("mic.on")
 
     task = recognizer.recognitionTask(with: req) { [weak self] result, error in
       Task { @MainActor in
@@ -160,6 +161,7 @@ final class Listener: ObservableObject {
       engine.stop()
       engine.inputNode.removeTap(onBus: 0)
     }
+    if isListening { AudioLog.shared.note("mic.off") }
     isListening = false
     level = 0
   }
@@ -176,7 +178,10 @@ final class Listener: ObservableObject {
     let text = partial.trimmed
     stop()
     partial = ""
-    if !text.isEmpty { onUtterance?(text) }
+    if !text.isEmpty {
+      AudioLog.shared.note("heard", text)
+      onUtterance?(text)
+    }
   }
 
   private static func words(_ s: String) -> [String] {
@@ -219,6 +224,11 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
   private var endObserver: NSObjectProtocol?
   private let synth = AVSpeechSynthesizer()
   private var done: (() -> Void)?
+  /// For the audio log: what's being said, when it was asked for, and when sound began.
+  private var line = ""
+  private var askedAt = 0.0
+  private var soundAt: Double?
+  private var statusWatch: NSKeyValueObservation?
 
   override init() {
     super.init()
@@ -229,6 +239,9 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     stop()
     done = completion
     isSpeaking = true
+    line = text
+    askedAt = AudioLog.shared.now
+    soundAt = nil
     AudioSessionConfig.duck(true)
     if let audioUrl, let url = URL(string: audioUrl) {
       let item = AVPlayerItem(url: url)
@@ -240,16 +253,32 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
       // If the clip fails to load, fall back to the device voice.
       NotificationCenter.default.addObserver(
         forName: .AVPlayerItemFailedToPlayToEndTime, object: item, queue: .main
-      ) { [weak self] _ in Task { @MainActor in self?.speakLocally(text) } }
+      ) { [weak self] _ in Task { @MainActor in
+        AudioLog.shared.note("speech.fallback", text, detail: "clip failed to play")
+        self?.speakLocally(text)
+      } }
+      // Log when sound actually starts: the clip streams, so it lags play().
+      statusWatch = player.observe(\.timeControlStatus) { [weak self] p, _ in
+        guard p.timeControlStatus == .playing else { return }
+        Task { @MainActor in self?.began("clip") }
+      }
       player.play()
     } else {
       speakLocally(text)
     }
   }
 
+  private func began(_ how: String) {
+    guard soundAt == nil, isSpeaking else { return }
+    let now = AudioLog.shared.now
+    soundAt = now
+    AudioLog.shared.note("speech.start", line, at: now, ms: now - askedAt, detail: "\(how), ms = wait for sound")
+  }
+
   private func speakLocally(_ text: String) {
     player?.pause()
     player = nil
+    began("device voice")
     let u = AVSpeechUtterance(string: text)
     u.voice =
       AVSpeechSynthesisVoice.speechVoices().first(where: {
@@ -260,6 +289,11 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
   }
 
   func stop() {
+    if isSpeaking {
+      let now = AudioLog.shared.now
+      AudioLog.shared.note("speech.cut", line, at: now, ms: now - (soundAt ?? askedAt), detail: soundAt == nil ? "before any sound" : "ms = how far in")
+    }
+    statusWatch = nil
     player?.pause()
     player = nil
     if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
@@ -270,6 +304,11 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
   }
 
   private func finished() {
+    if isSpeaking {
+      let now = AudioLog.shared.now
+      AudioLog.shared.note("speech.end", line, at: now, ms: now - (soundAt ?? askedAt))
+    }
+    statusWatch = nil
     isSpeaking = false
     AudioSessionConfig.duck(false)
     let d = done
@@ -290,6 +329,7 @@ final class CuePlayer {
   private var players: [AVAudioPlayer] = []
 
   func stopAll() {
+    for p in players where p.isPlaying { AudioLog.shared.note("cue.cut", ms: p.currentTime * 1000, detail: "stopAll") }
     players.forEach { $0.stop() }
     players.removeAll()
     ends.removeAll()
@@ -351,6 +391,7 @@ final class CuePlayer {
     if let p = try? AVAudioPlayer(data: startTone) {
       p.volume = 0.8
       p.play()
+      AudioLog.shared.note("tone", ms: p.duration * 1000, detail: "played now")
       players.append(p)
       busyUntil = max(busyUntil, Date().addingTimeInterval(p.duration))
     }
@@ -390,6 +431,8 @@ final class CuePlayer {
     let delay = at.timeIntervalSinceNow - AVAudioSession.sharedInstance().outputLatency
     guard delay > -0.03 else { return nil }
     p.play(atTime: p.deviceCurrentTime + max(0.005, delay))
+    let latency = AVAudioSession.sharedInstance().outputLatency
+    AudioLog.shared.note(text == nil ? "tone.scheduled" : "cue.scheduled", text, at: AudioLog.shared.now + (max(0.005, delay) + latency) * 1000, ms: p.duration * 1000, detail: "output latency \(Int(latency * 1000))ms")
     players.append(p)
     let end = Date().addingTimeInterval(max(0, delay) + p.duration)
     ends[ObjectIdentifier(p)] = end
@@ -409,10 +452,12 @@ final class CuePlayer {
     if let data = clips[text], let p = try? AVAudioPlayer(data: data) {
       p.prepareToPlay()
       p.play()
+      AudioLog.shared.note("cue.now", text, ms: p.duration * 1000)
       players.append(p)
       busyUntil = max(busyUntil, Date().addingTimeInterval(p.duration))
     } else {
       busyUntil = max(busyUntil, Date().addingTimeInterval(1.5))
+      AudioLog.shared.note("cue.now", text, detail: "no clip, device voice")
       let u = AVSpeechUtterance(string: text)
       u.rate = 0.55
       synth.speak(u)
@@ -472,6 +517,7 @@ final class CoachSession: ObservableObject {
     // Talking over the coach cuts it off; what they said goes through as usual.
     listener.onCutIn = { [weak self] in
       guard let self, self.phase == .speaking else { return }
+      AudioLog.shared.note("cutIn", self.listener.partial)
       self.hush()
       AudioSessionConfig.duck(false)
       self.echoUntil = Date().addingTimeInterval(2.5)
@@ -606,9 +652,12 @@ final class CoachSession: ObservableObject {
   /// Plays a line. Only for lines already in the coach's conversation; anything else uses speakOwn.
   private func speak(_ text: String, audioUrl: String?) {
     if talking {
+      AudioLog.shared.note("speech.queued", text, detail: "behind \"\(saying.prefix(40))\"")
       queued.append((text, audioUrl))
       return
     }
+    let cueLeft = cues.busyUntil.timeIntervalSinceNow
+    if cueLeft > 0 { AudioLog.shared.note("speech.waitsForCue", text, ms: cueLeft * 1000) }
     talking = true
     // Hands-free keeps the mic open so the user can cut in.
     if !handsFree { listener.stop() } else if !listener.isListening, !inCountdown { listener.start() }
@@ -618,6 +667,7 @@ final class CoachSession: ObservableObject {
       guard let self else { return }
       await self.cues.finishPlaying()
       guard self.phase == .speaking, self.talking else {
+        AudioLog.shared.note("speech.dropped", text, detail: "no longer speaking after cue wait")
         self.talking = false
         return
       }

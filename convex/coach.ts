@@ -50,7 +50,13 @@ export async function speakReply(ctx: ActionCtx, a: { turnId: Id<"turns">; speak
   const spoken = text || "Done.";
   const voice = await ctx.runQuery(internal.users.voiceOf, { userId: t.userId });
   const t1 = Date.now();
-  const audioUrl = a.speak === false ? null : await speakText(ctx, spoken, voice, t.userId);
+  // Recorded ahead while the writes ran (convex/turnSpeech.ts)? Wait for it rather than record twice.
+  let ahead = await ctx.runQuery(internal.turnSpeech.forReply, { turnId: a.turnId, text: spoken });
+  while (ahead?.status === "recording" && Date.now() - t1 < 8000) {
+    await new Promise((r) => setTimeout(r, 100));
+    ahead = await ctx.runQuery(internal.turnSpeech.forReply, { turnId: a.turnId, text: spoken });
+  }
+  const audioUrl = a.speak === false ? null : (ahead?.audioUrl ?? (await speakText(ctx, spoken, voice, t.userId)));
   const ttsMs = Date.now() - t1;
   const saved = await ctx.runMutation(internal.training.saveReply, {
     turnId: a.turnId,
@@ -60,6 +66,8 @@ export async function speakReply(ctx: ActionCtx, a: { turnId: Id<"turns">; speak
     ...(shows.length ? { shows } : {}),
     ...(audioUrl ? { audioUrl } : {}),
   });
+  // Posted by the recording made ahead while this was running: nothing to report.
+  if (!saved && (await ctx.runQuery(internal.turns.delivered, { turnId: a.turnId }))) return;
   await ctx.runMutation(internal.xray.record, {
     userId: t.userId,
     key: a.turnId,

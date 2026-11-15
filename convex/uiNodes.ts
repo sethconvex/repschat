@@ -121,6 +121,8 @@ export type Screen = {
    * for each new cover, so one the user closed stays closed.
    */
   cover?: { key: string; root: Node };
+  /** Hide the app's bars (title, toolbar, tabs), for a phone across the room. */
+  bare?: boolean;
   /** The screen state it was built with, echoed back so the app can keep it. */
   state?: Record<string, unknown>;
 };

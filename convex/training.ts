@@ -18,7 +18,8 @@ import { planStartTone, startTimerFlow, stopTimerFlow } from "./timerFlow";
 import { describeGoals } from "./goals";
 import { describePose } from "./pose";
 import { displayOf } from "./ui";
-import { activeRun, adjust as adjustRoutine, control as routineControl, describeRun, startRun } from "./routineRun";
+import { postAfterLines } from "./turnSpeech";
+import { activeRun, adjust as adjustRoutine, control as routineControl, describeRun, holdPast, startRun } from "./routineRun";
 import { allExercises, describeRoutine, matchExercise } from "./library";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -71,7 +72,7 @@ async function runningTimers(ctx: QueryCtx, userId: Id<"users">) {
     .collect();
 }
 
-async function openActivities(ctx: QueryCtx, userId: Id<"users">) {
+export async function openActivities(ctx: QueryCtx, userId: Id<"users">) {
   return await ctx.db
     .query("activities")
     .withIndex("by_user_ended", (q) => q.eq("userId", userId).eq("endedAt", undefined))
@@ -585,6 +586,8 @@ export const saveReply = internalMutation({
     if (replyTo && (t.replyTo !== replyTo || t.injected)) return false;
     await ctx.db.insert("messages", { userId: t.userId, role: "coach", replyTo: t.replyTo, ...fields, at: Date.now() });
     await ctx.db.patch(turnId, { replied: true });
+    // Lines the turn's writes added ("New best: …") follow the reply (convex/turnSpeech.ts).
+    await postAfterLines(ctx, turnId);
     return true;
   },
 });
@@ -797,6 +800,42 @@ export const toolStartTimer = internalMutation({
     return exercise
       ? `Started a ${formatDuration(durationSec)} ${label} timer; it logs ${exercise} when it ends.`
       : `Started a ${formatDuration(durationSec)} ${label} timer.`;
+  },
+});
+
+export const toolKeepGoing = internalMutation({
+  args: vUser,
+  returns: v.string(),
+  handler: async (ctx, { userId }) => {
+    const now = Date.now();
+    const running = (await runningTimers(ctx, userId)).filter((t) => t.exercise).sort((a, b) => b.startedAt - a.startedAt)[0];
+    const ended = running
+      ? null
+      : (await ctx.db.query("timers").withIndex("by_user_status", (q) => q.eq("userId", userId).eq("status", "done")).order("desc").take(5))
+          .filter((t) => t.exercise && t.endsAt > now - 60_000)
+          .sort((a, b) => b.endsAt - a.endsAt)[0];
+    const timer = running ?? ended;
+    if (!timer?.exercise) return "No exercise countdown is running or just ended, so there's nothing to keep going from. Start a stopwatch instead.";
+    const so = formatDuration(Math.round((now - timer.startedAt) / 1000));
+    if (timer.runId) {
+      const run = await ctx.db.get(timer.runId);
+      if (!running || !run || run.timerId !== timer._id) return "That routine step already ended and the routine moved on. Start a stopwatch for the extra time with startStopwatch.";
+      await holdPast(ctx, run, timer);
+      return `${timer.exercise} keeps going: the routine step now counts up from when it started (${so} so far) and waits for "done", which logs the whole hold.`;
+    }
+    if (running) {
+      await dropTimerRow(ctx, timer);
+    } else {
+      // The countdown already logged its time; the stopwatch's set replaces it.
+      const last = await ctx.db
+        .query("sets")
+        .withIndex("by_user_exercise", (q) => q.eq("userId", userId).eq("exercise", timer.exercise!))
+        .order("desc")
+        .first();
+      if (last && last.at >= timer.startedAt) await ctx.db.delete(last._id);
+    }
+    await insertStopwatch(ctx, userId, timer.exercise, timer.startedAt);
+    return `${timer.exercise} keeps going: an open stopwatch from when the countdown started (${so} so far). "Done" stops it and logs the whole hold.`;
   },
 });
 
@@ -1025,15 +1064,17 @@ export const toolRoutine = internalMutation({
     action: v.union(v.literal("next"), v.literal("skip"), v.literal("pause"), v.literal("resume"), v.literal("restart"), v.literal("stop"), v.literal("goTo")),
     step: v.optional(v.number()),
     to: v.optional(v.number()),
+    set: v.optional(v.number()),
     startsAt: v.optional(v.number()),
     turnId: v.optional(v.id("turns")),
   },
   returns: v.string(),
-  handler: async (ctx, { userId, action, step, to, startsAt, turnId }) =>
+  handler: async (ctx, { userId, action, step, to, set, startsAt, turnId }) =>
     await routineControl(ctx, userId, action, {
       ...(turnId ? { turnId } : {}),
       ...(step !== undefined ? { item: step } : {}),
       ...(to !== undefined ? { to } : {}),
+      ...(set !== undefined ? { set } : {}),
       ...(startsAt ? { startsAt } : {}),
     }),
 });

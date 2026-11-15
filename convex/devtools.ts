@@ -122,3 +122,57 @@ export const setSpendLimit = internalMutation({
     return null;
   },
 });
+
+/**
+ * The last few minutes of sound, as one timeline: what the timer workflow planned (PLAN), what
+ * the phone played or skipped (the audioLog kinds), and the coach's messages (MSG). Times are
+ * seconds before now; `late` is how far after its planned time a cue was heard.
+ */
+export const audioTimeline = internalQuery({
+  args: { userId: v.id("users"), minutes: v.optional(v.number()) },
+  handler: async (ctx, { userId, minutes }) => {
+    const since = Date.now() - (minutes ?? 5) * 60_000;
+    const end = Date.now();
+    const rows: Array<{ at: number; line: string }> = [];
+    const log = await ctx.db.query("audioLog").withIndex("by_user_at", (q) => q.eq("userId", userId).gt("at", since)).take(2000);
+    for (const e of log) {
+      const late = e.planned !== undefined ? ` late ${Math.round(e.at - e.planned)}ms` : "";
+      const ms = e.ms !== undefined ? ` ${Math.round(e.ms)}ms` : "";
+      rows.push({ at: e.at, line: `${e.kind}${e.text ? ` "${e.text}"` : ""}${ms}${late}${e.detail ? ` (${e.detail})` : ""}` });
+    }
+    const plans = await ctx.db.query("timerEvents").withIndex("by_user_at", (q) => q.eq("userId", userId).gt("at", since)).take(500);
+    for (const p of plans) rows.push({ at: p.at, line: `PLAN ${p.kind} "${p.text}" ${p.status}` });
+    const msgs = await ctx.db.query("messages").withIndex("by_user_at", (q) => q.eq("userId", userId).gt("at", since)).take(200);
+    for (const m of msgs) rows.push({ at: m.at, line: `MSG ${m.role}${m.ack ? " ack" : ""}: ${m.text.slice(0, 90)}` });
+    rows.sort((a, b) => a.at - b.at);
+    const t = (ms: number) => new Date(ms).toISOString().slice(11, 23);
+    return rows.map((r) => `${t(r.at)} -${((end - r.at) / 1000).toFixed(1)}s ${r.line}`);
+  },
+});
+
+/** Where each recent turn's time went: every step's offset from the user's words, and its length. */
+export const latency = internalQuery({
+  args: { userId: v.id("users"), n: v.optional(v.number()) },
+  handler: async (ctx, { userId, n }) => {
+    const turns = (await ctx.db.query("turns").withIndex("by_user_status", (q) => q.eq("userId", userId)).order("desc").take(400))
+      .sort((a, b) => b.startedAt - a.startedAt)
+      .slice(0, n ?? 15);
+    const out: string[] = [];
+    for (const t of turns.reverse()) {
+      const first = await ctx.db.get(t.firstMessageId);
+      const t0 = first?.at ?? t.startedAt;
+      const traces = await ctx.db.query("traces").withIndex("by_key", (q) => q.eq("key", t._id)).take(60);
+      const replies = await ctx.db.query("messages").withIndex("by_replyTo", (q) => q.eq("replyTo", t.replyTo)).take(5);
+      const audio = await ctx.db.query("audioLog").withIndex("by_user_at", (q) => q.eq("userId", userId).gte("at", t0).lte("at", t0 + 30_000)).take(40);
+      out.push(`— "${first?.text.slice(0, 60)}" ${new Date(t0).toISOString().slice(11, 19)}`);
+      const rows: Array<[number, string]> = [
+        ...traces.map((x): [number, string] => [x.at - t0, `${x.label.slice(0, 70)}${x.ms !== undefined ? ` [${x.ms}ms]` : ""}`]),
+        ...replies.map((r): [number, string] => [r.at - t0, `${r.ack ? "ACK" : "REPLY"} (${r.text.split(/\s+/).length} words)`]),
+        ...audio.filter((a) => a.kind.startsWith("speech")).map((a): [number, string] => [a.at - t0, `phone ${a.kind}${a.ms !== undefined ? ` [${Math.round(a.ms)}ms]` : ""}`]),
+      ];
+      rows.sort((a, b) => a[0] - b[0]);
+      for (const [d, l] of rows) out.push(`  +${d} ${l}`);
+    }
+    return out;
+  },
+});

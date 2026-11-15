@@ -32,6 +32,8 @@ const OWNED: Array<[TableNames, string]> = [
   ["uiPrefs", "by_user"],
   ["cameraWish", "by_user"],
   ["poseSamples", "by_user_at"],
+  ["audioLog", "by_user_at"],
+  ["turnSpeech", "by_user"],
 ];
 const BATCH = 400;
 

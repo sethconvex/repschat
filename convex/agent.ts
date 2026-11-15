@@ -90,6 +90,12 @@ const writeTools = {
     }),
     outputSchema: done,
   }),
+  keepGoing: createTool({
+    description:
+      "They're carrying on past the countdown (\"I'm going to keep holding\", \"let me see how long I can go\"), while it runs or just after it ended: it becomes an open stopwatch from when the countdown started, so the set is the whole hold. \"Done\" then stops it (stopStopwatch, or routine next in a routine).",
+    inputSchema: z.object({}),
+    outputSchema: done,
+  }),
   extendTimer: createTool({
     description: "Add time to (or take time off) the running countdown: 'add fifteen seconds', 'ten more seconds'. Negative to shorten.",
     inputSchema: z.object({ seconds: z.number() }),
@@ -181,11 +187,12 @@ const writeTools = {
   }),
   routine: createTool({
     description:
-      "Control the running routine. next: they finished this step (\"done\") or want to move on, logging it. skip: move on without logging. pause / resume. restart: start this set over now (\"wait, I'm starting now\"). goTo: jump to any step, done or still to come, and carry on from there. stop: end the routine.",
+      "Control the running routine. next: they finished this step (\"done\") or want to move on, logging it. skip: move on without logging. pause / resume. restart: start this set over now (\"wait, I'm starting now\"). goTo: jump to any step and set, done or still to come, and carry on from there (\"let me do plank set two again\"). stop: end the routine. A set they ask for (restart, goTo, resume) starts right away, without the rest between sets.",
     inputSchema: z.object({
       action: z.enum(["next", "skip", "pause", "resume", "restart", "goTo", "stop"]),
       step: z.number().optional().describe("For next and skip: the step number they're on now, from the current state"),
       to: z.number().optional().describe("For goTo: the step number to go to"),
+      set: z.number().optional().describe("For goTo: which set of that step, from 1; leave out for its first set"),
     }),
     outputSchema: done,
   }),
@@ -428,6 +435,7 @@ export const generate = internalAction({
               currentState(c, localTime),
               t.markedAt === null ? "" : markNote(Date.now() - t.markedAt),
               t.spoken.length ? `Since they spoke, the app has said aloud: "${t.spoken.join(" ")}"` : "",
+              t.unsaid.length ? `Never said aloud, so they haven't heard it: your earlier words in this reply ("${t.unsaid.join(" ")}"). Say what they need to hear now.` : "",
             ].filter(Boolean).join("\n");
           },
         },
@@ -441,6 +449,8 @@ export const generate = internalAction({
     // A final answer (no tools to run): speak it now instead of waiting for another step.
     const s = await ctx.runQuery(internal.turns.state, { turnId });
     if (s.kind === "done") await speakReply(ctx, { turnId, speak });
+    // Words with tool calls: record them while the writes run (convex/turnSpeech.ts).
+    else if (s.kind === "needsTools" && s.pending.some((c) => c.spoke)) await ctx.runMutation(internal.turnSpeech.prepare, { turnId, speak });
     return null;
   },
 });

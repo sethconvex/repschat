@@ -10,6 +10,7 @@ import elevenlabs from "@convex-marketplace/elevenlabs/convex.config.js";
 import cloudflare from "@convex-marketplace/cloudflare/convex.config.js";
 import staticHosting from "@convex-dev/static-hosting/convex.config";
 import aiBudget from "@convex-dev/ai-budget/convex.config";
+import agentReview from "./agentReview/convex.config";
 
 const app = defineApp({
   env: {
@@ -41,5 +42,7 @@ app.use(workflow);
 app.use(staticHosting);
 // Per-user AI spend limits and the spend log (convex/budget.ts).
 app.use(aiBudget);
+// A model reviews recent turns for mistakes and slow spots (convex/review.ts).
+app.use(agentReview);
 
 export default app;

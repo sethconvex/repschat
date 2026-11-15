@@ -79,7 +79,10 @@ final class TrainingStore: ObservableObject {
     let clock = ServerClock.shared
     for e in events where e.kind != "followUp" {
       if e.status == "canceled" {
-        if let p = scheduled[e._id] { p?.stop() }
+        if let p = scheduled[e._id], let p {
+          AudioLog.shared.note(p.isPlaying ? "cue.cut" : "cue.canceled", e.text, planned: e.at, ms: p.isPlaying ? p.currentTime * 1000 : nil, detail: "plan canceled")
+          p.stop()
+        }
         scheduled[e._id] = .some(nil)
         continue
       }
@@ -91,14 +94,17 @@ final class TrainingStore: ObservableObject {
         // Missed it (the app was asleep): skip numbers rather than play them out of sync, but
         // still say the end if it's only a little late.
         if e.kind == "end", lead > -1.5 { session?.cue(e.text, final: true) }
+        AudioLog.shared.note(e.kind == "end" && lead > -1.5 ? "cue.late" : "cue.missed", e.text, planned: e.at, detail: "seen \(Int(-lead * 1000))ms after its time")
         scheduled[e._id] = .some(nil)
         continue
       }
       if e.kind == "cue", session?.allowsCountdownNumbers == false {
+        AudioLog.shared.note("cue.skipped", e.text, planned: e.at, detail: "coach talking")
         scheduled[e._id] = .some(nil)
         continue
       }
       let player = session?.cues.schedule(e.kind == "start" ? nil : e.text, at: at)
+      if player == nil { AudioLog.shared.note("cue.unplayed", e.text, planned: e.at, detail: "no clip, or too late") }
       scheduled[e._id] = .some(player)
       let kind = e.kind, text = e.text
       DispatchQueue.main.asyncAfter(deadline: .now() + max(0, lead - 0.1)) { [weak self] in

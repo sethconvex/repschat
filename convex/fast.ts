@@ -17,6 +17,7 @@ import { internalAction, internalMutation, internalQuery } from "./_generated/se
 import { isBudgetLimit, metered } from "./budget";
 import { recordTrace } from "./xray";
 import { activeRun, control as routineControl } from "./routineRun";
+import { openActivities } from "./training";
 
 const FAST_MODEL = process.env.COACH_FAST_MODEL ?? "anthropic/claude-haiku-5.5";
 
@@ -88,7 +89,9 @@ export const apply = internalMutation({
     // A routine is running: it starts its own countdowns, and "done" moves it on right away.
     const run = await activeRun(ctx, t.userId);
     if (run) {
-      if (finished && run.status === "waiting") {
+      // A stopwatch of their own is running: "done" is for that, and the coach stops it.
+      const ownClock = (await openActivities(ctx, t.userId)).length > 0;
+      if (finished && run.status === "waiting" && !ownClock) {
         const r = await routineControl(ctx, t.userId, "next", { item: run.item + 1, turnId });
         return await trace("⚡ Fast path: done, routine moved on", `${r} The coach's own "next" for this step does nothing now.`);
       }

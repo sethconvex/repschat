@@ -24,6 +24,7 @@ import { recordTrace } from "./xray";
 import { setCamera } from "./pose";
 import { patchDisplay } from "./ui";
 import { APP_AGENT, spokenSince } from "./appLines";
+import { addAfterLine, bestLine, postIfReady } from "./turnSpeech";
 
 // One workflow component runs coach turns and timers (timerFlow.ts) through one shared queue.
 // Its default of 10 steps at a time capped the whole app at a few turns a second: a load test
@@ -35,8 +36,9 @@ export const workflow = new WorkflowManager(components.workflow, { workpoolOptio
 const MAX_GENERATIONS = 8;
 const MAX_GENERATE_ATTEMPTS = 3;
 
-type Call = { toolCallId: string; toolName: string; input: unknown };
-const vCall = v.object({ toolCallId: v.string(), toolName: v.string(), input: v.any() });
+// `spoke`: the model said its reply in the same response as this call.
+type Call = { toolCallId: string; toolName: string; input: unknown; spoke?: boolean };
+const vCall = v.object({ toolCallId: v.string(), toolName: v.string(), input: v.any(), spoke: v.optional(v.boolean()) });
 const vState = v.union(
   v.object({ kind: v.literal("done") }),
   v.object({ kind: v.literal("superseded") }),
@@ -50,6 +52,9 @@ type State =
   | { kind: "needsTools"; pending: Call[] };
 
 const partsOf = (m: MessageDoc): any[] => (Array.isArray(m.message?.content) ? (m.message!.content as any[]) : []);
+/** An assistant message with words to say, not only tool calls. */
+const saysSomething = (m: MessageDoc) =>
+  m.message?.role === "assistant" && partsOf(m).some((p) => p.type === "text" && typeof p.text === "string" && p.text.trim().length > 0);
 
 /**
  * This turn's messages: the prompt's order and the order of each message said during the turn
@@ -83,16 +88,22 @@ async function turnMessages(ctx: QueryCtx | MutationCtx, threadId: string, promp
   return { mine, newer };
 }
 
-async function computeState(ctx: QueryCtx | MutationCtx, t: Doc<"turns">): Promise<State> {
+export async function computeState(ctx: QueryCtx | MutationCtx, t: Doc<"turns">): Promise<State> {
   const { mine, newer } = await turnMessages(ctx, t.threadId, t.promptMessageId, t.joinedIds);
   const calls: Call[] = [];
   const answered = new Set<string>();
+  const results = new Map<string, string>();
   for (const m of mine) {
+    const spoke = saysSomething(m);
     for (const p of partsOf(m)) {
       if (p.type === "tool-call" && STEP_TOOLS.has(p.toolName)) {
-        calls.push({ toolCallId: p.toolCallId, toolName: p.toolName, input: p.input ?? p.args ?? {} });
+        calls.push({ toolCallId: p.toolCallId, toolName: p.toolName, input: p.input ?? p.args ?? {}, ...(spoke ? { spoke } : {}) });
       }
-      if (p.type === "tool-result") answered.add(p.toolCallId);
+      if (p.type === "tool-result") {
+        answered.add(p.toolCallId);
+        const out = p.output?.value ?? p.output ?? p.result;
+        results.set(p.toolCallId, typeof out === "string" ? out : JSON.stringify(out ?? ""));
+      }
     }
   }
   const pending = calls.filter((c) => !answered.has(c.toolCallId));
@@ -103,6 +114,15 @@ async function computeState(ctx: QueryCtx | MutationCtx, t: Doc<"turns">): Promi
   if (t.limited) return { kind: "done" };
   // Something was said since the last model call started.
   if (t.injected) return { kind: "needsGeneration" };
+  // The model said its reply along with its writes, and they all went through: that reply is
+  // the answer, spoken now, with no second model call. A failed write, a wait on the phone, or
+  // a write whose result the reply has to carry (a routine step's announcement) needs one more.
+  const lastSaid = mine.filter((m) => m.message?.role === "assistant").at(-1);
+  if (lastSaid && saysSomething(lastSaid) && mine.at(-1)?.message?.role === "tool" && !t.routineLine) {
+    const its = partsOf(lastSaid).filter((p) => p.type === "tool-call");
+    const ok = its.every((p) => STEP_TOOLS.has(p.toolName) && !WAIT_TOOLS.has(p.toolName) && !results.get(p.toolCallId)?.startsWith("Failed"));
+    if (its.length && ok) return { kind: "done" };
+  }
   const last = mine.at(-1);
   const final =
     last &&
@@ -147,6 +167,8 @@ export const beginGeneration = internalMutation({
       spoken: v.array(v.string()),
       // When the turn began: what was logged after this is the turn's own doing.
       startedAt: v.number(),
+      // Words this turn's earlier model calls wrote that were never said aloud.
+      unsaid: v.array(v.string()),
     }),
   ),
   handler: async (ctx, { turnId }) => {
@@ -158,7 +180,10 @@ export const beginGeneration = internalMutation({
     const mark = t.markId ? await ctx.db.get(t.markId) : null;
     const markedAt = mark?.status === "pending" ? mark.startedAt : null;
     const spoken = await spokenSince(ctx, t.threadId, t.promptMessageId);
-    return { userId: t.userId, threadId: t.threadId, promptMessageId: anchorOf(t), generation, markedAt, spoken, startedAt: t._creationTime };
+    // Nothing a turn writes is heard until it posts its reply, so before that, every earlier
+    // word of this turn went unsaid (a write failed, or something was said meanwhile).
+    const unsaid = t.replied ? [] : mine.filter(saysSomething).map((m) => (m.text ?? "").trim()).filter(Boolean);
+    return { userId: t.userId, threadId: t.threadId, promptMessageId: anchorOf(t), generation, markedAt, spoken, startedAt: t._creationTime, unsaid };
   },
 });
 
@@ -184,6 +209,7 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
     const fromMark = t.markId && (await ctx.runMutation(internal.training.timerFromMark, { markId: t.markId, ...args }));
     return fromMark || ctx.runMutation(internal.training.toolStartTimer, { userId: t.userId, ...args });
   },
+  keepGoing: (ctx, t) => ctx.runMutation(internal.training.toolKeepGoing, { userId: t.userId }),
   extendTimer: (ctx, t, i) => ctx.runMutation(internal.training.toolExtendTimer, { userId: t.userId, seconds: i.seconds }),
   cancelTimers: (ctx, t) => ctx.runMutation(internal.training.toolCancelTimers, { userId: t.userId }),
   logSet: (ctx, t, i) => ctx.runMutation(internal.training.toolLogSet, { userId: t.userId, ...i }),
@@ -209,6 +235,7 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
     const mark = i.action === "restart" && t.markId ? await ctx.db.get(t.markId) : null;
     if (mark?.status === "pending") await ctx.db.patch(t._id, { timerStarted: true });
     return ctx.runMutation(internal.training.toolRoutine, {
+      ...(i.set !== undefined ? { set: i.set } : {}),
       userId: t.userId,
       action: i.action,
       ...(i.step !== undefined ? { step: i.step } : {}),
@@ -263,6 +290,10 @@ export const applyWrite = internalMutation({
     const t = await turnOf(ctx, turnId);
     const pending = await stillPending(ctx, t, call.toolCallId);
     if (!pending) return null;
+    if (call.spoke && !t.spokeWithTools) {
+      await ctx.db.patch(t._id, { spokeWithTools: true });
+      t.spokeWithTools = true;
+    }
     const run = WRITES[call.toolName as WriteTool];
     let output: string;
     try {
@@ -280,6 +311,14 @@ export const applyWrite = internalMutation({
       detail: { tool: call.toolName, input: call.input, output, toolCallId: call.toolCallId, exactlyOnce: "Applied and saved in one transaction, so it runs exactly once." },
     });
     await saveResult(ctx, t, pending, output);
+    // Sets this write logged that beat every earlier one get a line after the reply.
+    const logged = await ctx.db.query("sets").withIndex("by_user_at", (q) => q.eq("userId", t.userId).gte("at", started)).take(20);
+    for (const set of logged) {
+      const line = await bestLine(ctx, set);
+      if (line) await addAfterLine(ctx, t, line);
+    }
+    // The reply was said with these writes and may be recorded already: post it now.
+    await postIfReady(ctx, turnId);
     return null;
   },
 });
@@ -330,29 +369,31 @@ export const forDelivery = internalQuery({
 });
 
 /** The finished turn's spoken reply and the writes it made, for `messages`. */
+export async function outcomeOf(ctx: QueryCtx | MutationCtx, threadId: string, promptMessageId: string, joinedIds?: string[]) {
+  const { mine } = await turnMessages(ctx, threadId, promptMessageId, joinedIds);
+  const actions: string[] = [];
+  const shows: string[] = [];
+  for (const m of mine) {
+    for (const p of partsOf(m)) {
+      const input = p.type === "tool-call" ? (p.input ?? p.args) : null;
+      if (p.type === "tool-call" && p.toolName === "howTo" && typeof input?.exercise === "string" && !shows.includes(input.exercise)) {
+        shows.push(input.exercise);
+      }
+      if (p.type === "tool-result" && STEP_TOOLS.has(p.toolName)) {
+        const out = p.output?.value ?? p.output ?? p.result;
+        const s = typeof out === "string" ? out : JSON.stringify(out);
+        actions.push(s.length > 200 ? s.slice(0, 200) + "…" : s);
+      }
+    }
+  }
+  const last = mine.filter(saysSomething).at(-1) ?? mine.filter((m) => m.message?.role === "assistant").at(-1);
+  return { text: (last?.text ?? "").trim(), actions, shows };
+}
+
 export const outcome = internalQuery({
   args: { threadId: v.string(), promptMessageId: v.string(), joinedIds: v.optional(v.array(v.string())) },
   returns: v.object({ text: v.string(), actions: v.array(v.string()), shows: v.array(v.string()) }),
-  handler: async (ctx, { threadId, promptMessageId, joinedIds }) => {
-    const { mine } = await turnMessages(ctx, threadId, promptMessageId, joinedIds);
-    const actions: string[] = [];
-    const shows: string[] = [];
-    for (const m of mine) {
-      for (const p of partsOf(m)) {
-        const input = p.type === "tool-call" ? (p.input ?? p.args) : null;
-        if (p.type === "tool-call" && p.toolName === "howTo" && typeof input?.exercise === "string" && !shows.includes(input.exercise)) {
-          shows.push(input.exercise);
-        }
-        if (p.type === "tool-result" && STEP_TOOLS.has(p.toolName)) {
-          const out = p.output?.value ?? p.output ?? p.result;
-          const s = typeof out === "string" ? out : JSON.stringify(out);
-          actions.push(s.length > 200 ? s.slice(0, 200) + "…" : s);
-        }
-      }
-    }
-    const last = mine.filter((m) => m.message?.role === "assistant").at(-1);
-    return { text: (last?.text ?? "").trim(), actions, shows };
-  },
+  handler: async (ctx, { threadId, promptMessageId, joinedIds }) => await outcomeOf(ctx, threadId, promptMessageId, joinedIds),
 });
 
 const vTurnArgs = { turnId: v.id("turns"), speak: v.optional(v.boolean()), localTime: v.optional(v.string()) };

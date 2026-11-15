@@ -150,7 +150,7 @@ function grouped<T extends { exercise: string; at: number }>(sets: T[]): Array<[
 // MARK: What's happening now (Coach and Today)
 
 type Current = { workout: Doc<"workouts"> | null; routine: Doc<"routines"> | null; sets: Doc<"sets">[]; timers: Doc<"timers">[]; activities: Doc<"activities">[] };
-type Run = { _id: string; name: string; status: string; item: number; set: number; items: Array<{ exercise: string; sets?: number; label: string }> } | null;
+type Run = { _id: string; name: string; status: string; item: number; set: number; stepAt?: number; items: Array<{ exercise: string; sets?: number; label: string }> } | null;
 
 async function now(b: B): Promise<{ current: Current; run: Run }> {
   const [current, run] = await Promise.all([
@@ -279,6 +279,45 @@ function timerCover({ current, run }: { current: Current; run: Run }, context: C
   };
 }
 
+/**
+ * Across the room, the order that matters: which exercise, the clock, what the phone heard
+ * (to catch a mishearing), and last, small, what the coach is saying (it's heard anyway).
+ */
+function farPanel({ current, run }: { current: Current; run: Run }): Node[] {
+  const item = run && run.item < run.items.length ? run.items[run.item] : null;
+  const step = item?.exercise.toLowerCase();
+  const timer = current.timers.find((t) => step && t.exercise?.toLowerCase() === step) ?? current.timers[0];
+  const watch = current.activities[0];
+  const title = item?.exercise ?? timer?.exercise ?? timer?.label ?? watch?.exercise ?? "Ready when you are";
+  const where = run && item
+    ? [
+        run.status === "waiting" ? "Say “done” when you finish" : null,
+        item.sets && item.sets > 1 ? `Set ${run.set + 1} of ${item.sets}` : null,
+        run.status === "paused" ? "Paused" : null,
+        run.item + 1 < run.items.length ? `Next: ${run.items[run.item + 1].exercise}` : null,
+      ].filter(Boolean).join(" · ")
+    : "";
+  const out: Node[] = [text(title, { style: "largeTitle", bold: true, lines: 2 })];
+  if (where) out.push(text(where, { style: "title2", tone: "secondary", lines: 2 }));
+  // The clock takes the space left over, so it's as big as the screen allows.
+  if (timer) out.push({ ...timerNode(timer, "giant"), grow: true });
+  else if (watch) out.push({ t: "stopwatch", startedAt: watch.startedAt, label: watch.exercise, style: "giant", tone: "blue", grow: true });
+  else if (run?.status === "waiting" && run.stepAt) out.push({ t: "stopwatch", startedAt: run.stepAt, label: "", style: "giant", tone: "blue", grow: true });
+  else out.push(spacer());
+  out.push({ t: "slot", name: "heard" }, { t: "slot", name: "coachSaid" });
+  const buttons: Node[] = [];
+  if (run) {
+    const i = run.item;
+    if (run.status === "waiting") buttons.push(button("Done", press("next", i), { style: "primary" }));
+    if (run.status === "running") buttons.push(button("Pause", press("pause", i)));
+    if (run.status === "paused") buttons.push(button("Resume", press("resume", i), { style: "primary" }));
+    buttons.push(button("Skip", press("skip", i)), button("Stop", press("stop", i)));
+  }
+  buttons.push(spacer(), button("", { kind: "local", name: "camera" }, { icon: "video.slash", style: "plain" }));
+  out.push(hstack(buttons, { gap: 10 }));
+  return out;
+}
+
 // MARK: Screens
 
 const SCREENS: Record<string, (b: B, args: any) => Promise<Omit<Screen, "state">>> = {
@@ -292,7 +331,19 @@ const SCREENS: Record<string, (b: B, args: any) => Promise<Omit<Screen, "state">
       : [{ t: "slot", name: "transcript", grow: true }];
     const toolbar = [button("", { kind: "local", name: "settings" }, { icon: "gearshape", style: "plain" })];
     const cover = b.display.fullScreenTimers ? { cover: timerCover(n, b.context) } : {};
-    // Sideways: the camera (or the conversation) on the left, what's running and the mic on the right.
+    // The camera on means the phone is across the room: big type for what matters from there.
+    if (camera) {
+      const panel = vstack([...farPanel(n), { t: "slot", name: "mic" }], { gap: 10, pad: 12, grow: true });
+      return {
+        title: "Coach",
+        bare: true,
+        root: b.context.landscape
+          ? hstack([{ t: "slot", name: "camera", grow: true }, panel], { gap: 0 })
+          : vstack([{ t: "slot", name: "camera", grow: true }, panel], { gap: 0 }),
+        ...cover,
+      };
+    }
+    // Sideways: the conversation on the left, what's running and the mic on the right.
     if (b.context.landscape) {
       return {
         title: "Coach",

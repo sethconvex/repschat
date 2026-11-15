@@ -156,6 +156,7 @@ struct ScreenHost: View {
     .background(Color.black)
     .navigationTitle(s?["title"]?.string ?? model.route.title ?? "")
     .navigationBarTitleDisplayMode(model.route.title == nil ? .inline : .large)
+    .toolbar(s?["bare"]?.bool == true ? .hidden : .automatic, for: .navigationBar, .tabBar)
     .toolbar {
       if let items = s?["toolbar"]?.array, !items.isEmpty {
         ToolbarItem(placement: .topBarTrailing) {
@@ -505,7 +506,7 @@ private struct StopwatchNode: View {
         Text("\(label) \(elapsed >= 3600 ? formatDuration(elapsed) : clock(elapsed)) ago").font(.subheadline.monospacedDigit()).foregroundStyle(c)
       case "giant":
         VStack {
-          Text(label).font(.title3.bold()).foregroundStyle(.secondary)
+          if !label.isEmpty { Text(label).font(.title3.bold()).foregroundStyle(.secondary) }
           Text(clock(elapsed)).font(.system(size: 120, weight: .bold, design: .rounded).monospacedDigit()).foregroundStyle(c).minimumScaleFactor(0.4).lineLimit(1)
         }
         .frame(maxWidth: .infinity)

@@ -10,8 +10,10 @@
 
 import type * as account from "../account.js";
 import type * as agent from "../agent.js";
+import type * as agentReviewClient from "../agentReviewClient.js";
 import type * as appLines from "../appLines.js";
 import type * as appleSignIn from "../appleSignIn.js";
+import type * as audioLog from "../audioLog.js";
 import type * as auth from "../auth.js";
 import type * as budget from "../budget.js";
 import type * as catalog from "../catalog.js";
@@ -35,9 +37,11 @@ import type * as pose from "../pose.js";
 import type * as poseShape from "../poseShape.js";
 import type * as push from "../push.js";
 import type * as pushSend from "../pushSend.js";
+import type * as review from "../review.js";
 import type * as routineRun from "../routineRun.js";
 import type * as timerFlow from "../timerFlow.js";
 import type * as training from "../training.js";
+import type * as turnSpeech from "../turnSpeech.js";
 import type * as turns from "../turns.js";
 import type * as ui from "../ui.js";
 import type * as uiNodes from "../uiNodes.js";
@@ -55,8 +59,10 @@ import type {
 declare const fullApi: ApiFromModules<{
   account: typeof account;
   agent: typeof agent;
+  agentReviewClient: typeof agentReviewClient;
   appLines: typeof appLines;
   appleSignIn: typeof appleSignIn;
+  audioLog: typeof audioLog;
   auth: typeof auth;
   budget: typeof budget;
   catalog: typeof catalog;
@@ -80,9 +86,11 @@ declare const fullApi: ApiFromModules<{
   poseShape: typeof poseShape;
   push: typeof push;
   pushSend: typeof pushSend;
+  review: typeof review;
   routineRun: typeof routineRun;
   timerFlow: typeof timerFlow;
   training: typeof training;
+  turnSpeech: typeof turnSpeech;
   turns: typeof turns;
   ui: typeof ui;
   uiNodes: typeof uiNodes;
@@ -129,4 +137,5 @@ export declare const components: {
   workflow: import("@convex-dev/workflow/_generated/component.js").ComponentApi<"workflow">;
   staticHosting: import("@convex-dev/static-hosting/_generated/component.js").ComponentApi<"staticHosting">;
   aiBudget: import("@convex-dev/ai-budget/_generated/component.js").ComponentApi<"aiBudget">;
+  agentReview: import("../agentReview/_generated/component.js").ComponentApi<"agentReview">;
 };
