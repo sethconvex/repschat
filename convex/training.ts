@@ -17,6 +17,7 @@ import { requireUserId } from "./users";
 import { planStartTone, startTimerFlow, stopTimerFlow } from "./timerFlow";
 import { describeGoals } from "./goals";
 import { describePose } from "./pose";
+import { describe as describeHeartRate, latestHeartRate } from "./heartRate";
 import { displayOf } from "./ui";
 import { postAfterLines } from "./turnSpeech";
 import { activeRun, adjust as adjustRoutine, control as routineControl, describeRun, holdPast, startRun } from "./routineRun";
@@ -1014,6 +1015,10 @@ export const coachContext = internalQuery({
       run: await describeRun(ctx, userId, now),
       pose: await describePose(ctx, userId, now),
       camera: await ctx.db.query("cameraWish").withIndex("by_user", (q) => q.eq("userId", userId)).unique(),
+      heartRate: await (async () => {
+        const hr = await latestHeartRate(ctx, userId);
+        return hr && now - hr.at < 120_000 ? describeHeartRate(hr, now) : null;
+      })(),
       display: await displayOf(ctx, userId),
       goals: await describeGoals(ctx, userId, now),
       stopwatches: activities.map((a) => `${a.exercise}, running ${Math.round((now - a.startedAt) / 1000)}s`),

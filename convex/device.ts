@@ -13,6 +13,7 @@ import type { Doc } from "./_generated/dataModel";
 import { internalMutation, mutation, query, type MutationCtx } from "./_generated/server";
 import { requireUserId } from "./users";
 import { recordTrace } from "./xray";
+import { describe as describeHeartRate, FRESH_MS, latestHeartRate } from "./heartRate";
 
 const TIMEOUT_MS = 30_000;
 
@@ -43,6 +44,14 @@ export const request = internalMutation({
       at,
       expiresAt: at + TIMEOUT_MS,
     });
+    // A fresh reading from the watch answers now; the workflow keeps the event until it waits.
+    const hr = kind === "readHeartRate" ? await latestHeartRate(ctx, t.userId) : null;
+    if (hr && at - hr.at < FRESH_MS) {
+      const r = (await ctx.db.get(requestId))!;
+      await settle(ctx, r, "answered", `Heart rate: ${describeHeartRate(hr, at)}.`);
+      await recordTrace(ctx, { userId: t.userId, key: turnId, kind: "note", label: "⌚ Answered from the watch's live heart rate", detail: { toolCallId, bpm: hr.bpm, agoMs: at - hr.at } });
+      return at;
+    }
     await ctx.scheduler.runAfter(TIMEOUT_MS, internal.device.expire, { requestId });
     await recordTrace(ctx, {
       userId: t.userId,
@@ -73,6 +82,15 @@ async function settle(ctx: MutationCtx, r: Doc<"deviceRequests">, status: "answe
     name: `device:${r.toolCallId}`,
     value: { text, at: Date.now() },
   });
+}
+
+/** Answer every waiting request of this kind for the user (a reading arrived from the watch). */
+export async function answerWaiting(ctx: MutationCtx, userId: Doc<"deviceRequests">["userId"], kind: string, text: string) {
+  const rows = await ctx.db
+    .query("deviceRequests")
+    .withIndex("by_user_status", (q) => q.eq("userId", userId).eq("status", "waiting"))
+    .take(10);
+  for (const r of rows) if (r.kind === kind) await settle(ctx, r, "answered", text);
 }
 
 /** The phone's answer. Too late (after the timeout) does nothing. */

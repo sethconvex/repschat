@@ -258,7 +258,7 @@ const writeTools = {
 const waitTools = {
   readHeartRate: createTool({
     description:
-      "Read the user's latest heart rate from Apple Health on their phone. The phone has to answer, so this can take a few seconds or time out.",
+      "Read the user's latest heart rate from Apple Health on their phone, when the current state has no live heart rate from their watch. The phone has to answer, so this can take a few seconds or time out.",
     inputSchema: z.object({}),
     outputSchema: done,
   }),

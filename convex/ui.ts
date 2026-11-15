@@ -283,7 +283,7 @@ function timerCover({ current, run }: { current: Current; run: Run }, context: C
  * Across the room, the order that matters: which exercise, the clock, what the phone heard
  * (to catch a mishearing), and last, small, what the coach is saying (it's heard anyway).
  */
-function farPanel({ current, run }: { current: Current; run: Run }): Node[] {
+function farPanel({ current, run }: { current: Current; run: Run }, o: { watch?: boolean } = {}): Node[] {
   const item = run && run.item < run.items.length ? run.items[run.item] : null;
   const step = item?.exercise.toLowerCase();
   const timer = current.timers.find((t) => step && t.exercise?.toLowerCase() === step) ?? current.timers[0];
@@ -297,14 +297,14 @@ function farPanel({ current, run }: { current: Current; run: Run }): Node[] {
         run.item + 1 < run.items.length ? `Next: ${run.items[run.item + 1].exercise}` : null,
       ].filter(Boolean).join(" · ")
     : "";
-  const out: Node[] = [text(title, { style: "largeTitle", bold: true, lines: 2 })];
-  if (where) out.push(text(where, { style: "title2", tone: "secondary", lines: 2 }));
+  const out: Node[] = [text(title, { style: o.watch ? "headline" : "largeTitle", bold: true, lines: 2 })];
+  if (where) out.push(text(where, { style: o.watch ? "caption" : "title2", tone: "secondary", lines: 2 }));
   // The clock takes the space left over, so it's as big as the screen allows.
   if (timer) out.push({ ...timerNode(timer, "giant"), grow: true });
   else if (watch) out.push({ t: "stopwatch", startedAt: watch.startedAt, label: watch.exercise, style: "giant", tone: "blue", grow: true });
   else if (run?.status === "waiting" && run.stepAt) out.push({ t: "stopwatch", startedAt: run.stepAt, label: "", style: "giant", tone: "blue", grow: true });
   else out.push(spacer());
-  out.push({ t: "slot", name: "heard" }, { t: "slot", name: "coachSaid" });
+  if (!o.watch) out.push({ t: "slot", name: "heard" }, { t: "slot", name: "coachSaid" });
   const buttons: Node[] = [];
   if (run) {
     const i = run.item;
@@ -313,7 +313,7 @@ function farPanel({ current, run }: { current: Current; run: Run }): Node[] {
     if (run.status === "paused") buttons.push(button("Resume", press("resume", i), { style: "primary" }));
     buttons.push(button("Skip", press("skip", i)), button("Stop", press("stop", i)));
   }
-  buttons.push(spacer(), button("", { kind: "local", name: "camera" }, { icon: "video.slash", style: "plain" }));
+  if (!o.watch) buttons.push(spacer(), button("", { kind: "local", name: "camera" }, { icon: "video.slash", style: "plain" }));
   out.push(hstack(buttons, { gap: 10 }));
   return out;
 }
@@ -382,6 +382,29 @@ const SCREENS: Record<string, (b: B, args: any) => Promise<Omit<Screen, "state">
         { gap: 0 },
       ),
       ...cover,
+    };
+  },
+
+  /**
+   * The watch (ios/CoachWatch): what to do now, its clock, Done and Skip, and the last thing
+   * heard, big enough to read mid-set. The phone relays it; the watch draws text, clocks and
+   * buttons, plus its own "heartRate" and "talk" slots.
+   */
+  async watch(b) {
+    const n = await now(b);
+    const said = await b.ctx.db.query("messages").withIndex("by_user_at", (q) => q.eq("userId", b.userId)).order("desc").take(6);
+    const heard = said.find((m) => m.role === "user");
+    const panel = farPanel(n, { watch: true });
+    return {
+      title: "Coach",
+      root: vstack(
+        [
+          ...panel,
+          ...(heard ? [text(`“${heard.text}”`, { style: "footnote", tone: "secondary", italic: true, lines: 2 })] : []),
+          hstack([{ t: "slot", name: "heartRate" }, spacer(), { t: "slot", name: "talk" }], { gap: 6 }),
+        ],
+        { gap: 6 },
+      ),
     };
   },
 

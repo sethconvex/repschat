@@ -416,6 +416,8 @@ export default defineSchema({
     at: v.number(),
     reading: vPoseReading,
   }).index("by_user_at", ["userId", "at"]),
+  // The latest heart rate from the watch (convex/heartRate.ts).
+  heartRateNow: defineTable({ userId: v.id("users"), bpm: v.number(), at: v.number() }).index("by_user", ["userId"]),
   // What a turn will say, recorded ahead (convex/turnSpeech.ts).
   turnSpeech: defineTable({
     turnId: v.id("turns"),

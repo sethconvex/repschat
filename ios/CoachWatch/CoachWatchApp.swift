@@ -1,0 +1,42 @@
+import SwiftUI
+
+/// Coach on the wrist: what to do now, its clock, Done and Skip, live heart rate, and dictation
+/// to the coach. The screen is built on the server (convex/ui.ts, "watch") and relayed by the
+/// phone (ios/Coach/WatchLink.swift), since watchOS can't hold Convex's WebSocket.
+@main
+struct CoachWatchApp: App {
+  @StateObject private var link = PhoneLink()
+  @StateObject private var heart = HeartRate()
+
+  var body: some Scene {
+    WindowGroup {
+      WatchHome()
+        .environmentObject(link)
+        .environmentObject(heart)
+        .onAppear {
+          link.start()
+          heart.onReading = { [weak link] bpm, at in link?.send(["bpm": bpm, "at": at]) }
+          heart.start()
+        }
+    }
+  }
+}
+
+struct WatchHome: View {
+  @EnvironmentObject var link: PhoneLink
+
+  var body: some View {
+    ScrollView {
+      if let root = link.screen?["root"] {
+        WNode(node: root).padding(.horizontal, 2)
+      } else {
+        VStack(spacing: 8) {
+          Image(systemName: "iphone.radiowaves.left.and.right").font(.title2)
+          Text("Open Coach on your phone").font(.footnote).multilineTextAlignment(.center)
+        }
+        .foregroundStyle(.secondary)
+        .padding(.top, 20)
+      }
+    }
+  }
+}

@@ -49,6 +49,7 @@ struct RootView: View {
             training.session = session
             training.start()
             session.start()
+            WatchLink.shared.start(session: session)
             // Screenshot mode on the simulator asks for no permissions, so no prompt covers the app.
             let shots = UserDefaults.standard.bool(forKey: "shotDemo")
             if !shots { health.start() }
@@ -68,6 +69,7 @@ struct RootView: View {
   private func signedOut() {
     training.stop()
     session.stopWatching()
+    WatchLink.shared.stop()
     health.stop()
     live.stop()
   }

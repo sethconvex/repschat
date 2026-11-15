@@ -28,6 +28,7 @@ import type * as email from "../email.js";
 import type * as fast from "../fast.js";
 import type * as goals from "../goals.js";
 import type * as hear from "../hear.js";
+import type * as heartRate from "../heartRate.js";
 import type * as http from "../http.js";
 import type * as images from "../images.js";
 import type * as library from "../library.js";
@@ -77,6 +78,7 @@ declare const fullApi: ApiFromModules<{
   fast: typeof fast;
   goals: typeof goals;
   hear: typeof hear;
+  heartRate: typeof heartRate;
   http: typeof http;
   images: typeof images;
   library: typeof library;

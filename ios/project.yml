@@ -3,6 +3,7 @@ options:
   bundleIdPrefix: com.magicseth
   deploymentTarget:
     iOS: "18.0"
+    watchOS: "11.0"
   createIntermediateGroups: true
 settings:
   base:
@@ -31,6 +32,7 @@ targets:
       - package: ConvexMobile
       - sdk: HealthKit.framework
       - target: CoachWidgets
+      - target: CoachWatch
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.magicseth.repschat
@@ -80,6 +82,30 @@ targets:
       properties:
         NSExtension:
           NSExtensionPointIdentifier: com.apple.widgetkit-extension
+  # Coach on the wrist (ios/CoachWatch): relayed by the phone's WatchLink.
+  CoachWatch:
+    type: application
+    platform: watchOS
+    sources:
+      - CoachWatch
+    dependencies:
+      - sdk: HealthKit.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.magicseth.repschat.watchkitapp
+        TARGETED_DEVICE_FAMILY: "4"
+        CODE_SIGN_ENTITLEMENTS: CoachWatch/CoachWatch.entitlements
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Coach
+        INFOPLIST_KEY_WKCompanionAppBundleIdentifier: com.magicseth.repschat
+        INFOPLIST_KEY_WKRunsIndependentlyOfCompanionApp: NO
+        INFOPLIST_KEY_NSHealthShareUsageDescription: Coach reads your heart rate during a workout so your coach can pace your rest.
+        INFOPLIST_KEY_NSHealthUpdateUsageDescription: Coach runs a workout session on your watch to read your heart rate.
+    info:
+      path: CoachWatch/Info.plist
+      properties:
+        WKApplication: true
+        WKBackgroundModes: [workout-processing]
   # App Store screenshots: `xcodebuild test -only-testing:CoachShots` on the 6.9" simulator.
   CoachShots:
     type: bundle.ui-testing
