@@ -177,7 +177,7 @@ struct OptimisticCurrent: Codable {
 }
 
 /// Any JSON value, so optimistic updates can round-trip documents they don't model.
-enum JSONValue: Codable, Equatable {
+enum JSONValue: Codable, Hashable {
   case null, bool(Bool), number(Double), string(String), array([JSONValue]), object([String: JSONValue])
 
   init(from decoder: Decoder) throws {

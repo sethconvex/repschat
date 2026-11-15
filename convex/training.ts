@@ -17,6 +17,7 @@ import { requireUserId } from "./users";
 import { planStartTone, startTimerFlow, stopTimerFlow } from "./timerFlow";
 import { describeGoals } from "./goals";
 import { describePose } from "./pose";
+import { displayOf } from "./ui";
 import { activeRun, adjust as adjustRoutine, control as routineControl, describeRun, startRun } from "./routineRun";
 import { allExercises, describeRoutine, matchExercise } from "./library";
 
@@ -235,60 +236,63 @@ async function endWorkoutFor(
 
 // ---------- app API ----------
 
+/** Today's workout, its plan and sets, and what's running. Also used by convex/ui.ts. */
+export async function currentFor(ctx: QueryCtx, userId: Id<"users">) {
+  const workout = await openWorkout(ctx, userId);
+  const routine = workout?.routineId ? await ctx.db.get(workout.routineId) : null;
+  return {
+    workout,
+    routine,
+    sets: workout ? await workoutSets(ctx, workout._id) : [],
+    timers: await runningTimers(ctx, userId),
+    activities: await openActivities(ctx, userId),
+  };
+}
+
 export const current = query({
   args: {},
-  handler: async (ctx) => {
-    const userId = await requireUserId(ctx);
-    const workout = await openWorkout(ctx, userId);
-    const routine = workout?.routineId ? await ctx.db.get(workout.routineId) : null;
-    return {
-      workout,
-      routine,
-      sets: workout ? await workoutSets(ctx, workout._id) : [],
-      timers: await runningTimers(ctx, userId),
-      activities: await openActivities(ctx, userId),
-    };
-  },
+  handler: async (ctx) => currentFor(ctx, await requireUserId(ctx)),
 });
 
 export const history = query({
   args: { limit: v.optional(v.number()) },
-  handler: async (ctx, { limit }) => {
-    const userId = await requireUserId(ctx);
-    const workouts = await ctx.db
-      .query("workouts")
-      .withIndex("by_user_started", (q) => q.eq("userId", userId))
-      .order("desc")
-      .take(Math.min(limit ?? 30, 100));
-    return await Promise.all(
-      workouts.map(async (w) => ({ ...w, sets: await workoutSets(ctx, w._id) })),
-    );
-  },
+  handler: async (ctx, { limit }) => historyFor(ctx, await requireUserId(ctx), limit),
 });
+
+export async function historyFor(ctx: QueryCtx, userId: Id<"users">, limit?: number) {
+  const workouts = await ctx.db
+    .query("workouts")
+    .withIndex("by_user_started", (q) => q.eq("userId", userId))
+    .order("desc")
+    .take(Math.min(limit ?? 30, 100));
+  return await Promise.all(workouts.map(async (w) => ({ ...w, sets: await workoutSets(ctx, w._id) })));
+}
 
 /** Every set of one exercise, oldest first, for progress charts. */
 export const exerciseProgress = query({
   args: { exercise: v.string() },
-  handler: async (ctx, { exercise }) => {
-    const userId = await requireUserId(ctx);
-    return await ctx.db
-      .query("sets")
-      .withIndex("by_user_exercise", (q) => q.eq("userId", userId).eq("exercise", exercise))
-      .take(1000);
-  },
+  handler: async (ctx, { exercise }) => exerciseProgressFor(ctx, await requireUserId(ctx), exercise),
 });
+
+export async function exerciseProgressFor(ctx: QueryCtx, userId: Id<"users">, exercise: string) {
+  return await ctx.db
+    .query("sets")
+    .withIndex("by_user_exercise", (q) => q.eq("userId", userId).eq("exercise", exercise))
+    .take(1000);
+}
 
 export const bodyWeights = query({
   args: {},
-  handler: async (ctx) => {
-    const userId = await requireUserId(ctx);
-    return await ctx.db
-      .query("bodyWeights")
-      .withIndex("by_user_at", (q) => q.eq("userId", userId))
-      .order("desc")
-      .take(365);
-  },
+  handler: async (ctx) => bodyWeightsFor(ctx, await requireUserId(ctx)),
 });
+
+export async function bodyWeightsFor(ctx: QueryCtx, userId: Id<"users">) {
+  return await ctx.db
+    .query("bodyWeights")
+    .withIndex("by_user_at", (q) => q.eq("userId", userId))
+    .order("desc")
+    .take(365);
+}
 
 export const recentMessages = query({
   args: {},
@@ -970,6 +974,8 @@ export const coachContext = internalQuery({
       }),
       run: await describeRun(ctx, userId, now),
       pose: await describePose(ctx, userId, now),
+      camera: await ctx.db.query("cameraWish").withIndex("by_user", (q) => q.eq("userId", userId)).unique(),
+      display: await displayOf(ctx, userId),
       goals: await describeGoals(ctx, userId, now),
       stopwatches: activities.map((a) => `${a.exercise}, running ${Math.round((now - a.startedAt) / 1000)}s`),
       recentDays: [...byDay].map(([day, rows]) => `${day}: ${summarizeSets(rows.reverse()).join("; ")}`),

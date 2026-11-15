@@ -64,25 +64,27 @@ export const seed = internalMutation({
 
 // ---------- app API ----------
 
+export async function exercisesFor(ctx: QueryCtx, userId: Id<"users">) {
+  const list = await allExercises(ctx, userId);
+  return list.sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
+}
+
 export const exercises = query({
   args: {},
-  handler: async (ctx) => {
-    const userId = await requireUserId(ctx);
-    const list = await allExercises(ctx, userId);
-    return list.sort((a, b) => a.category.localeCompare(b.category) || a.name.localeCompare(b.name));
-  },
+  handler: async (ctx) => exercisesFor(ctx, await requireUserId(ctx)),
 });
 
 export const routines = query({
   args: {},
-  handler: async (ctx) => {
-    const userId = await requireUserId(ctx);
-    return await ctx.db
-      .query("routines")
-      .withIndex("by_user_name", (q) => q.eq("userId", userId))
-      .collect();
-  },
+  handler: async (ctx) => routinesFor(ctx, await requireUserId(ctx)),
 });
+
+export async function routinesFor(ctx: QueryCtx, userId: Id<"users">) {
+  return await ctx.db
+    .query("routines")
+    .withIndex("by_user_name", (q) => q.eq("userId", userId))
+    .collect();
+}
 
 export const deleteRoutine = mutation({
   args: { routineId: v.id("routines") },

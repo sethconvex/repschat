@@ -23,10 +23,40 @@ final class BodyPose: ObservableObject {
 
   let capture = PoseCapture()
   private var sending = false
+  /// Which camera is running (or starting).
+  @Published private(set) var position: AVCaptureDevice.Position = .front
+  private var wishTask: Task<Void, Never>?
 
-  func toggle() { on ? stop() : start() }
+  /// The camera follows `pose:wish`, which the camera button and the coach both set, so the
+  /// phone and the coach agree on whether it's on and which camera it is.
+  func follow() {
+    guard wishTask == nil else { return }
+    wishTask = Task { [weak self] in
+      struct Wish: Decodable { let on: Bool; let camera: String }
+      for await w in Backend.client.live("pose:wish", as: Wish.self) {
+        guard let self, let w else { continue }
+        let want: AVCaptureDevice.Position = w.camera == "back" ? .back : .front
+        if !w.on { self.stop() }
+        else if !self.on { self.start(want) }
+        else if want != self.position { self.stop(report: false); self.start(want) }
+      }
+    }
+  }
 
-  func start() {
+  func unfollow() {
+    wishTask?.cancel()
+    wishTask = nil
+    stop()
+  }
+
+  /// The camera button: asks for the camera on or off, which `follow` then does.
+  func toggle() {
+    let on = !self.on
+    Task { try? await Backend.client.run("pose:setWish", with: ["on": on]) }
+  }
+
+  func start(_ position: AVCaptureDevice.Position = .front) {
+    self.position = position
     status = .starting
     Task {
       let allowed = await Self.cameraAllowed()
@@ -34,7 +64,7 @@ final class BodyPose: ObservableObject {
       guard allowed else { status = .denied; return }
       capture.onSecond = { [weak self] r in Task { @MainActor in self?.receive(r) } }
       capture.onFrame = { [weak self] s in Task { @MainActor in if self?.running == true { self?.skeleton = s } } }
-      let ok = await capture.start()
+      let ok = await capture.start(position)
       guard on else { capture.stop(); return }
       guard ok else { status = .noCamera; return }
       status = .looking
@@ -43,9 +73,9 @@ final class BodyPose: ObservableObject {
     }
   }
 
-  func stop() {
+  func stop(report: Bool = true) {
     guard on else { return }
-    let wasRunning = running
+    let wasRunning = running && report
     capture.stop()
     status = .off
     reps = 0
@@ -118,6 +148,22 @@ final class PoseCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
   /// Called on the capture queue for every frame looked at.
   var onFrame: ((Skeleton?) -> Void)?
   private(set) var camera: AVCaptureDevice?
+  /// The rotation the preview applies (degrees, from its RotationCoordinator), so the skeleton
+  /// can be turned the same way. Written on the main thread, read on the capture queue.
+  private let angleLock = NSLock()
+  private var _previewAngle: Double = 90
+  private var _screenTurns = 0
+  var previewAngle: Double {
+    get { angleLock.withLock { _previewAngle } }
+    set { angleLock.withLock { _previewAngle = newValue } }
+  }
+  /// How far the app's screen is turned from portrait, in this file's quarter turns: the
+  /// preview's angle is measured against the turned screen. Landscape right (the phone's left
+  /// edge down, gravity x -1) is 1, checked on an iPhone 17 Pro Max.
+  var screenTurns: Int {
+    get { angleLock.withLock { _screenTurns } }
+    set { angleLock.withLock { _screenTurns = newValue } }
+  }
   private var lastSeenAt: Double?
   private var debug: String?
 
@@ -133,10 +179,10 @@ final class PoseCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
   /// A finished movement is mentioned for this long after it stops.
   private let lastSetFor = 300.0
 
-  func start() async -> Bool {
+  func start(_ position: AVCaptureDevice.Position) async -> Bool {
     await withCheckedContinuation { done in
       queue.async {
-        guard self.configure() else { return done.resume(returning: false) }
+        guard self.configure(position) else { return done.resume(returning: false) }
         self.tracker = RepTracker()
         self.frames = []
         self.looked = 0
@@ -159,26 +205,55 @@ final class PoseCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     }
   }
 
-  private func configure() -> Bool {
-    if configured { return true }
-    guard let camera = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .front),
-      let input = try? AVCaptureDeviceInput(device: camera)
-    else { return false }
+  /// The widest camera on that side: the ultra wide on the back; on the front, the one camera
+  /// zoomed all the way out. A whole body fits closer to the phone that way.
+  private static func widest(_ position: AVCaptureDevice.Position) -> AVCaptureDevice? {
+    let types: [AVCaptureDevice.DeviceType] = position == .back ? [.builtInUltraWideCamera, .builtInWideAngleCamera] : [.builtInWideAngleCamera]
+    return AVCaptureDevice.DiscoverySession(deviceTypes: types, mediaType: .video, position: position).devices.first
+  }
+
+  /// The format with the widest view that's still about 720p (bigger costs Vision time and no
+  /// more of the body), then zoomed out as far as it goes.
+  private static func widen(_ camera: AVCaptureDevice) {
+    let fits = camera.formats.filter { f in
+      let d = CMVideoFormatDescriptionGetDimensions(f.formatDescription)
+      let long = max(d.width, d.height)
+      return long >= 1280 && long <= 1920 && f.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= 30 }
+    }
+    guard let best = fits.max(by: { a, b in
+      a.videoFieldOfView != b.videoFieldOfView
+        ? a.videoFieldOfView < b.videoFieldOfView
+        : CMVideoFormatDescriptionGetDimensions(a.formatDescription).width > CMVideoFormatDescriptionGetDimensions(b.formatDescription).width
+    }) else { return }
+    guard (try? camera.lockForConfiguration()) != nil else { return }
+    camera.activeFormat = best
+    camera.videoZoomFactor = max(camera.minAvailableVideoZoomFactor, 1.0 * camera.minAvailableVideoZoomFactor)
+    camera.unlockForConfiguration()
+  }
+
+  private var output: AVCaptureVideoDataOutput?
+
+  private func configure(_ position: AVCaptureDevice.Position) -> Bool {
+    if configured, camera?.position == position { return true }
+    guard let camera = Self.widest(position), let input = try? AVCaptureDeviceInput(device: camera) else { return false }
     // Video only: leave the microphone's audio setup to the coach (Voice.swift).
     session.automaticallyConfiguresApplicationAudioSession = false
     session.beginConfiguration()
-    // 720p: someone across the room is only a few hundred pixels tall, and VGA loses them.
-    session.sessionPreset = session.canSetSessionPreset(.hd1280x720) ? .hd1280x720 : .vga640x480
-    let output = AVCaptureVideoDataOutput()
+    for old in session.inputs { session.removeInput(old) }
+    // The camera's own format (widen) rather than a preset.
+    session.sessionPreset = .inputPriority
+    let output = self.output ?? AVCaptureVideoDataOutput()
     output.alwaysDiscardsLateVideoFrames = true
     output.setSampleBufferDelegate(self, queue: queue)
-    guard session.canAddInput(input), session.canAddOutput(output) else {
+    guard session.canAddInput(input), self.output != nil || session.canAddOutput(output) else {
       session.commitConfiguration()
       return false
     }
     session.addInput(input)
-    session.addOutput(output)
+    if self.output == nil { session.addOutput(output) }
+    self.output = output
     session.commitConfiguration()
+    Self.widen(camera)
     // Portrait and unmirrored, so Vision's left is the person's left, and the picture's x runs
     // opposite to the phone's x (what `sample` assumes when it works out which way is up). Set
     // after the configuration is committed; `sample` checks each frame's shape anyway.
@@ -209,7 +284,9 @@ final class PoseCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     // knows "leaning" and "above". Up in the phone's frame is minus gravity; the picture's x is
     // the phone's minus x (front camera, unmirrored), its y the phone's y.
     let g = motion.deviceMotion?.gravity
-    let upInBuffer = g.map { Vec2(x: $0.x, y: -$0.y) } ?? Vec2(x: 0, y: 1)
+    // The back camera faces the other way, so its picture's x runs with the phone's x.
+    let front = camera?.position != .back
+    let upInBuffer = g.map { Vec2(x: front ? $0.x : -$0.x, y: -$0.y) } ?? Vec2(x: 0, y: 1)
     // Stand the picture upright for Vision, which finds people best that way.
     let turns = PoseMath.uprightTurns(for: upInBuffer)
     // A frame still in the front sensor's own landscape shape (the portrait rotation didn't take)
@@ -217,7 +294,8 @@ final class PoseCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     // Max: turned clockwise instead, Vision got the person upside down, and the joints it found
     // sat at the right x but measured from the top.
     let w = Double(CVPixelBufferGetWidth(pixels)), h = Double(CVPixelBufferGetHeight(pixels))
-    let toPortrait = w > h ? 3 : 0
+    // The back sensor is mounted the other way round: a quarter turn clockwise.
+    let toPortrait = w > h ? (front ? 3 : 1) : 0
     let total = (toPortrait + turns) % 4
     let orientation: [CGImagePropertyOrientation] = [.up, .right, .down, .left]
     let handler = VNImageRequestHandler(cvPixelBuffer: pixels, orientation: orientation[total])
@@ -244,7 +322,16 @@ final class PoseCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     debug! += " n=\(joints.count)"
     guard joints.count >= 4 else { onFrame?(nil); return }
     lastSeenAt = t
-    onFrame?(Skeleton(points: joints.mapValues { CGPoint(x: $0.x / width, y: $0.y / height) }, aspect: width / height))
+    // The preview turns the raw frame by its angle; Vision saw it turned `total` quarter turns.
+    // Turn the joints back by the difference so they sit on the body as the preview shows it,
+    // whether the screen stays upright or turns with the phone. (In this file's quarter turns
+    // the front camera's preview angle runs the other way: 90° portrait is 3, like toPortrait.)
+    let a = Int((previewAngle / 90).rounded()) & 3
+    let previewTurns = front ? (4 - a) % 4 : a
+    let screen = screenTurns
+    let back = ((total - previewTurns - screen) % 4 + 8) % 4
+    debug! += " preview \(Int(previewAngle)) screen \(screen) back \(back)"
+    onFrame?(Skeleton.onScreen(joints, width: width, height: height, turns: back, mirroredPreview: front))
     let m = PoseMath.measure(PoseFrame(joints: joints, up: upInBuffer.turnedClockwise(turns)))
     frames.append(m)
     tracker.update(m, at: t)
@@ -296,11 +383,28 @@ extension Joint {
   }
 }
 
-/// Joints found in one frame, 0...1 across the upright, unmirrored picture (y up), and that
-/// picture's width over height.
+/// Joints found in one frame, 0...1 across the picture as the preview shows it (the phone held
+/// upright, unmirrored, y up), and that picture's width over height.
 struct Skeleton: Equatable {
   var points: [Joint: CGPoint]
   var aspect: Double
+  /// The front camera's preview is mirrored like a selfie; the back camera's isn't.
+  var mirroredPreview = true
+
+  /// Vision found the joints in the picture stood upright by gravity (`turns` quarter turns
+  /// clockwise from the phone's own upright). The preview doesn't turn with gravity: the screen
+  /// stays portrait, so with the phone on its side the person lies sideways in it. Turn the
+  /// joints back the same `turns` so they sit on the body in the preview.
+  static func onScreen(_ joints: [Joint: Vec2], width: Double, height: Double, turns: Int, mirroredPreview: Bool) -> Skeleton {
+    let odd = turns % 2 == 1
+    let (sw, sh) = odd ? (height, width) : (width, height)
+    let points = joints.mapValues { p -> CGPoint in
+      var d = Vec2(x: p.x - width / 2, y: p.y - height / 2)
+      for _ in 0..<(turns % 4) { d = Vec2(x: -d.y, y: d.x) }  // one quarter turn counterclockwise
+      return CGPoint(x: (d.x + sw / 2) / sw, y: (d.y + sh / 2) / sh)
+    }
+    return Skeleton(points: points, aspect: sw / sh, mirroredPreview: mirroredPreview)
+  }
 }
 
 // MARK: - The button
@@ -322,7 +426,6 @@ struct CameraFormButton: View {
       .foregroundStyle(pose.on ? Color.accent : .secondary)
     }
     .buttonStyle(.plain)
-    .onDisappear { pose.stop() }
   }
 }
 
@@ -337,7 +440,11 @@ struct CameraStage: View {
     ZStack {
       Color.black
       if pose.running, let camera = pose.capture.camera {
-        CameraPreview(session: pose.capture.session, camera: camera)
+        CameraPreview(session: pose.capture.session, camera: camera) { angle, screen in
+          pose.capture.previewAngle = angle
+          pose.capture.screenTurns = screen
+        }
+          .id(camera.uniqueID)  // a new camera needs a new rotation coordinator
         SkeletonOverlay(skeleton: pose.skeleton)
       }
       VStack(spacing: 0) {
@@ -348,6 +455,18 @@ struct CameraStage: View {
             .background(color.opacity(0.85), in: Capsule())
             .foregroundStyle(.black)
           Spacer()
+          // The coach can switch too ("use the back camera"); both go through pose:setWish.
+          Button {
+            let other = pose.position == .front ? "back" : "front"
+            Task { try? await Backend.client.run("pose:setWish", with: ["on": true, "camera": other]) }
+          } label: {
+            Image(systemName: "arrow.triangle.2.circlepath.camera.fill")
+              .font(.title3)
+              .padding(10)
+              .background(.black.opacity(0.5), in: Circle())
+              .foregroundStyle(.white)
+          }
+          .accessibilityLabel("Switch camera")
         }
         .padding(12)
         Spacer()
@@ -407,7 +526,7 @@ private struct SkeletonOverlay: View {
       let w = skeleton.aspect * scale, h = scale
       let ox = (size.width - w) / 2, oy = (size.height - h) / 2
       func at(_ j: Joint) -> CGPoint? {
-        skeleton.points[j].map { CGPoint(x: ox + (1 - $0.x) * w, y: oy + (1 - $0.y) * h) }
+        skeleton.points[j].map { CGPoint(x: ox + (skeleton.mirroredPreview ? 1 - $0.x : $0.x) * w, y: oy + (1 - $0.y) * h) }
       }
       var path = Path()
       for (a, b) in Self.bones {
@@ -427,9 +546,11 @@ private struct SkeletonOverlay: View {
 private struct CameraPreview: UIViewRepresentable {
   let session: AVCaptureSession
   let camera: AVCaptureDevice
+  var angleChanged: (Double, Int) -> Void = { _, _ in }
 
   func makeUIView(context: Context) -> PreviewView {
     let v = PreviewView()
+    v.angleChanged = angleChanged
     v.preview.session = session
     v.preview.videoGravity = .resizeAspectFill
     v.follow(camera)
@@ -443,6 +564,7 @@ private struct CameraPreview: UIViewRepresentable {
     var preview: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
     private var coordinator: AVCaptureDevice.RotationCoordinator?
     private var watch: NSKeyValueObservation?
+    var angleChanged: (Double, Int) -> Void = { _, _ in }
 
     func follow(_ camera: AVCaptureDevice) {
       let c = AVCaptureDevice.RotationCoordinator(device: camera, previewLayer: preview)
@@ -460,9 +582,23 @@ private struct CameraPreview: UIViewRepresentable {
       if let a = coordinator?.videoRotationAngleForHorizonLevelPreview { rotate(a) }
     }
 
+    // The screen turning doesn't always change the preview's angle, so check it again.
+    override func didMoveToWindow() {
+      super.didMoveToWindow()
+      if let a = coordinator?.videoRotationAngleForHorizonLevelPreview { rotate(a) }
+    }
+
     private func rotate(_ angle: CGFloat) {
-      guard let c = preview.connection, c.isVideoRotationAngleSupported(angle), c.videoRotationAngle != angle else { return }
-      c.videoRotationAngle = angle
+      guard let c = preview.connection, c.isVideoRotationAngleSupported(angle) else { return }
+      if c.videoRotationAngle != angle { c.videoRotationAngle = angle }
+      let screen: Int
+      switch window?.windowScene?.interfaceOrientation {
+      case .landscapeRight: screen = 1
+      case .landscapeLeft: screen = 3
+      case .portraitUpsideDown: screen = 2
+      default: screen = 0
+      }
+      angleChanged(Double(angle), screen)
     }
   }
 }

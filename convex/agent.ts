@@ -223,6 +223,24 @@ const writeTools = {
     description: "Mark a goal reached or dropped, by its wording in the current state.",
     inputSchema: z.object({ goal: z.string(), status: z.enum(["done", "dropped"]) }),
     outputSchema: done,
+  }),  camera: createTool({
+    description:
+      "Turn the phone's camera on or off, or switch between the front camera (the screen faces them, so they can see themselves) and the back camera (wider, sharper, but the screen faces away). The camera is how you watch their form.",
+    inputSchema: z.object({
+      on: z.boolean().optional().describe("Leave out to only switch cameras"),
+      camera: z.enum(["front", "back"]).optional(),
+    }),
+    outputSchema: done,
+  }),
+  display: createTool({
+    description:
+      "Change how the app draws things, when they ask (\"make the timer bigger\", \"full screen timers\", \"show the chat with the camera\").",
+    inputSchema: z.object({
+      timerStyle: z.enum(["row", "ring", "giant"]).optional().describe("row: one line; ring: a circle; giant: digits across a room"),
+      fullScreenTimers: z.boolean().optional().describe("A timed exercise takes over the whole screen while it runs"),
+      transcriptWithCamera: z.boolean().optional().describe("Show the conversation under the camera picture"),
+    }),
+    outputSchema: done,
   }),
 };
 

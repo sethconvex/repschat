@@ -7,7 +7,7 @@
 
 import { v } from "convex/values";
 import type { Id } from "./_generated/dataModel";
-import { mutation, type QueryCtx } from "./_generated/server";
+import { internalMutation, mutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { requireUserId } from "./users";
 import { vPoseReading, type PoseReading } from "./poseShape";
 
@@ -196,3 +196,47 @@ function seenParts(r: PoseReading): string {
     if (p) parts.push(p);
   return parts.join("; ") || "too little of them to measure";
 }
+
+// MARK: What the camera should do
+
+type Camera = "front" | "back";
+
+/** The phone follows this: on or off, and which camera. Off until someone asks. */
+export const wish = query({
+  args: {},
+  returns: v.object({ on: v.boolean(), camera: v.union(v.literal("front"), v.literal("back")) }),
+  handler: async (ctx) => {
+    const userId = await requireUserId(ctx);
+    const row = await ctx.db.query("cameraWish").withIndex("by_user", (q) => q.eq("userId", userId)).unique();
+    return { on: row?.on ?? false, camera: row?.camera ?? "front" };
+  },
+});
+
+/** The camera button on the phone. */
+export const setWish = mutation({
+  args: { on: v.boolean(), camera: v.optional(v.union(v.literal("front"), v.literal("back"))) },
+  returns: v.null(),
+  handler: async (ctx, { on, camera }) => {
+    const userId = await requireUserId(ctx);
+    await setCamera(ctx, userId, { on, camera }, "app");
+    return null;
+  },
+});
+
+export async function setCamera(ctx: MutationCtx, userId: Id<"users">, want: { on?: boolean; camera?: Camera }, by: "app" | "coach") {
+  const row = await ctx.db.query("cameraWish").withIndex("by_user", (q) => q.eq("userId", userId)).unique();
+  const next = { on: want.on ?? row?.on ?? true, camera: want.camera ?? row?.camera ?? "front", by, at: Date.now() };
+  if (row) await ctx.db.patch(row._id, next);
+  else await ctx.db.insert("cameraWish", { userId, ...next });
+  return next;
+}
+
+/** For tests and support: set a user's camera wish from the CLI. */
+export const setWishFor = internalMutation({
+  args: { userId: v.id("users"), on: v.boolean(), camera: v.optional(v.union(v.literal("front"), v.literal("back"))) },
+  returns: v.null(),
+  handler: async (ctx, { userId, on, camera }) => {
+    await setCamera(ctx, userId, { on, camera }, "app");
+    return null;
+  },
+});

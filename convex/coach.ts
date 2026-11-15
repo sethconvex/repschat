@@ -7,7 +7,7 @@ import { internal } from "./_generated/api";
 import { action, internalAction, type ActionCtx } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
 import { CUES, VOICES } from "./voices";
-import { meterCost, SPEECH_NANOS_PER_CHAR } from "./budget";
+import { isBudgetLimit, meterCost, SPEECH_NANOS_PER_CHAR } from "./budget";
 
 const DEFAULT_VOICE = VOICES[0].id;
 
@@ -17,18 +17,24 @@ const DEFAULT_VOICE = VOICES[0].id;
  */
 export async function speakText(ctx: ActionCtx, text: string, voiceId: string | null, userId: Id<"users">): Promise<string | null> {
   const model = process.env.COACH_TTS_MODEL ?? "elevenlabs/eleven-flash-v2.5";
-  try {
-    // Charged to the user like a model call; over their cap this throws and they get the device voice.
-    const { audio } = await meterCost(
-      ctx,
-      { userId, model, action: "speech", what: text, costNanos: text.length * SPEECH_NANOS_PER_CHAR },
-      () => generateSpeech({ model: convexGateway.speechModel(model), text, voice: voiceId ?? DEFAULT_VOICE }),
-    );
-    const id = await ctx.storage.store(new Blob([audio.uint8Array as BlobPart], { type: audio.mediaType ?? "audio/mpeg" }));
-    return await ctx.storage.getUrl(id);
-  } catch (e) {
-    console.error("Text to speech failed", e);
-    return null;
+  // A line without a recording is read by the phone's own voice, so a failed call is tried
+  // again: they fail in bursts (a routine records all its lines at once). Over the user's spend
+  // cap it isn't: that won't change in a second.
+  for (let attempt = 0; ; attempt++) {
+    try {
+      // Charged to the user like a model call; over their cap this throws and they get the device voice.
+      const { audio } = await meterCost(
+        ctx,
+        { userId, model, action: "speech", what: text, costNanos: text.length * SPEECH_NANOS_PER_CHAR },
+        () => generateSpeech({ model: convexGateway.speechModel(model), text, voice: voiceId ?? DEFAULT_VOICE }),
+      );
+      const id = await ctx.storage.store(new Blob([audio.uint8Array as BlobPart], { type: audio.mediaType ?? "audio/mpeg" }));
+      return await ctx.storage.getUrl(id);
+    } catch (e) {
+      console.error(`Text to speech failed (attempt ${attempt + 1}): "${text.slice(0, 40)}"`, e);
+      if (isBudgetLimit(e) || attempt >= 2) return null;
+      await new Promise((r) => setTimeout(r, 500 * 3 ** attempt));
+    }
   }
 }
 

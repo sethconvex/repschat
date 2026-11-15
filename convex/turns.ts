@@ -21,6 +21,8 @@ import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, internalQuery, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { STEP_TOOLS, WAIT_TOOLS, type WriteTool } from "./agent";
 import { recordTrace } from "./xray";
+import { setCamera } from "./pose";
+import { patchDisplay } from "./ui";
 import { APP_AGENT, spokenSince } from "./appLines";
 
 // One workflow component runs coach turns and timers (timerFlow.ts) through one shared queue.
@@ -218,6 +220,14 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
   adjustRoutineStep: (ctx, t, i) => ctx.runMutation(internal.training.toolAdjustRoutineStep, { userId: t.userId, ...i }),
   logBodyWeight: (ctx, t, i) => ctx.runMutation(internal.training.toolLogBodyWeight, { userId: t.userId, ...i }),
   setGoal: (ctx, t, i) => ctx.runMutation(internal.goals.toolSetGoal, { userId: t.userId, ...i }),
+  camera: async (ctx, t, i) => {
+    const w = await setCamera(ctx, t.userId, { on: i.on, camera: i.camera }, "coach");
+    return w.on ? `Camera on: the ${w.camera} camera. It takes a few seconds to start tracking.` : "Camera off.";
+  },
+  display: async (ctx, t, i) => {
+    await patchDisplay(ctx, t.userId, i);
+    return `Display changed: ${Object.entries(i).map(([k, x]) => `${k} ${x}`).join(", ")}.`;
+  },
   updateGoal: (ctx, t, i) => ctx.runMutation(internal.goals.toolUpdateGoal, { userId: t.userId, ...i }),
 };
 

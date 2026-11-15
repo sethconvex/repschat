@@ -124,3 +124,20 @@ final class LiveWorkout: ObservableObject {
     return nil
   }
 }
+
+/// The running routine (convex/routineRun.ts `current`), for the Live Activity.
+struct RunItem: Decodable, Hashable {
+  let exercise: String
+  let sets: Double?
+  /// "Threaded needle, ten seconds a side, three sets"
+  let label: String
+}
+
+struct RoutineRun: Decodable, Hashable {
+  let _id: String
+  let name: String
+  let status: String
+  let item: Double
+  let set: Double
+  let items: [RunItem]
+}

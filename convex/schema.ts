@@ -374,6 +374,24 @@ export default defineSchema({
     .index("by_replyTo", ["replyTo"]),
 
   // What the phone's camera measured of the user's body, latest only (convex/pose.ts).
+  // How the user wants the app drawn (convex/ui.ts): set in the app or by the coach.
+  uiPrefs: defineTable({
+    userId: v.id("users"),
+    display: v.object({
+      timerStyle: v.optional(v.union(v.literal("row"), v.literal("ring"), v.literal("giant"))),
+      fullScreenTimers: v.optional(v.boolean()),
+      transcriptWithCamera: v.optional(v.boolean()),
+    }),
+  }).index("by_user", ["userId"]),
+  // What the camera should be doing. The phone follows it; the camera button and the coach
+  // (the camera tool) both set it, so there's one answer to "is the camera on".
+  cameraWish: defineTable({
+    userId: v.id("users"),
+    on: v.boolean(),
+    camera: v.union(v.literal("front"), v.literal("back")),
+    by: v.union(v.literal("app"), v.literal("coach")),
+    at: v.number(),
+  }).index("by_user", ["userId"]),
   poseReadings: defineTable({
     userId: v.id("users"),
     on: v.boolean(),

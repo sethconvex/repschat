@@ -414,8 +414,11 @@ export async function describeRun(ctx: QueryCtx, userId: Id<"users">, now: numbe
 
 export const current = query({
   args: {},
-  handler: async (ctx) => {
-    const userId = await requireUserId(ctx);
+  handler: async (ctx) => currentRunFor(ctx, await requireUserId(ctx)),
+});
+
+/** The running routine as the app shows it, or null. Also used by convex/ui.ts. */
+export async function currentRunFor(ctx: QueryCtx, userId: Id<"users">) {
     const run = await activeRun(ctx, userId);
     if (!run) return null;
     return {
@@ -428,8 +431,7 @@ export const current = query({
         run.items.map(async (it) => ({ ...it, canonical: await canonicalName(ctx, userId, it.exercise), label: phrase(it) })),
       ),
     };
-  },
-});
+}
 
 export const press = mutation({
   args: { action: v.union(v.literal("next"), v.literal("skip"), v.literal("pause"), v.literal("resume"), v.literal("stop")), item: v.number() },

@@ -1,5 +1,7 @@
 import SwiftUI
 
+/// The Coach tab. The server lays it out (convex/ui.ts, screen "coach"): what's running, then
+/// the conversation or the camera, then the mic. The pieces only the phone can draw are slots.
 struct CoachView: View {
   @EnvironmentObject var session: CoachSession
   @EnvironmentObject var training: TrainingStore
@@ -7,73 +9,87 @@ struct CoachView: View {
   @State private var showSettings = false
   @AppStorage("xray") private var xray = false
   @State private var xrayMessage: ChatMessage?
-  @StateObject private var runs = RoutineRunStore()
   @StateObject private var back = BackSensor()
   @StateObject private var pose = BodyPose()
+  /// Compact height: the phone is on its side.
+  @Environment(\.verticalSizeClass) private var heightClass
 
   var body: some View {
-    NavigationStack {
-      VStack(spacing: 0) {
-        ActiveStrip(run: runs.run)
-        if xray { WorkflowTimeline() }
-        HeartRateCard()
-        if pose.on {
-          CameraStage(
-            pose: pose,
-            coachSaid: session.messages.last(where: { $0.role == "coach" && $0.ack != true })?.text,
-            hearing: session.phase == .listening ? session.listener.partial : nil)
-        } else {
-        ScrollViewReader { proxy in
-          ScrollView {
-            LazyVStack(alignment: .leading, spacing: 10) {
-              if session.messages.isEmpty { hints }
-              ForEach(session.messages) { m in bubble(m).id(m._id) }
-              if session.phase == .listening, !session.listener.partial.isEmpty {
-                Text(session.listener.partial)
-                  .foregroundStyle(.secondary)
-                  .italic()
-                  .frame(maxWidth: .infinity, alignment: .trailing)
-                  .id("partial")
-              }
-              Color.clear.frame(height: 1).id("bottom")
-            }
-            .padding()
+    ScreenTab(
+      screen: "coach",
+      context: ["camera": .bool(pose.on), "backSensor": .bool(back.on), "xray": .bool(xray), "landscape": .bool(heightClass == .compact)],
+      hooks: ScreenHooks(slot: slot, local: local)
+    )
+    .sheet(isPresented: $showSettings) { SettingsView() }
+    .sheet(item: $xrayMessage) { m in XrayView(message: m) }
+    .onAppear {
+      back.session = session
+      pose.follow()
+    }
+    .onDisappear { back.stop() }
+  }
+
+  private func slot(_ name: String) -> AnyView {
+    switch name {
+    case "transcript": return AnyView(transcript)
+    case "mic": return AnyView(micBar)
+    case "sensors": return AnyView(sensorChips.padding(.horizontal).padding(.top, 8))
+    case "camera":
+      return AnyView(CameraStage(
+        pose: pose,
+        coachSaid: session.messages.last(where: { $0.role == "coach" && $0.ack != true })?.text,
+        hearing: session.phase == .listening ? session.listener.partial : nil))
+    case "heartRateAsk": return AnyView(HeartRateCard())
+    case "timerWorkflow": return AnyView(WorkflowTimeline())
+    case "hints": return AnyView(hints)
+    case "error":
+      if let err = session.lastError { return AnyView(Text(err).font(.footnote).foregroundStyle(.red).padding(.horizontal)) }
+      return AnyView(EmptyView())
+    default: return AnyView(EmptyView())
+    }
+  }
+
+  private func local(_ name: String, _ arg: String?) {
+    switch name {
+    case "settings": showSettings = true
+    case "mic": session.toggle()
+    case "camera": pose.toggle()
+    case "backSensor": back.toggle()
+    case "xray": xrayMessage = session.messages.first { $0._id == arg }
+    default: break
+    }
+  }
+
+  private var transcript: some View {
+    ScrollViewReader { proxy in
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 10) {
+          if session.messages.isEmpty { hints }
+          ForEach(session.messages) { m in bubble(m).id(m._id) }
+          if session.phase == .listening, !session.listener.partial.isEmpty {
+            Text(session.listener.partial)
+              .foregroundStyle(.secondary)
+              .italic()
+              .frame(maxWidth: .infinity, alignment: .trailing)
+              .id("partial")
           }
-          .defaultScrollAnchor(.bottom)
-          .mask(VStack(spacing: 0) {
-            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 16)
-            Color.black
-          })
-          .scrollDismissesKeyboard(.interactively)
-          // Keep the newest words in view: new messages, the live transcript, and the
-          // timer card growing or shrinking above.
-          .onChange(of: session.messages.count) { _, _ in scrollDown(proxy) }
-          .onChange(of: session.listener.partial) { _, _ in scrollDown(proxy, animated: false) }
-          .onChange(of: session.phase) { _, _ in scrollDown(proxy) }
-          .onChange(of: training.events.count) { _, _ in scrollDown(proxy) }
-          .onAppear { scrollDown(proxy, animated: false) }
+          Color.clear.frame(height: 1).id("bottom")
         }
-        }
-        if let err = session.lastError {
-          Text(err).font(.footnote).foregroundStyle(.red).padding(.horizontal)
-        }
-        controls
+        .padding()
       }
-      .background(Color.black)
-      .navigationTitle("Coach")
-      .navigationBarTitleDisplayMode(.inline)
-      .toolbar {
-        ToolbarItem(placement: .topBarTrailing) {
-          Button { showSettings = true } label: { Image(systemName: "gearshape") }
-        }
-      }
-      .sheet(isPresented: $showSettings) { SettingsView() }
-      .sheet(item: $xrayMessage) { m in XrayView(message: m) }
-      .onAppear {
-        runs.start()
-        back.session = session
-      }
-      .onDisappear { back.stop() }
+      .defaultScrollAnchor(.bottom)
+      .mask(VStack(spacing: 0) {
+        LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 16)
+        Color.black
+      })
+      .scrollDismissesKeyboard(.interactively)
+      // Keep the newest words in view: new messages, the live transcript, and the
+      // timer card growing or shrinking above.
+      .onChange(of: session.messages.count) { _, _ in scrollDown(proxy) }
+      .onChange(of: session.listener.partial) { _, _ in scrollDown(proxy, animated: false) }
+      .onChange(of: session.phase) { _, _ in scrollDown(proxy) }
+      .onChange(of: training.events.count) { _, _ in scrollDown(proxy) }
+      .onAppear { scrollDown(proxy, animated: false) }
     }
   }
 
@@ -121,10 +137,9 @@ struct CoachView: View {
   }
 
   /// One bar at the bottom: the mic, and a field that says what the coach is doing (or takes
-  /// typing). Sensors sit in a small row above it.
-  private var controls: some View {
+  /// typing).
+  private var micBar: some View {
     VStack(spacing: 8) {
-      sensorChips
       HStack(spacing: 10) {
         Button { session.toggle() } label: {
           ZStack {
@@ -237,89 +252,6 @@ struct CoachView: View {
     }
   }
 }
-
-/// What's happening now, always visible on the Coach and Today tabs: the running routine (one
-/// card, its step's clock inside it), then any other timers and stopwatches, one line each.
-/// Compact on purpose: the conversation below needs the room.
-struct ActiveStrip: View {
-  @EnvironmentObject var training: TrainingStore
-  var run: RoutineRun? = nil
-
-  var body: some View {
-    let timers = training.runningTimers
-    let activities = training.current?.activities ?? []
-    let step = run.flatMap { r in Int(r.item) < r.items.count ? r.items[Int(r.item)].exercise.lowercased() : nil }
-    // The countdown timing the routine's current step shows inside the routine's card.
-    let stepTimer = step.flatMap { s in timers.first { $0.exercise?.lowercased() == s } }
-    let others = timers.filter { $0.id != stepTimer?.id }
-    if run != nil || !timers.isEmpty || !activities.isEmpty {
-      VStack(spacing: 8) {
-        if let run {
-          RoutinePanel(run: run, clock: stepTimer.map { t in
-            let (title, left, length) = face(t)
-            return (title, left > 0 ? clock(left) : "Done", max(0, left) / length)
-          })
-        }
-        ForEach(others) { t in
-          let (title, left, length) = face(t)
-          card {
-            NowRow(picture: t.exercise, title: title, clock: left > 0 ? clock(left) : "Done",
-                   progress: max(0, left) / length, color: left > 0 ? .accent : .green)
-            extendButton { training.extendTimer(t, seconds: 15) }
-            stopButton { training.cancelTimer(t) }
-          }
-        }
-        ForEach(activities) { a in
-          card {
-            NowRow(picture: a.exercise, title: a.exercise, subtitle: "Stopwatch",
-                   clock: clock(training.now.timeIntervalSince(a.startDate)), color: .blue)
-            stopButton { training.finishActivity(a) }
-          }
-        }
-      }
-      .padding(.horizontal)
-      .padding(.vertical, 8)
-      .background(Color.black)
-    }
-  }
-
-  private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
-    HStack(spacing: 8) { content() }
-      .padding(10)
-      .background(Color.card, in: RoundedRectangle(cornerRadius: 16))
-  }
-
-  private func extendButton(_ action: @escaping () -> Void) -> some View {
-    Button(action: action) {
-      Text("+15s").font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 5)
-        .background(Color.white.opacity(0.12), in: Capsule())
-    }
-    .buttonStyle(.plain)
-  }
-
-  private func stopButton(_ action: @escaping () -> Void) -> some View {
-    Button(action: action) { Image(systemName: "stop.circle.fill").font(.title2).foregroundStyle(.secondary) }
-      .buttonStyle(.plain)
-  }
-
-  /// What the clock shows: "Get ready" before a routine step starts, each side of a per-side
-  /// hold in turn, otherwise the whole countdown.
-  private func face(_ t: TimerRow) -> (String, TimeInterval, TimeInterval) {
-    let now = training.now
-    let per = t.perSideSec
-    // Before a routine step starts, count down the rest in front of it.
-    if now < t.startDate {
-      let wait = t.startDate.timeIntervalSince(now)
-      return ("\(wait > 4 ? "Rest" : "Get ready") · \(t.label)", wait, wait)
-    }
-    guard let per else { return (t.label, t.endDate.timeIntervalSince(now), t.durationSec) }
-    let firstEnds = t.startDate.addingTimeInterval(per)
-    return now < firstEnds
-      ? ("Side 1 of 2 · \(t.label)", firstEnds.timeIntervalSince(now), per)
-      : ("Side 2 of 2 · \(t.label)", t.endDate.timeIntervalSince(now), per)
-  }
-}
-
 
 /// The steps a timer's durable workflow has scheduled, fired, or had canceled, live from Convex.
 struct WorkflowTimeline: View {

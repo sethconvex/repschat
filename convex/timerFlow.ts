@@ -42,6 +42,25 @@ const timerEventsOf = (ctx: QueryCtx, timerId: Id<"timers">) =>
     .withIndex("by_timer", (q) => q.eq("timerId", timerId))
     .collect();
 
+/**
+ * Two lines planned within a second or so of each other talk over each other. Keep the one that
+ * matters more (the end, then "Switch sides.", then the rest) and drop the other.
+ */
+function dropOverlaps(plan: Array<{ kind: string; text: string; at: number }>) {
+  const rank = (e: { kind: string; text: string }) => (e.kind === "end" ? 0 : e.text === "Switch sides." ? 1 : e.kind === "cue" ? 2 : 3);
+  const spoken = plan.filter((e) => e.kind === "cue" || e.kind === "end").sort((a, b) => rank(a) - rank(b));
+  const kept: typeof plan = [];
+  for (const e of spoken) {
+    // The earlier of the two has to finish first: about a third of a second a word.
+    const clash = kept.some((k) => {
+      const first = k.at <= e.at ? k : e;
+      return Math.abs(k.at - e.at) < 300 + 350 * first.text.split(" ").length;
+    });
+    if (clash) plan.splice(plan.indexOf(e), 1);
+    else kept.push(e);
+  }
+}
+
 /** Plan a running timer's remaining events and start the workflow that fires them. */
 export async function startTimerFlow(ctx: MutationCtx, timerId: Id<"timers">, opts: { isNew: boolean } = { isNew: true }) {
   const t = await ctx.db.get(timerId);
@@ -49,12 +68,19 @@ export async function startTimerFlow(ctx: MutationCtx, timerId: Id<"timers">, op
   const now = Date.now();
   const plan: Array<{ kind: "start" | "cue" | "end" | "followUp"; text: string; at: number }> = [];
   if (opts.isNew) await planStartTone(ctx, timerId, undefined, t.startedAt);
-  if (t.perSideSec) plan.push({ kind: "cue", text: "Switch sides.", at: t.startedAt + t.perSideSec * 1000 });
-  if (t.durationSec >= 15) plan.push({ kind: "cue", text: "Ten seconds.", at: t.endsAt - 10_000 });
-  for (const [n, word] of [[5, "Five."], [4, "Four."], [3, "Three."], [2, "Two."], [1, "One."]] as const) {
-    plan.push({ kind: "cue", text: word, at: t.endsAt - n * 1000 });
+  // Each side of a per-side hold counts down to its own end: to "Switch sides.", then to "Time!".
+  const switchAt = t.perSideSec ? t.startedAt + t.perSideSec * 1000 : null;
+  const parts = switchAt ? [{ from: t.startedAt, to: switchAt }, { from: switchAt, to: t.endsAt }] : [{ from: t.startedAt, to: t.endsAt }];
+  for (const part of parts) {
+    const length = (part.to - part.from) / 1000;
+    if (length >= 15) plan.push({ kind: "cue", text: "Ten seconds.", at: part.to - 10_000 });
+    for (const [n, word] of [[5, "Five."], [4, "Four."], [3, "Three."], [2, "Two."], [1, "One."]] as const) {
+      if (length >= n + 3) plan.push({ kind: "cue", text: word, at: part.to - n * 1000 });
+    }
   }
+  if (switchAt) plan.push({ kind: "cue", text: "Switch sides.", at: switchAt });
   plan.push({ kind: "end", text: isRest(t) ? "Rest's over. Let's go." : "Time!", at: t.endsAt });
+  dropOverlaps(plan);
   // A routine's step needs no follow-up: the run announces what's next.
   if (!t.runId) {
     // Right after "Time!" (a clip under a second). The line is prepared ahead, so it can be.

@@ -46,7 +46,7 @@ targets:
         INFOPLIST_KEY_NSHealthShareUsageDescription: Coach reads your body weight and heart rate from Apple Health so it can track your progress and answer when you ask.
         INFOPLIST_KEY_NSHealthUpdateUsageDescription: Coach saves your workouts and body weight to Apple Health.
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
-        INFOPLIST_KEY_UISupportedInterfaceOrientations: UIInterfaceOrientationPortrait
+        INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
     info:
       path: Coach/Info.plist
       properties:

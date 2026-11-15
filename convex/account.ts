@@ -29,6 +29,8 @@ const OWNED: Array<[TableNames, string]> = [
   ["deviceRequests", "by_user_status"],
   ["traces", "by_user"],
   ["poseReadings", "by_user"],
+  ["uiPrefs", "by_user"],
+  ["cameraWish", "by_user"],
   ["poseSamples", "by_user_at"],
 ];
 const BATCH = 400;

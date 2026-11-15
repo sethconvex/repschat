@@ -1,105 +1,13 @@
 import ConvexMobile
 import SwiftUI
 
+/// The Today tab, laid out by the server (convex/ui.ts, screen "today").
 struct TodayView: View {
-  @EnvironmentObject var training: TrainingStore
   @State private var adding = false
-  @State private var confirmFinish = false
 
   var body: some View {
-    NavigationStack {
-      List {
-        if let c = training.current, let w = c.workout {
-          Section {
-            HStack {
-              VStack(alignment: .leading) {
-                Text(w.title ?? w.focus?.capitalized ?? "Workout").font(.title2.bold())
-                Text("Started \(Date(timeIntervalSince1970: w.startedAt / 1000), style: .relative) ago")
-                  .font(.subheadline).foregroundStyle(.secondary)
-              }
-              Spacer()
-              Text("\(c.sets.count) sets").font(.headline).foregroundStyle(Color.accent)
-            }
-          }
-
-          if let r = c.routine {
-            Section("Plan: \(r.name)") {
-              ForEach(Array(r.items.enumerated()), id: \.offset) { _, item in
-                let done = c.sets.filter { $0.exercise.lowercased() == item.exercise.lowercased() }.count
-                let target = Int(item.sets ?? 1)
-                HStack {
-                  Image(systemName: done >= target ? "checkmark.circle.fill" : "circle")
-                    .foregroundStyle(done >= target ? .green : .secondary)
-                  VStack(alignment: .leading) {
-                    Text(item.exercise)
-                    Text(item.target).font(.caption).foregroundStyle(.secondary)
-                  }
-                  Spacer()
-                  Text("\(done)/\(target)").monospacedDigit().foregroundStyle(.secondary)
-                }
-              }
-            }
-          }
-
-          ForEach(grouped(c.sets), id: \.0) { name, sets in
-            Section(name) {
-              ForEach(Array(sets.enumerated()), id: \.element._id) { i, s in
-                HStack {
-                  Text("Set \(i + 1)").foregroundStyle(.secondary)
-                  Spacer()
-                  Text(s.summary).monospacedDigit()
-                }
-                .swipeActions { Button("Delete", role: .destructive) { training.deleteSet(s) } }
-              }
-            }
-          }
-
-          Section {
-            Button("Finish workout", role: .destructive) { confirmFinish = true }
-          }
-        } else {
-          Section {
-            VStack(alignment: .leading, spacing: 8) {
-              Text("No workout yet today").font(.headline)
-              Text("Tell the coach what you're doing (\"I'm doing legs today\"), or log a set below.")
-                .foregroundStyle(.secondary)
-            }
-            .padding(.vertical, 6)
-          }
-        }
-
-        Section("Quick timers") {
-          HStack {
-            ForEach([30.0, 60, 90, 120, 180], id: \.self) { s in
-              Button(formatDuration(s)) { training.startTimer(seconds: s, label: "Rest") }
-                .buttonStyle(.bordered)
-                .frame(maxWidth: .infinity)
-            }
-          }
-        }
-      }
-      .safeAreaInset(edge: .top) { ActiveStrip() }
-      .navigationTitle("Today")
-      .toolbar {
-        ToolbarItem(placement: .topBarTrailing) {
-          Button { adding = true } label: { Image(systemName: "plus") }
-        }
-      }
+    ScreenTab(screen: "today", hooks: ScreenHooks(local: { name, _ in if name == "addSet" { adding = true } }))
       .sheet(isPresented: $adding) { AddSetView() }
-      .confirmationDialog("Finish this workout?", isPresented: $confirmFinish) {
-        Button("Finish and save to Health") { training.finishWorkout() }
-      }
-    }
-  }
-
-  private func grouped(_ sets: [SetRow]) -> [(String, [SetRow])] {
-    var order: [String] = []
-    var map: [String: [SetRow]] = [:]
-    for s in sets.sorted(by: { $0.at < $1.at }) {
-      if map[s.exercise] == nil { order.append(s.exercise) }
-      map[s.exercise, default: []].append(s)
-    }
-    return order.map { ($0, map[$0]!) }
   }
 }
 

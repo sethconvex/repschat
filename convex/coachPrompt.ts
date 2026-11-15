@@ -52,7 +52,9 @@ export function currentState(c: CoachContext, localTime?: string): string {
         ? `Logged by your own tool calls in this reply, after their last message (already included in the counts above, not extra entries): ${c.thisTurn.join("; ")}.`
         : "",
       c.run ?? "No routine running.",
-      c.pose ?? 'Camera: off, so you can\'t see them. With the phone propped up facing them and "Camera form check" on (under the mic), you\'d see their joint angles and rep counts here.',
+      c.pose ?? 'Camera: off, so you can\'t see them. Turn it on with the camera tool (or they tap "Camera form check" under the mic), with the phone propped up facing them, and you\'d see their joint angles and rep counts here.',
+      c.camera ? `Camera asked for: ${c.camera.on ? `on, the ${c.camera.camera} camera` : "off"} (by ${c.camera.by === "coach" ? "you" : "them, in the app"}).` : "",
+      `Display: timers drawn as ${c.display.timerStyle}; full-screen timers ${c.display.fullScreenTimers ? "on" : "off"}; chat under the camera ${c.display.transcriptWithCamera ? "on" : "off"}.`,
       c.stopwatches.length ? `Stopwatches running: ${c.stopwatches.join("; ")}.` : "No stopwatch running.",
       c.timers.length ? `Countdowns running: ${c.timers.join("; ")}.` : "No countdown running.",
       `Saved routines: ${c.routines.length ? c.routines.join(" | ") : "none"}.`,

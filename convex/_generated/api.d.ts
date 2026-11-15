@@ -39,6 +39,8 @@ import type * as routineRun from "../routineRun.js";
 import type * as timerFlow from "../timerFlow.js";
 import type * as training from "../training.js";
 import type * as turns from "../turns.js";
+import type * as ui from "../ui.js";
+import type * as uiNodes from "../uiNodes.js";
 import type * as users from "../users.js";
 import type * as voices from "../voices.js";
 import type * as watchdog from "../watchdog.js";
@@ -82,6 +84,8 @@ declare const fullApi: ApiFromModules<{
   timerFlow: typeof timerFlow;
   training: typeof training;
   turns: typeof turns;
+  ui: typeof ui;
+  uiNodes: typeof uiNodes;
   users: typeof users;
   voices: typeof voices;
   watchdog: typeof watchdog;
