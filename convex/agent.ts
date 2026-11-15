@@ -343,7 +343,7 @@ export const generate = internalAction({
         contextMessage: async () => {
           const c = await ctx.runQuery(internal.training.coachContext, { userId, since: t.startedAt });
           return [
-            "[From the app, not the user. Current state, read just now; it already includes everything above.]",
+            "[From the app, not the user. Current state:]",
             currentState(c, localTime),
             t.markedAt === null ? "" : markNote(Date.now() - t.markedAt),
             t.spoken.length ? `Since they spoke, the app has said aloud: "${t.spoken.join(" ")}"` : "",
