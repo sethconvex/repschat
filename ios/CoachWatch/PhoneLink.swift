@@ -27,6 +27,23 @@ final class PhoneLink: NSObject, ObservableObject, WCSessionDelegate {
     }
   }
 
+  /// A spoken clip for the phone to transcribe and send to the coach.
+  func sendAudio(_ data: Data) {
+    let s = WCSession.default
+    guard s.activationState == .activated else { return }
+    if s.isReachable {
+      s.sendMessageData(data, replyHandler: nil) { _ in self.queueAudio(data) }
+    } else {
+      queueAudio(data)
+    }
+  }
+
+  nonisolated private func queueAudio(_ data: Data) {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("talk-\(UUID().uuidString).m4a")
+    guard (try? data.write(to: url)) != nil else { return }
+    WCSession.default.transferFile(url, metadata: ["talk": true])
+  }
+
   func run(_ action: WJSON?) {
     guard let action, let data = try? JSONEncoder().encode(action) else { return }
     send(["action": data])

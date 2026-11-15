@@ -1,5 +1,6 @@
 import ConvexMobile
 import Foundation
+import Speech
 import WatchConnectivity
 
 /// The phone's side of the watch app (ios/CoachWatch). watchOS can't hold the WebSocket that
@@ -61,6 +62,27 @@ final class WatchLink: NSObject, WCSessionDelegate {
     if message["hello"] != nil { push() }
   }
 
+  /// A clip spoken into the watch: transcribe it on this phone, then send it as if said here.
+  private func transcribe(_ file: URL) {
+    guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: "en-US")), recognizer.isAvailable else { return }
+    let req = SFSpeechURLRecognitionRequest(url: file)
+    if recognizer.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
+    req.shouldReportPartialResults = false
+    AudioLog.shared.note("watch.talk", detail: "transcribing")
+    recognizer.recognitionTask(with: req) { [weak self] result, error in
+      guard let result, result.isFinal else {
+        if error != nil { try? FileManager.default.removeItem(at: file) }
+        return
+      }
+      let text = result.bestTranscription.formattedString
+      try? FileManager.default.removeItem(at: file)
+      Task { @MainActor in
+        AudioLog.shared.note("heard", text, detail: "from the watch")
+        if !text.isEmpty { self?.session?.send(text) }
+      }
+    }
+  }
+
   /// The watch's buttons: server mutations and "say", the same as the phone's (ScreenKit's ActionRunner).
   private func run(_ a: JSONValue) {
     switch a["kind"]?.string {
@@ -86,6 +108,17 @@ final class WatchLink: NSObject, WCSessionDelegate {
     let m = message as [String: Any]
     nonisolated(unsafe) let copy = m
     Task { @MainActor in self.handle(copy) }
+  }
+  nonisolated func session(_ session: WCSession, didReceiveMessageData data: Data) {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("watch-\(UUID().uuidString).m4a")
+    guard (try? data.write(to: url)) != nil else { return }
+    Task { @MainActor in self.transcribe(url) }
+  }
+  nonisolated func session(_ session: WCSession, didReceive file: WCSessionFile) {
+    // The system deletes the received file when this returns, so keep a copy.
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("watch-\(UUID().uuidString).m4a")
+    guard (try? FileManager.default.copyItem(at: file.fileURL, to: url)) != nil else { return }
+    Task { @MainActor in self.transcribe(url) }
   }
   nonisolated func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any] = [:]) {
     nonisolated(unsafe) let copy = userInfo

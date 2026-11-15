@@ -100,6 +100,7 @@ targets:
         INFOPLIST_KEY_WKCompanionAppBundleIdentifier: com.magicseth.repschat
         INFOPLIST_KEY_WKRunsIndependentlyOfCompanionApp: NO
         INFOPLIST_KEY_NSHealthShareUsageDescription: Coach reads your heart rate during a workout so your coach can pace your rest.
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: Tap the mic to talk to your coach. Your phone turns the words into text.
         INFOPLIST_KEY_NSHealthUpdateUsageDescription: Coach runs a workout session on your watch to read your heart rate.
     info:
       path: CoachWatch/Info.plist

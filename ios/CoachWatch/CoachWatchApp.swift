@@ -7,13 +7,16 @@ import SwiftUI
 struct CoachWatchApp: App {
   @StateObject private var link = PhoneLink()
   @StateObject private var heart = HeartRate()
+  @StateObject private var talk = Talk()
 
   var body: some Scene {
     WindowGroup {
       WatchHome()
         .environmentObject(link)
         .environmentObject(heart)
+        .environmentObject(talk)
         .onAppear {
+          talk.send = { [weak link] data in link?.sendAudio(data) }
           link.start()
           heart.onReading = { [weak link] bpm, at in link?.send(["bpm": bpm, "at": at]) }
           heart.start()

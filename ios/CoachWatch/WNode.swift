@@ -58,7 +58,7 @@ struct WSlot: View {
   let name: String
   @EnvironmentObject var heart: HeartRate
   @EnvironmentObject var link: PhoneLink
-  @State private var words = ""
+  @EnvironmentObject var talk: Talk
 
   var body: some View {
     switch name {
@@ -72,14 +72,16 @@ struct WSlot: View {
       }
       .buttonStyle(.plain)
     case "talk":
-      // Tapping a text field on the watch offers dictation.
-      TextField("Talk", text: $words)
-        .font(.footnote)
-        .frame(maxWidth: 80)
-        .onSubmit {
-          link.say(words)
-          words = ""
-        }
+      Button {
+        talk.toggle()
+      } label: {
+        Image(systemName: talk.phase == .recording ? "waveform" : talk.phase == .sending ? "arrow.up.circle" : "mic.fill")
+          .font(.title3)
+          .symbolEffect(.variableColor, isActive: talk.phase == .recording)
+          .frame(width: 44, height: 44)
+          .background(Circle().fill(talk.phase == .recording ? Color.red : Color.orange))
+      }
+      .buttonStyle(.plain)
     default: EmptyView()
     }
   }
