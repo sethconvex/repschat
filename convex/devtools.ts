@@ -1,6 +1,7 @@
 // Internal helpers for testing the coach from the CLI.
 import { listMessages } from "@convex-dev/agent";
 import { vPoseReading } from "./poseShape";
+import { ai, DEMO_LIMITS } from "./budget";
 import { components } from "./_generated/api";
 import { v } from "convex/values";
 import { internalMutation, internalQuery } from "./_generated/server";
@@ -107,6 +108,17 @@ export const fakePose = internalMutation({
     const fields = { on: true, at: now, reading, seenReading: reading };
     if (row) await ctx.db.patch(row._id, fields);
     else await ctx.db.insert("poseReadings", { userId, ...fields });
+    return null;
+  },
+});
+
+/** For tests: a demo user's daily AI spend limit, to see what happens over it. */
+export const setSpendLimit = internalMutation({
+  args: { userId: v.id("users"), dailySpendLimitNanos: v.number() },
+  returns: v.null(),
+  handler: async (ctx, { userId, dailySpendLimitNanos }) => {
+    if (!(await ctx.db.get(userId))?.demo && (await ctx.db.get(userId))?.email) throw new Error("test users only");
+    await ai.users.setLimits(ctx, { userId, ...DEMO_LIMITS, dailySpendLimitNanos });
     return null;
   },
 });

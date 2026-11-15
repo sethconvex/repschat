@@ -8,10 +8,10 @@
 //   result to the thread (convex/turns.ts). That makes every write exactly-once.
 
 import { LIMIT_REPLY } from "./voices";
-import { Agent, createTool, isStepCount } from "@convex-dev/agent";
-import { wrapLanguageModel } from "ai";
+import { Agent, createTool, isStepCount, ModelCallRefusedError } from "@convex-dev/agent";
+import type { LanguageModelMiddleware } from "ai";
 import { convexGateway } from "@convex-dev/ai-sdk-provider";
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { z } from "zod";
 import { components, internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
@@ -288,16 +288,58 @@ const agentOptions = {
  * so everything the model did must be saved before this returns. Every model call is keyed
  * (convex/modelCalls.ts), so a retry after a crash reuses the answer instead of paying again.
  */
-const LIMITED = Symbol("limited");
+/**
+ * metered(), but a call over the user's AI budget is refused the agent's way: it saves nothing
+ * for that step and the generation throws ModelCallRefusedError, which gets a plain answer.
+ */
+function refusingOverBudget(m: LanguageModelMiddleware): LanguageModelMiddleware {
+  return {
+    ...m,
+    wrapGenerate: async (o) => {
+      try {
+        return await m.wrapGenerate!(o);
+      } catch (e) {
+        if (isBudgetLimit(e)) throw new ModelCallRefusedError("Over the AI budget", { data: (e as ConvexError<any>).data, cause: e });
+        throw e;
+      }
+    },
+  };
+}
 
-/** A call over the user's AI budget doesn't retry: it gets a plain answer. */
-async function generateOrLimit<T>(f: () => Promise<T>): Promise<T | typeof LIMITED> {
-  try {
-    return await f();
-  } catch (e) {
-    if (isBudgetLimit(e)) return LIMITED;
-    throw e;
-  }
+/** The provider's usage as the X-ray shows it: totals, plus the cache split. */
+function tokenCounts(u: any) {
+  if (!u) return undefined;
+  return {
+    inputTokens: u.inputTokens?.total,
+    outputTokens: u.outputTokens?.total,
+    inputTokenDetails: { cacheReadTokens: u.inputTokens?.cacheRead, cacheWriteTokens: u.inputTokens?.cacheWrite, noCacheTokens: u.inputTokens?.noCache },
+    raw: u.raw,
+  };
+}
+
+/** The X-ray's view of one step's model output (the provider's raw content). */
+function stepOutput(result: any, responseMessages: any[]) {
+  const content: any[] = result?.content ?? [];
+  const lastAssistant = responseMessages.findLastIndex((m) => m.role === "assistant");
+  const toolResults = responseMessages
+    .slice(lastAssistant + 1)
+    .flatMap((m) => (m.role === "tool" && Array.isArray(m.content) ? m.content : []))
+    .filter((p: any) => p.type === "tool-result");
+  const parse = (x: unknown) => {
+    if (typeof x !== "string") return x;
+    try {
+      return JSON.parse(x);
+    } catch {
+      return x;
+    }
+  };
+  return {
+    text: content.filter((c) => c.type === "text").map((c) => c.text).join(""),
+    reasoning: content.filter((c) => c.type === "reasoning").map((c) => c.text).join("") || null,
+    toolCalls: content.filter((c) => c.type === "tool-call").map((c) => ({ tool: c.toolName, input: parse(c.input), id: c.toolCallId })),
+    toolResults: toolResults.map((r: any) => ({ tool: r.toolName, output: r.output })),
+    finishReason: result?.finishReason?.unified ?? result?.finishReason ?? null,
+  };
 }
 
 /** The start mark, in the model's terms (convex/fast.ts). */
@@ -314,76 +356,69 @@ export const generate = internalAction({
     // A turn that waited (on the phone, say) starts again here, and the state is read afresh: it
     // then holds what this turn already logged, which must not read as something done earlier.
     const log: CallLog = [];
-    const model = wrapLanguageModel({
-      model: convexGateway.messages(MODEL),
-      // Saved answers first: a reused answer is never metered (or charged) again.
-      middleware: [
-        keyedCalls(ctx, { prefix: `${promptMessageId}:g${t.generation}`, model: MODEL, turnId, userId, log }),
-        metered(ctx, { userId, model: MODEL, action: "coach turn" }),
+    const agent = new Agent(components.agent, {
+      ...agentOptions,
+      languageModel: convexGateway.messages(MODEL),
+      // Built for each step. Saved answers first: a reused answer is never metered (or charged) again.
+      languageModelMiddleware: (_ctx, call) => [
+        keyedCalls(ctx, { prefix: `${promptMessageId}:g${t.generation}`, stepNumber: call.stepNumber, model: MODEL, turnId, userId, log }),
+        refusingOverBudget(metered(ctx, { userId, model: MODEL, action: "coach turn" })),
       ],
-    });
-    const agent = new Agent(components.agent, { ...agentOptions, languageModel: model });
-    const t1 = Date.now();
-    const stepEnds: number[] = [];
-    const result = await generateOrLimit(() => agent.generateText(
-      ctx,
-      { userId, threadId },
-      {
-        promptMessageId,
-        providerOptions: { anthropic: { effort: EFFORT } },
-        // Keep the exact request for the X-ray.
-        include: { requestBody: true },
-        onStepEnd: () => {
-          stepEnds.push(Date.now());
-        },
-        // The same on every call, and marked for Anthropic's prompt cache (tools and this prompt).
-        instructions: { role: "system", content: INSTRUCTIONS, providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } } },
-        // Read again before every model call and sent last, after this reply's own tool calls, so
-        // it always shows what they did. The prompt above stays the same and can be cached.
-        contextMessage: async () => {
-          const c = await ctx.runQuery(internal.training.coachContext, { userId, since: t.startedAt });
-          return [
-            "[From the app, not the user. Current state:]",
-            currentState(c, localTime),
-            t.markedAt === null ? "" : markNote(Date.now() - t.markedAt),
-            t.spoken.length ? `Since they spoke, the app has said aloud: "${t.spoken.join(" ")}"` : "",
-          ].filter(Boolean).join("\n");
-        },
+      // X-ray: each model step with exactly what was sent and what came back, once it's saved.
+      rawRequestResponseHandler: async (_ctx, step) => {
+        const i = step.stepNumber ?? 0;
+        const output = stepOutput(log[i]?.result, (step.response as any).messages ?? []);
+        const reused = log[i]?.reused ?? false;
+        const calls = output.toolCalls.map((c) => c.tool);
+        await ctx.runMutation(internal.xray.record, {
+          userId,
+          key: turnId,
+          kind: "model",
+          label: `Model → ${calls.length ? calls.join(", ") : "reply"}${reused ? " (saved answer reused, no new call)" : ""}`,
+          ms: step.durationMs ?? 0,
+          detail: JSON.stringify({
+            model: MODEL,
+            effort: EFFORT,
+            key: log[i]?.key,
+            reused,
+            step: i,
+            savedMessageIds: step.savedMessageIds,
+            request: readRequest(step.request.body),
+            response: output,
+            usage: tokenCounts(log[i]?.result?.usage),
+          }),
+        });
       },
-    ));
-    if (result === LIMITED) {
+    });
+    try {
+      await agent.generateText(
+        ctx,
+        { userId, threadId },
+        {
+          promptMessageId,
+          providerOptions: { anthropic: { effort: EFFORT } },
+          // Keep the exact request for the X-ray.
+          include: { requestBody: true },
+          // The same on every call, and marked for Anthropic's prompt cache (tools and this prompt).
+          instructions: { role: "system", content: INSTRUCTIONS, providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } } },
+          // Read again before every model call and sent last, after this reply's own tool calls, so
+          // it always shows what they did. The prompt above stays the same and can be cached.
+          contextMessage: async () => {
+            const c = await ctx.runQuery(internal.training.coachContext, { userId, since: t.startedAt });
+            return [
+              "[From the app, not the user. Current state:]",
+              currentState(c, localTime),
+              t.markedAt === null ? "" : markNote(Date.now() - t.markedAt),
+              t.spoken.length ? `Since they spoke, the app has said aloud: "${t.spoken.join(" ")}"` : "",
+            ].filter(Boolean).join("\n");
+          },
+        },
+      );
+    } catch (e) {
+      // Over budget: the refused step saved nothing, so the turn gets a plain answer and doesn't retry.
+      if (!ModelCallRefusedError.isInstance(e)) throw e;
       await ctx.runMutation(internal.turns.limited, { turnId, text: LIMIT_REPLY });
       return null;
-    }
-    // X-ray: each model step with exactly what was sent and what came back.
-    let prev = t1;
-    for (const [i, st] of result.steps.entries()) {
-      const end = stepEnds[i] ?? Date.now();
-      const calls = st.toolCalls.map((c: any) => c.toolName);
-      const reused = log[i]?.reused ?? false;
-      await ctx.runMutation(internal.xray.record, {
-        userId,
-        key: turnId,
-        kind: "model",
-        label: `Model → ${calls.length ? calls.join(", ") : "reply"}${reused ? " (saved answer reused, no new call)" : ""}`,
-        ms: end - prev,
-        detail: JSON.stringify({
-          model: MODEL,
-          effort: EFFORT,
-          key: log[i]?.key,
-          reused,
-          request: readRequest(st.request.body),
-          response: {
-            text: st.text,
-            reasoning: st.reasoningText ?? null,
-            toolCalls: st.toolCalls.map((c: any) => ({ tool: c.toolName, input: c.input, id: c.toolCallId })),
-            toolResults: st.toolResults.map((r: any) => ({ tool: r.toolName, output: r.output })),
-            finishReason: st.finishReason,
-          },
-          usage: st.usage,
-        }),
-      });
-      prev = end;
     }
     // A final answer (no tools to run): speak it now instead of waiting for another step.
     const s = await ctx.runQuery(internal.turns.state, { turnId });

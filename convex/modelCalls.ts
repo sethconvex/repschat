@@ -53,7 +53,8 @@ export const claimCrash = internalMutation({
   },
 });
 
-export type CallLog = { key: string; reused: boolean; ms: number }[];
+/** What each model call returned, by step number, for the X-ray. */
+export type CallLog = Array<{ key: string; reused: boolean; ms: number; result: any }>;
 
 /**
  * Middleware that keys every model call made through it as `${prefix}:s${n}`. `log` collects
@@ -61,17 +62,16 @@ export type CallLog = { key: string; reused: boolean; ms: number }[];
  */
 export function keyedCalls(
   ctx: ActionCtx,
-  opts: { prefix: string; model: string; turnId: Id<"turns">; userId: Id<"users">; log: CallLog },
+  opts: { prefix: string; stepNumber: number; model: string; turnId: Id<"turns">; userId: Id<"users">; log: CallLog },
 ): LanguageModelMiddleware {
-  let n = 0;
   return {
     wrapGenerate: async ({ doGenerate }) => {
-      const key = `${opts.prefix}:s${n++}`;
+      const key = `${opts.prefix}:s${opts.stepNumber}`;
       const saved = await ctx.runQuery(internal.modelCalls.get, { key });
       if (saved) {
-        opts.log.push({ key, reused: true, ms: 0 });
         const r = JSON.parse(saved.result);
         if (r.response?.timestamp) r.response.timestamp = new Date(r.response.timestamp);
+        opts.log[opts.stepNumber] = { key, reused: true, ms: 0, result: r };
         return r;
       }
       const started = Date.now();
@@ -80,7 +80,7 @@ export function keyedCalls(
       const { response, ...rest } = result as any;
       const keep = { ...rest, response: response ? { id: response.id, modelId: response.modelId, timestamp: response.timestamp } : undefined };
       await ctx.runMutation(internal.modelCalls.save, { key, result: JSON.stringify(keep), model: opts.model, ms });
-      opts.log.push({ key, reused: false, ms });
+      opts.log[opts.stepNumber] = { key, reused: false, ms, result };
       if (await ctx.runMutation(internal.modelCalls.claimCrash, { turnId: opts.turnId })) {
         await ctx.runMutation(internal.xray.record, {
           userId: opts.userId,

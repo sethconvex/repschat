@@ -12,7 +12,7 @@
 // Things said while a turn runs join it (`injected`): the next model call sees them.
 
 import { LIMIT_AGAIN, LIMIT_REPLY, VOICES } from "./voices";
-import { listMessages, saveMessages, type MessageDoc } from "@convex-dev/agent";
+import { listMessages, pendingToolCalls, saveMessages, saveToolResult, type MessageDoc, type PendingToolCall } from "@convex-dev/agent";
 import { cleanup, vWorkflowId, WorkflowManager } from "@convex-dev/workflow";
 import { vResultValidator } from "@convex-dev/workpool";
 import { v } from "convex/values";
@@ -49,34 +49,35 @@ type State =
 
 const partsOf = (m: MessageDoc): any[] => (Array.isArray(m.message?.content) ? (m.message!.content as any[]) : []);
 
-/** This turn's messages (the prompt and everything after it with the same order), plus whether a newer user message exists. */
+/**
+ * This turn's messages: the prompt's order and the order of each message said during the turn
+ * (each is read on its own with listMessages' promptMessageId, without paging the thread), plus
+ * whether a user message newer than the ones that joined exists.
+ */
 async function turnMessages(ctx: QueryCtx | MutationCtx, threadId: string, promptMessageId: string, joinedIds: string[] = []) {
   const seen: MessageDoc[] = [];
-  let order: number | undefined;
-  let cursor: string | null = null;
-  for (let page = 0; page < 10; page++) {
+  for (const id of [promptMessageId, ...joinedIds]) {
     const res = await listMessages(ctx, components.agent, {
       threadId,
+      promptMessageId: id,
       statuses: ["success"],
-      paginationOpts: { cursor, numItems: 50 },
+      paginationOpts: { cursor: null, numItems: 1000 },
     });
-    for (const m of res.page) {
-      if (m._id === promptMessageId) order = m.order;
-      seen.push(m);
-    }
-    if (order !== undefined && res.page.some((m) => m.order < order!)) break;
-    if (res.isDone) break;
-    cursor = res.continueCursor;
+    seen.push(...res.page);
   }
-  if (order === undefined) throw new Error("prompt message not found");
-  // Messages said during the turn belong to it, and so does everything after them.
-  const joined = new Set(joinedIds);
-  const firstJoinedOrder = Math.min(...seen.filter((m) => joined.has(m._id)).map((m) => m.order), Infinity);
+  if (!seen.some((m) => m._id === promptMessageId)) throw new Error("prompt message not found");
   // Lines the app said by itself (convex/appLines.ts) are in the thread but belong to no turn.
-  const mine = seen
-    .filter((m) => m.agentName !== APP_AGENT && (m.order === order || m.order >= firstJoinedOrder))
+  const mine = [...new Map(seen.map((m) => [m._id, m])).values()]
+    .filter((m) => m.agentName !== APP_AGENT)
     .sort((a, b) => a.order - b.order || a.stepOrder - b.stepOrder);
-  const newer = seen.some((m) => m.order > order! && m.message?.role === "user" && !joined.has(m._id) && m.order > firstJoinedOrder);
+  // Things said while the turn runs join it, so only something said after it was joined can be newer.
+  let newer = false;
+  if (joinedIds.length) {
+    const joined = new Set(joinedIds);
+    const firstJoinedOrder = Math.min(...seen.filter((m) => joined.has(m._id)).map((m) => m.order));
+    const latest = await listMessages(ctx, components.agent, { threadId, statuses: ["success"], paginationOpts: { cursor: null, numItems: 50 } });
+    newer = latest.page.some((m) => m.order > firstJoinedOrder && m.message?.role === "user" && !joined.has(m._id));
+  }
   return { mine, newer };
 }
 
@@ -220,26 +221,24 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
   updateGoal: (ctx, t, i) => ctx.runMutation(internal.goals.toolUpdateGoal, { userId: t.userId, ...i }),
 };
 
-async function saveToolResult(ctx: MutationCtx, t: Doc<"turns">, call: Call, output: string) {
-  // Right after the message that made the call, even if the user said more since: models
-  // need each tool result to follow its call.
-  const { mine } = await turnMessages(ctx, t.threadId, t.promptMessageId, t.joinedIds);
-  const caller = mine.find((m) => partsOf(m).some((p) => p.type === "tool-call" && p.toolCallId === call.toolCallId));
-  await saveMessages(ctx, components.agent, {
-    threadId: t.threadId,
-    promptMessageId: caller?._id ?? anchorOf(t),
-    messages: [
-      {
-        role: "tool",
-        content: [{ type: "tool-result", toolCallId: call.toolCallId, toolName: call.toolName, output: { type: "text", value: output } }],
-      },
-    ],
-  });
+/** The model's call, if it still has no result. It may be on the prompt's order or a joined one. */
+async function stillPending(ctx: MutationCtx, t: Doc<"turns">, toolCallId: string) {
+  for (const promptMessageId of [t.promptMessageId, ...(t.joinedIds ?? [])]) {
+    const pending = await pendingToolCalls(ctx, components.agent, { threadId: t.threadId, promptMessageId });
+    const call = pending.find((p) => p.toolCallId === toolCallId);
+    if (call) return call;
+  }
+  return undefined;
 }
 
-async function stillPending(ctx: MutationCtx, t: Doc<"turns">, toolCallId: string) {
-  const s = await computeState(ctx, t);
-  return s.kind === "needsTools" && s.pending.some((p) => p.toolCallId === toolCallId);
+/** Right after the message that made the call, even if the user said more since: models need each tool result to follow its call. */
+async function saveResult(ctx: MutationCtx, t: Doc<"turns">, call: PendingToolCall, output: string) {
+  await saveToolResult(ctx, components.agent, {
+    threadId: t.threadId,
+    toolCallId: call.toolCallId,
+    promptMessageId: call.messageId,
+    output: { type: "text", value: output },
+  });
 }
 
 /**
@@ -252,7 +251,8 @@ export const applyWrite = internalMutation({
   handler: async (ctx, { turnId, call }) => {
     const started = Date.now();
     const t = await turnOf(ctx, turnId);
-    if (!(await stillPending(ctx, t, call.toolCallId))) return null;
+    const pending = await stillPending(ctx, t, call.toolCallId);
+    if (!pending) return null;
     const run = WRITES[call.toolName as WriteTool];
     let output: string;
     try {
@@ -269,7 +269,7 @@ export const applyWrite = internalMutation({
       ms: Date.now() - started,
       detail: { tool: call.toolName, input: call.input, output, toolCallId: call.toolCallId, exactlyOnce: "Applied and saved in one transaction, so it runs exactly once." },
     });
-    await saveToolResult(ctx, t, call, output);
+    await saveResult(ctx, t, pending, output);
     return null;
   },
 });
@@ -280,8 +280,9 @@ export const saveWaitResult = internalMutation({
   returns: v.null(),
   handler: async (ctx, { turnId, call, output, waitedMs }) => {
     const t = await turnOf(ctx, turnId);
-    if (!(await stillPending(ctx, t, call.toolCallId))) return null;
-    await saveToolResult(ctx, t, call, output);
+    const pending = await stillPending(ctx, t, call.toolCallId);
+    if (!pending) return null;
+    await saveResult(ctx, t, pending, output);
     await recordTrace(ctx, {
       userId: t.userId,
       key: turnId,
