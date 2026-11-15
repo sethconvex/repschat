@@ -47,6 +47,25 @@ export const createEmailUser = internalMutation({
   },
 });
 
+// Sign in with Apple (auth.signInWithAppleTicket): the account that owns the verified address
+// Apple gave, or a new one.
+export const createAppleUser = internalMutation({
+  args: {
+    provider: v.object({
+      name: v.literal("apple-native"),
+      accountId: v.string(),
+      profile: v.object({ email: v.optional(v.string()), emailVerified: v.boolean(), userId: v.optional(v.id("users")) }),
+    }),
+  },
+  returns: v.id("users"),
+  handler: async (ctx, { provider: { profile } }) => {
+    if (profile.userId) return profile.userId;
+    const id = await ctx.db.insert("users", profile.email ? { email: profile.email, emailVerified: profile.emailVerified } : {});
+    await setUserLimits(ctx, id);
+    return id;
+  },
+});
+
 /** The account that proved it owns this address, if any. */
 export async function verifiedUserByEmail(ctx: QueryCtx, email: string) {
   const rows = await ctx.db

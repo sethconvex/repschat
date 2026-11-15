@@ -36,10 +36,16 @@ final class TrainingStore: ObservableObject {
     ticker = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
       Task { @MainActor in self?.tick() }
     }
-    UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    if !UserDefaults.standard.bool(forKey: "shotDemo") {
+      UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+    }
   }
 
   func stop() {
+    // Scheduled countdown sounds would still play after sign-out.
+    for case let p?? in scheduled.values { p.stop() }
+    scheduled = [:]
+    UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
     tasks.forEach { $0.cancel() }
     tasks = []
     ticker?.invalidate()
@@ -63,6 +69,7 @@ final class TrainingStore: ObservableObject {
   /// instead of each playing whenever it hears the step fired. Canceled cues are stopped.
   private func handle(_ events: [TimerEvent]) {
     self.events = events
+    for e in events { if let url = e.audioUrl { session?.cues.add(e.text, url: url) } }
     scheduleCues()
   }
 
@@ -126,7 +133,7 @@ final class TrainingStore: ObservableObject {
 
   func deleteSet(_ set: SetRow) {
     Task {
-      try? await Backend.client.mutation(
+      try? await Backend.client.run(
         "training:deleteSet", with: ["setId": set._id],
         optimisticUpdate: { store in
           guard var c = try store.getQuery("training:current", yielding: OptimisticCurrent.self) else { return }
@@ -137,26 +144,26 @@ final class TrainingStore: ObservableObject {
   }
 
   func cancelTimer(_ t: TimerRow) {
-    Task { try? await Backend.client.mutation("training:cancelTimer", with: ["timerId": t._id]) }
+    Task { try? await Backend.client.run("training:cancelTimer", with: ["timerId": t._id]) }
   }
 
   func extendTimer(_ t: TimerRow, seconds: Double) {
-    Task { try? await Backend.client.mutation("training:extendTimer", with: ["timerId": t._id, "seconds": seconds]) }
+    Task { try? await Backend.client.run("training:extendTimer", with: ["timerId": t._id, "seconds": seconds]) }
   }
 
   func finishActivity(_ a: ActivityRow) {
-    Task { try? await Backend.client.mutation("training:finishActivity", with: ["activityId": a._id]) }
+    Task { try? await Backend.client.run("training:finishActivity", with: ["activityId": a._id]) }
   }
 
   func startTimer(seconds: Double, label: String) {
     Task {
-      try? await Backend.client.mutation(
+      try? await Backend.client.run(
         "training:startTimer", with: ["label": label, "durationSec": seconds])
     }
   }
 
   func finishWorkout() {
-    Task { try? await Backend.client.mutation("training:finishWorkout") }
+    Task { try? await Backend.client.run("training:finishWorkout") }
   }
 }
 

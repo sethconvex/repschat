@@ -1,8 +1,8 @@
 // Pictures of exercises, so the user can see what they're meant to be doing.
 //
-// Two libraries are indexed by name in `mediaIndex`: Gym visual's animated GIFs (from the
-// hasaneyldrm/exercises-dataset repo, 180x180, shown with their credit) and free-exercise-db's
-// start and end photos. The first time anyone needs an exercise, full-text search finds the
+// Libraries are indexed by name in `mediaIndex`. SOURCES lists the ones in use: today only
+// free-exercise-db's start and end photos, which are public domain. Gym visual's GIFs were
+// dropped because reuse needs Gym visual's permission; `dropSource` removed them. The first time anyone needs an exercise, full-text search finds the
 // closest names, a small model picks the one that's the same exercise (or none), and its files
 // are copied into storage. If neither library has it, a picture is generated. Either way the
 // result is saved per exercise and shared by every user.
@@ -26,7 +26,7 @@ const IMAGE_MODEL = process.env.COACH_IMAGE_MODEL ?? "openai/gpt-image-1";
 // "barbell glute bridge" for a glute bridge.
 const PICK_MODEL = process.env.COACH_MODEL ?? "anthropic/claude-sonnet-5.5";
 /** In order of preference. */
-const SOURCES = ["gymvisual", "free-exercise-db"];
+const SOURCES = ["free-exercise-db"];
 
 const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 const keyOf = (name: string) => name.trim().toLowerCase().replace(/\s+/g, " ");
@@ -86,7 +86,7 @@ export const lookup = internalQuery({
       key,
       name: ex?.name ?? name.trim(),
       howTo: ex?.howTo ?? null,
-      saved: row ? { urls, credit: row.credit ?? null } : null,
+      saved: row && !expiredNone(row) ? { urls, credit: row.credit ?? null } : null,
     };
   },
 });
@@ -124,6 +124,16 @@ export const candidates = internalQuery({
 });
 
 /** Keeps the first result saved for a key; files from a second one made at the same time are dropped. */
+/**
+ * "No picture passed the check" is saved so it isn't remade on every request, but only for a
+ * day: the drawing and the check vary from try to try, and a verdict kept forever leaves an
+ * exercise blank for good (threaded needle was).
+ */
+const NONE_FOR_MS = 24 * 3600_000;
+function expiredNone(row: { files: unknown[]; _creationTime: number }) {
+  return row.files.length === 0 && row._creationTime < Date.now() - NONE_FOR_MS;
+}
+
 export const save = internalMutation({
   args: {
     key: v.string(),
@@ -137,9 +147,39 @@ export const save = internalMutation({
       .query("exerciseImages")
       .withIndex("by_key", (q) => q.eq("key", args.key))
       .unique();
-    if (row) for (const f of args.files) await ctx.storage.delete(f);
-    else await ctx.db.insert("exerciseImages", args);
+    // A row already there wins (two requests raced), unless it's an expired "no picture".
+    if (row && !expiredNone(row)) for (const f of args.files) await ctx.storage.delete(f);
+    else {
+      // Deleted and inserted rather than replaced: the expiry reads the creation time.
+      if (row) await ctx.db.delete(row._id);
+      await ctx.db.insert("exerciseImages", args);
+    }
     return null;
+  },
+});
+
+/** Removes one library: every picture saved from it, so those exercises are looked up again,
+ * then its index rows, a page at a time. Run until it returns 0:
+ * `npx convex run images:dropSource '{"source":"gymvisual"}'`. */
+export const dropSource = internalMutation({
+  args: { source: v.string() },
+  returns: v.number(),
+  handler: async (ctx, { source }) => {
+    let n = 0;
+    for (const row of await ctx.db.query("exerciseImages").collect()) {
+      if (row.source !== source) continue;
+      for (const f of row.files) await ctx.storage.delete(f);
+      await ctx.db.delete(row._id);
+      n++;
+    }
+    for (const row of await ctx.db
+      .query("mediaIndex")
+      .filter((q) => q.eq(q.field("source"), source))
+      .take(500)) {
+      await ctx.db.delete(row._id);
+      n++;
+    }
+    return n;
   },
 });
 
@@ -228,24 +268,28 @@ async function pictureFor(
     // Names can mislead ("Plank" is a forearm plank, not a high plank), so a picture is kept
     // only after a model has looked at it and agrees it shows the exercise.
     const libraryPics = chosen ? await download(chosen.files) : null;
-    if (chosen && libraryPics && (await shows(ex.name, libraryPics))) {
+    if (chosen && libraryPics && (await wrongWith(ex.name, libraryPics)) === null) {
       await keep(libraryPics, chosen.source, chosen.credit);
     } else {
       let drawn: Img | null = null;
-      for (let attempt = 0; attempt < 2 && !drawn; attempt++) {
+      let wrong: string | null = null;
+      for (let attempt = 0; attempt < 3 && !drawn; attempt++) {
         const { image } = await generateImage({
           model: convexGateway.imageModel(IMAGE_MODEL),
           prompt:
-            `A clear instructional illustration of one person doing "${ex.name}", shown from the side at the key position of the movement. ` +
+            `A clear instructional illustration of one person doing "${ex.name}" at the key position of the movement, seen from whichever angle shows that position most clearly. ` +
             (ex.howTo ? `How it's done: ${ex.howTo} ` : "") +
-            "Flat, minimal style: a light grey figure with soft orange accents on a plain near-black background. Correct form, whole body in frame, no text, no labels, no arrows.",
+            (wrong ? `An earlier drawing was rejected: ${wrong} Fix that. ` : "") +
+            "Flat, minimal style: a light grey figure with soft orange accents on a plain near-black background. Correct form, whole body in frame, no text or labels; one simple orange arrow only if the exercise is a movement the still pose can't show.",
           size: "1024x1024",
         });
         const img = {
           bytes: image.uint8Array,
           type: image.mediaType ?? "image/png",
         };
-        if (await shows(ex.name, [img])) drawn = img;
+        wrong = await wrongWith(ex.name, [img]);
+        if (wrong === null) drawn = img;
+        else console.log(`drawing of ${ex.name} rejected: ${wrong}`);
       }
       // Nothing that passes: save that, so it isn't remade on every request.
       if (drawn) await keep([drawn], "generated");
@@ -284,8 +328,11 @@ async function download(urls: string[]): Promise<Img[]> {
   );
 }
 
-/** Whether the pictures (one image, or frames of the movement) show `name` as it's normally done. */
-async function shows(name: string, imgs: Img[]): Promise<boolean> {
+/**
+ * Whether the pictures (one image, or frames of the movement) show `name` as it's normally done:
+ * null when they do, otherwise what's wrong, which the next drawing is told to fix.
+ */
+async function wrongWith(name: string, imgs: Img[]): Promise<string | null> {
   const { text } = await generateText({
     model: convexGateway(PICK_MODEL),
     messages: [
@@ -299,13 +346,13 @@ async function shows(name: string, imgs: Img[]): Promise<boolean> {
           })),
           {
             type: "text" as const,
-            text: `Someone about to do "${name}" will see ${imgs.length > 1 ? "these frames" : "this picture"} to know what to do. Does it show that exercise, and not a different variation of it? Answer only yes or no.`,
+            text: `Someone about to do "${name}" will see ${imgs.length > 1 ? "these frames" : "this picture"} to know what to do. Does it show that exercise, and not a different variation of it? Answer "yes", or "no" and in one sentence what's wrong with it.`,
           },
         ],
       },
     ],
   });
-  return /^\W*yes/i.test(text);
+  return /^\W*yes/i.test(text) ? null : text.replace(/^\W*no\W*/i, "").trim() || "it doesn't show the exercise";
 }
 
 /** Which of `options` is the same exercise as `name` (a variation with other equipment isn't), or null. */

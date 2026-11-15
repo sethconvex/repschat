@@ -106,7 +106,8 @@ export function Landing() {
 
       <footer className="fine">
         <div className="wrap">
-          reps.chat · Built on <a href="https://convex.dev">Convex</a>
+          reps.chat · Built on <a href="https://convex.dev">Convex</a> · <a href="/privacy.html">Privacy</a> ·{" "}
+          <a href="/support.html">Support</a>
           <span className="grow" />
           <button className="linkish" onClick={() => setSigningIn(true)}>
             Sign in

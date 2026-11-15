@@ -1,3 +1,5 @@
+import AuthenticationServices
+import CryptoKit
 import SwiftUI
 
 struct AuthView: View {
@@ -5,6 +7,8 @@ struct AuthView: View {
   @State private var email = ""
   @State private var code = ""
   @FocusState private var codeFocused: Bool
+  /// The nonce for the Apple request in flight; Apple signs its hash into the token.
+  @State private var appleNonce = ""
 
   var body: some View {
     ScrollView {
@@ -31,10 +35,37 @@ struct AuthView: View {
     }
     .background(Color.black)
     .onChange(of: auth.linkedCode) { _, c in if let c { code = c } }
+    // For App Store screenshots on the simulator: `-shotDemo YES` signs in a demo account.
+    .task {
+      #if targetEnvironment(simulator)
+        if UserDefaults.standard.bool(forKey: "shotDemo") { await auth.tryWithoutAccount() }
+      #endif
+    }
   }
 
   private var emailForm: some View {
     VStack(alignment: .leading, spacing: 14) {
+      SignInWithAppleButton(.continue) { request in
+        appleNonce = Self.randomNonce()
+        request.requestedScopes = [.fullName, .email]
+        request.nonce = Self.sha256(appleNonce)
+      } onCompletion: { result in
+        switch result {
+        case .success(let a):
+          guard let c = a.credential as? ASAuthorizationAppleIDCredential,
+            let data = c.identityToken, let token = String(data: data, encoding: .utf8)
+          else { return auth.appleFailed("Apple didn't send a sign-in. Try again.") }
+          let name = c.fullName.map { PersonNameComponentsFormatter().string(from: $0) }
+          Task { await auth.signInWithApple(identityToken: token, nonce: appleNonce, name: name) }
+        case .failure(let e):
+          // Closing Apple's sheet isn't an error worth showing.
+          if (e as? ASAuthorizationError)?.code != .canceled { auth.appleFailed("Apple sign-in didn't work. \(e.localizedDescription)") }
+        }
+      }
+      .signInWithAppleButtonStyle(.white)
+      .frame(height: 50)
+      .disabled(auth.busy)
+      Text("or").font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity)
       TextField("Email", text: $email)
         .textContentType(.username)
         .keyboardType(.emailAddress)
@@ -48,6 +79,10 @@ struct AuthView: View {
       }
       Text("Have a passkey? Face ID signs you in. Otherwise we email you a code.")
         .font(.footnote).foregroundStyle(.secondary)
+      Button("Try it without an account") { Task { await auth.tryWithoutAccount() } }
+        .font(.callout.bold())
+        .padding(.top, 8)
+        .disabled(auth.busy)
     }
   }
 
@@ -120,6 +155,16 @@ struct AuthView: View {
     }
     .buttonStyle(.borderedProminent)
     .disabled(disabled || auth.busy)
+  }
+}
+
+extension AuthView {
+  static func randomNonce() -> String {
+    (0..<32).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
+  }
+
+  static func sha256(_ s: String) -> String {
+    SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
   }
 }
 

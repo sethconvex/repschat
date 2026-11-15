@@ -1,4 +1,7 @@
 // Internal helpers for testing the coach from the CLI.
+import { listMessages } from "@convex-dev/agent";
+import { vPoseReading } from "./poseShape";
+import { components } from "./_generated/api";
 import { v } from "convex/values";
 import { internalMutation, internalQuery } from "./_generated/server";
 
@@ -59,3 +62,51 @@ export const testSignInCode = internalMutation({
   },
 });
 
+/**
+ * For a recorded sign-up on the simulator: makes the code just emailed to one of Resend's test
+ * addresses (delivered@resend.dev, which accepts mail and keeps no inbox) equal `code`, so the
+ * test can type it. False until a code from the last two minutes exists.
+ */
+export const setTestCode = internalMutation({
+  args: { email: v.string(), code: v.string() },
+  returns: v.boolean(),
+  handler: async (ctx, { email, code }) => {
+    if (!email.endsWith("@resend.dev")) throw new Error("Resend test addresses only");
+    const row = await ctx.db
+      .query("emailCodes")
+      .withIndex("by_email", (q) => q.eq("email", email))
+      .order("desc")
+      .first();
+    if (!row || row.ticketHash || row._creationTime < Date.now() - 120_000) return false;
+    const b = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${email}:${code}`));
+    const codeHash = [...new Uint8Array(b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+    await ctx.db.patch(row._id, { codeHash });
+    return true;
+  },
+});
+
+/** The user's agent thread as the model sees it: order, step, role, who wrote it, text. */
+export const threadDump = internalQuery({
+  args: { userId: v.id("users"), n: v.optional(v.number()) },
+  handler: async (ctx, { userId, n }) => {
+    const threadId = (await ctx.db.get(userId))?.threadId;
+    if (!threadId) return [];
+    const res = await listMessages(ctx, components.agent, { threadId, excludeToolMessages: false, paginationOpts: { cursor: null, numItems: n ?? 30 } });
+    return res.page.reverse().map((m) => `${m.order}.${m.stepOrder} ${m.message?.role}${m.agentName ? `(${m.agentName})` : ""} ${m.status}: ${JSON.stringify(m.message?.content).slice(0, 100)}`);
+  },
+});
+
+/** For tests: camera readings for a (demo) user, as if their phone had sent one a second. */
+export const fakePose = internalMutation({
+  args: { userId: v.id("users"), reading: vPoseReading, seconds: v.number() },
+  returns: v.null(),
+  handler: async (ctx, { userId, reading, seconds }) => {
+    const now = Date.now();
+    for (let i = seconds; i > 0; i--) await ctx.db.insert("poseSamples", { userId, at: now - i * 1000, reading });
+    const row = await ctx.db.query("poseReadings").withIndex("by_user", (q) => q.eq("userId", userId)).unique();
+    const fields = { on: true, at: now, reading, seenReading: reading };
+    if (row) await ctx.db.patch(row._id, fields);
+    else await ctx.db.insert("poseReadings", { userId, ...fields });
+    return null;
+  },
+});

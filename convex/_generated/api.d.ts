@@ -8,7 +8,10 @@
  * @module
  */
 
+import type * as account from "../account.js";
 import type * as agent from "../agent.js";
+import type * as appLines from "../appLines.js";
+import type * as appleSignIn from "../appleSignIn.js";
 import type * as auth from "../auth.js";
 import type * as budget from "../budget.js";
 import type * as catalog from "../catalog.js";
@@ -21,12 +24,15 @@ import type * as devtools from "../devtools.js";
 import type * as domains from "../domains.js";
 import type * as email from "../email.js";
 import type * as fast from "../fast.js";
+import type * as goals from "../goals.js";
 import type * as hear from "../hear.js";
 import type * as http from "../http.js";
 import type * as images from "../images.js";
 import type * as library from "../library.js";
 import type * as loadtest from "../loadtest.js";
 import type * as modelCalls from "../modelCalls.js";
+import type * as pose from "../pose.js";
+import type * as poseShape from "../poseShape.js";
 import type * as push from "../push.js";
 import type * as pushSend from "../pushSend.js";
 import type * as routineRun from "../routineRun.js";
@@ -45,7 +51,10 @@ import type {
 } from "convex/server";
 
 declare const fullApi: ApiFromModules<{
+  account: typeof account;
   agent: typeof agent;
+  appLines: typeof appLines;
+  appleSignIn: typeof appleSignIn;
   auth: typeof auth;
   budget: typeof budget;
   catalog: typeof catalog;
@@ -58,12 +67,15 @@ declare const fullApi: ApiFromModules<{
   domains: typeof domains;
   email: typeof email;
   fast: typeof fast;
+  goals: typeof goals;
   hear: typeof hear;
   http: typeof http;
   images: typeof images;
   library: typeof library;
   loadtest: typeof loadtest;
   modelCalls: typeof modelCalls;
+  pose: typeof pose;
+  poseShape: typeof poseShape;
   push: typeof push;
   pushSend: typeof pushSend;
   routineRun: typeof routineRun;

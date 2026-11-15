@@ -182,7 +182,7 @@ struct AddSetView: View {
       args["distanceUnit"] = "km"
     }
     Task {
-      try? await Backend.client.mutation("training:logSet", with: args)
+      try? await Backend.client.run("training:logSet", with: args)
       dismiss()
     }
   }

@@ -15,6 +15,7 @@ import { internalAction, internalMutation, internalQuery, mutation, query, type 
 import { speakText } from "./coach";
 import { addSets, canonicalName, cancelTimerRow, dropTimerRow, ensureWorkout, startTimerFor } from "./training";
 import { requireUserId } from "./users";
+import { postAppLine } from "./appLines";
 
 type Item = Doc<"routineRuns">["items"][number];
 type Pos = { item: number; set: number };
@@ -91,13 +92,7 @@ async function say(ctx: MutationCtx, run: Doc<"routineRuns">, key: string) {
   if (!line) return 0;
   const now = Date.now();
   const before = await talkingFor(ctx, run.userId, now);
-  await ctx.db.insert("messages", {
-    userId: run.userId,
-    role: "coach",
-    text: line.text,
-    ...(line.url ? { audioUrl: line.url } : {}),
-    at: now,
-  });
+  await postAppLine(ctx, run.userId, { text: line.text, ...(line.url ? { audioUrl: line.url } : {}) });
   return before + speechMs(line.text);
 }
 
@@ -106,24 +101,45 @@ async function stopCurrentTimer(ctx: MutationCtx, run: Doc<"routineRuns">, log: 
   if (t?.status === "running") await (log ? cancelTimerRow(ctx, t) : dropTimerRow(ctx, t));
 }
 
+const lineKey = (run: Doc<"routineRuns">, pos: Pos) => (run.items[pos.item] ? `${pos.item}:${pos.set}` : "end");
+const lineText = (run: Doc<"routineRuns">, pos: Pos) => run.lines.find((l) => l.key === lineKey(run, pos))?.text ?? "";
+
 /**
  * Play a step: say its line (unless `quiet`), then start its countdown after the line and a
  * short lead-in, or wait for "done" if it has no time. `startsAt` starts the countdown at a
  * given moment instead (the moment they said "starting").
+ *
+ * `turnId`: something the user said moved the routine here. The coach is about to reply, so
+ * the step waits for that reply (`release`): one voice at a time, and the reply can carry the
+ * announcement itself.
  */
-async function playStep(ctx: MutationCtx, run: Doc<"routineRuns">, pos: Pos, opts: { quiet?: boolean; startsAt?: number } = {}) {
+async function playStep(
+  ctx: MutationCtx,
+  run: Doc<"routineRuns">,
+  pos: Pos,
+  opts: { quiet?: boolean; startsAt?: number; turnId?: Id<"turns"> } = {},
+) {
   const it = run.items[pos.item];
+  if (opts.turnId && !opts.quiet) {
+    const turn = await ctx.db.get(opts.turnId);
+    if (turn && turn.status === "running" && !turn.replied) {
+      await ctx.db.patch(run._id, { ...pos, status: it ? (timed(it) ? "running" : "waiting") : "done", timerId: undefined, heldFor: opts.turnId });
+      await ctx.scheduler.runAfter(300, internal.routineRun.release, { runId: run._id, turnId: opts.turnId, since: Date.now() });
+      return;
+    }
+  }
   if (!it) {
-    await ctx.db.patch(run._id, { status: "done", timerId: undefined });
-    await say(ctx, run, "end");
+    await ctx.db.patch(run._id, { status: "done", timerId: undefined, heldFor: undefined });
+    if (!opts.quiet) await say(ctx, run, "end");
     return;
   }
-  const spoken = opts.quiet ? 0 : await say(ctx, run, `${pos.item}:${pos.set}`);
+  // Quiet: someone else is saying it, so start after whatever is being said.
+  const spoken = opts.quiet ? await talkingFor(ctx, run.userId, Date.now()) : await say(ctx, run, lineKey(run, pos));
   if (!timed(it)) {
-    await ctx.db.patch(run._id, { ...pos, status: "waiting", timerId: undefined });
+    await ctx.db.patch(run._id, { ...pos, status: "waiting", timerId: undefined, heldFor: undefined });
     return;
   }
-  const rest = pos.set > 0 && it.restSec ? it.restSec * 1000 : 0;
+  const rest = pos.set > 0 ? restMs(it) : 0;
   const startsAt = opts.startsAt ?? Date.now() + Math.max(spoken + GET_READY_MS, rest);
   const perSide = it.perSide ? it.durationSec! : undefined;
   const timerId = await startTimerFor(
@@ -136,7 +152,47 @@ async function playStep(ctx: MutationCtx, run: Doc<"routineRuns">, pos: Pos, opt
     perSide,
     { startsAt, runId: run._id },
   );
-  await ctx.db.patch(run._id, { ...pos, status: "running", timerId });
+  await ctx.db.patch(run._id, { ...pos, status: "running", timerId, heldFor: undefined });
+}
+
+/** The turn that moved the routine has replied (or given up): play the step it moved to. */
+export const release = internalMutation({
+  args: { runId: v.id("routineRuns"), turnId: v.id("turns"), since: v.number() },
+  returns: v.null(),
+  handler: async (ctx, { runId, turnId, since }) => {
+    const run = await ctx.db.get(runId);
+    if (!run || run.heldFor !== turnId) return null; // something else moved it since
+    const turn = await ctx.db.get(turnId);
+    if (turn && turn.status === "running" && !turn.replied && Date.now() - since < 20_000) {
+      await ctx.scheduler.runAfter(300, internal.routineRun.release, { runId, turnId, since });
+      return null;
+    }
+    // The reply said the step's line if a tool gave it the line; otherwise the routine says it now.
+    await playStep(ctx, run, run, { quiet: !!turn?.routineLine });
+    return null;
+  },
+});
+
+/** A break the routine was paused for (a rest they asked for) ended: carry on with the set. */
+export const breakEnded = internalMutation({
+  args: { runId: v.id("routineRuns") },
+  returns: v.null(),
+  handler: async (ctx, { runId }) => {
+    const run = await ctx.db.get(runId);
+    if (run?.status === "paused") await playStep(ctx, run, run);
+    return null;
+  },
+});
+
+/**
+ * Rest before the next set of the same exercise: the step's own rest, or else about as long as
+ * the set itself, between 15 seconds and a minute. Without it a 75-second plank followed
+ * the last one with no break.
+ */
+function restMs(it: Item) {
+  if (it.restSec !== undefined) return it.restSec * 1000;
+  const work = timed(it) ? it.durationSec! * (it.perSide ? 2 : 1) : 30;
+  return Math.min(60, Math.max(15, work)) * 1000;
 }
 
 function nextPos(run: Doc<"routineRuns">, pos: Pos): Pos {
@@ -181,7 +237,14 @@ export async function startRun(ctx: MutationCtx, userId: Id<"users">, routine: D
 
 async function stopRun(ctx: MutationCtx, run: Doc<"routineRuns">) {
   await stopCurrentTimer(ctx, run, true);
-  await ctx.db.patch(run._id, { status: "stopped", timerId: undefined });
+  await ctx.db.patch(run._id, { status: "stopped", timerId: undefined, heldFor: undefined });
+}
+
+/** Hand the step's announcement to the reply: the routine won't say it, and starts after it. */
+async function announce(ctx: MutationCtx, run: Doc<"routineRuns">, turnId: Id<"turns">) {
+  await ctx.db.patch(turnId, { routineLine: true });
+  const where = run.items[run.item] ? `Now on ${describePos(run)}` : "That was the last step; the routine is done";
+  return `${where}. Your reply is its only announcement (the routine stays quiet and starts the countdown after you finish), so say this, in these or your own words, plus anything else they asked: "${lineText(run, run)}"`;
 }
 
 export const runInfo = internalQuery({
@@ -218,13 +281,8 @@ export const begin = internalMutation({
     const run = await ctx.db.get(runId);
     if (!run || run.status !== "preparing") return null;
     await ctx.db.patch(runId, { lines });
-    // The coach's "Here we go" first, then the routine (give up waiting after 15 seconds).
-    const turn = run.turnId ? await ctx.db.get(run.turnId) : null;
-    if (turn && !turn.replied && turn.status === "running" && Date.now() - run.startedAt < 15_000) {
-      await ctx.scheduler.runAfter(300, internal.routineRun.begin, { runId, lines });
-      return null;
-    }
-    await playStep(ctx, { ...run, lines }, { item: 0, set: 0 });
+    // The coach's "Here we go" first, then the routine.
+    await playStep(ctx, { ...run, lines }, { item: 0, set: 0 }, run.turnId ? { turnId: run.turnId } : {});
     return null;
   },
 });
@@ -243,7 +301,7 @@ export const stepEnded = internalMutation({
 
 // ---------- control (the coach's tools, the fast path and the app's buttons) ----------
 
-export type Action = "next" | "skip" | "pause" | "resume" | "restart" | "stop";
+export type Action = "next" | "skip" | "pause" | "resume" | "restart" | "stop" | "goTo";
 
 /**
  * `item` (1-based) is the step the caller thinks is current: "next" from the coach and from the
@@ -253,11 +311,15 @@ export async function control(
   ctx: MutationCtx,
   userId: Id<"users">,
   action: Action,
-  opts: { item?: number; startsAt?: number } = {},
+  opts: { item?: number; startsAt?: number; to?: number; turnId?: Id<"turns"> } = {},
 ): Promise<string> {
   const run = await activeRun(ctx, userId);
   if (!run) return "No routine is running.";
   const here = run.items[run.item];
+  // This turn already moved it (the fast path heard "done"): the reply still owns the line.
+  if (opts.turnId && run.heldFor === opts.turnId && (action === "next" || action === "skip" || action === "goTo")) {
+    return await announce(ctx, run, opts.turnId);
+  }
   if (opts.item !== undefined && opts.item !== run.item + 1) {
     return `Already on step ${run.item + 1} (${here?.exercise ?? "the end"}); nothing changed.`;
   }
@@ -267,15 +329,16 @@ export async function control(
     case "skip": {
       if (run.status === "waiting" && action === "next") await logUntimed(ctx, run);
       await stopCurrentTimer(ctx, run, action === "next"); // "next" keeps the time held
-      await playStep(ctx, run, nextPos(run, run));
-      const after = await ctx.db.get(run._id);
-      return after?.status === "done"
+      await playStep(ctx, run, nextPos(run, run), { turnId: opts.turnId });
+      const after = (await ctx.db.get(run._id))!;
+      if (opts.turnId && after.heldFor === opts.turnId) return await announce(ctx, after, opts.turnId);
+      return after.status === "done"
         ? "That was the last step; the routine is done."
-        : `Moved on to ${describePos(after!)}; its line is playing.`;
+        : `Moved on to ${describePos(after)}; its line is playing.`;
     }
     case "pause":
       await stopCurrentTimer(ctx, run, false);
-      await ctx.db.patch(run._id, { status: "paused", timerId: undefined });
+      await ctx.db.patch(run._id, { status: "paused", timerId: undefined, heldFor: undefined });
       return `Paused on ${describePos(run)}. The current set will start over on resume.`;
     case "resume":
     case "restart":
@@ -285,6 +348,15 @@ export async function control(
     case "stop":
       await stopRun(ctx, run);
       return "Stopped the routine; anything held so far is logged.";
+    case "goTo": {
+      const to = (opts.to ?? 0) - 1;
+      if (!run.items[to]) return `There is no step ${opts.to}; the routine has ${run.items.length}.`;
+      await stopCurrentTimer(ctx, run, false);
+      await playStep(ctx, run, { item: to, set: 0 }, { turnId: opts.turnId });
+      const after = (await ctx.db.get(run._id))!;
+      if (opts.turnId && after.heldFor === opts.turnId) return await announce(ctx, after, opts.turnId);
+      return `Went to step ${to + 1}, ${describePos({ ...run, item: to, set: 0 })}; its line is playing, and the routine carries on from there.`;
+    }
   }
 }
 
@@ -331,8 +403,11 @@ export async function describeRun(ctx: QueryCtx, userId: Id<"users">, now: numbe
       } else where += `: ${left} seconds remaining`;
     }
   }
-  const rest = run.items.slice(run.item + 1).map(phrase);
-  return `Routine "${run.name}" is running itself: ${where}. ${rest.length ? `Still to come: ${rest.join("; ")}.` : "This is the last step."}`;
+  const list = (from: number, to: number) =>
+    run.items.slice(from, to).map((s, i) => `${from + i + 1}. ${phrase(s)}`).join("; ");
+  const done = run.item > 0 ? `Done: ${list(0, run.item)}. ` : "";
+  const rest = run.item + 1 < run.items.length ? `Still to come: ${list(run.item + 1, run.items.length)}.` : "This is the last step.";
+  return `Routine "${run.name}" is running itself: ${where}. ${done}${rest}`;
 }
 
 // ---------- the app ----------

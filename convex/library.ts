@@ -171,9 +171,11 @@ export function describeRoutine(r: Doc<"routines">) {
     if (i.sets) bits.push(`${i.sets} sets`);
     if (i.reps) bits.push(`${i.reps} reps`);
     if (i.weight) bits.push(`${i.weight}${i.weightUnit ?? ""}`);
-    if (i.durationSec) bits.push(`${i.durationSec}s`);
+    if (i.durationSec) bits.push(`${i.durationSec}s${i.perSide ? " per side" : ""}`);
+    else if (i.perSide) bits.push("per side");
     if (i.distance) bits.push(`${i.distance}${i.distanceUnit ?? ""}`);
     if (i.restSec) bits.push(`rest ${i.restSec}s`);
+    if (i.notes) bits.push(`(notes: ${i.notes})`);
     return bits.join(" ");
   });
   return `${r.name}${r.focus ? ` (${r.focus})` : ""}: ${items.join("; ")}`;

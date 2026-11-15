@@ -16,12 +16,16 @@ import { v } from "convex/values";
 import { components, internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalAction, internalMutation, internalQuery, query, type ActionCtx, type MutationCtx, type QueryCtx } from "./_generated/server";
-import { speakText } from "./coach";
+import { cueClip, speakText } from "./coach";
+import { allExercises, matchExercise } from "./library";
+import { activeRun } from "./routineRun";
 import { currentState } from "./coachPrompt";
 import { readRequest, recordTrace } from "./xray";
 import { isBudgetLimit, metered } from "./budget";
 import { requireUserId } from "./users";
 import { WORKPOOL } from "./turns";
+import { postUnprompted, recordSpoken } from "./appLines";
+import { recentPose } from "./pose";
 
 const timerWorkflow = new WorkflowManager(components.workflow, { workpoolOptions: WORKPOOL });
 
@@ -61,6 +65,7 @@ export async function startTimerFlow(ctx: MutationCtx, timerId: Id<"timers">, op
     if (e.kind === "cue" && e.at < now + 200) continue; // already past
     await ctx.db.insert("timerEvents", { userId: t.userId, timerId, ...e, status: "scheduled" });
   }
+  if (formMoments(t, now).length) await ctx.scheduler.runAfter(0, internal.timerFlow.planFormCues, { timerId, endsAt: t.endsAt });
   const workflowId = await timerWorkflow.start(
     ctx,
     internal.timerFlow.run,
@@ -69,6 +74,243 @@ export async function startTimerFlow(ctx: MutationCtx, timerId: Id<"timers">, op
   );
   await ctx.db.patch(timerId, { workflowId });
 }
+
+// ---------- form reminders ----------
+// A hold of half a minute or more gets an occasional reminder of how to do it well, in the
+// coach's voice: every 20 seconds or so, clear of the start, the side switch and the countdown.
+
+const FORM_EVERY_MS = 20_000;
+
+/** Roughly when reminders go: every 20 seconds after the start. addFormCues fits each one
+ * between the timer's other sounds, or leaves it out. */
+function formMoments(t: Doc<"timers">, now: number): number[] {
+  if (!t.exercise || isRest(t) || t.durationSec < 30) return [];
+  const out: number[] = [];
+  for (let at = t.startedAt + 8_000; at < t.endsAt; at += FORM_EVERY_MS) if (at > now + 3_000) out.push(at);
+  return out;
+}
+
+const keyOf = (name: string) => name.trim().toLowerCase().replace(/\s+/g, " ");
+
+export const formInfo = internalQuery({
+  args: { timerId: v.id("timers") },
+  handler: async (ctx, { timerId }) => {
+    const t = await ctx.db.get(timerId);
+    if (!t || t.status !== "running" || !t.exercise) return null;
+    const ex = matchExercise(await allExercises(ctx, t.userId), t.exercise);
+    const saved = await ctx.db
+      .query("formCues")
+      .withIndex("by_key", (q) => q.eq("key", keyOf(ex?.name ?? t.exercise!)))
+      .unique();
+    const user = await ctx.db.get(t.userId);
+    return {
+      timer: t,
+      name: ex?.name ?? t.exercise,
+      howTo: ex?.howTo ?? null,
+      cues: ex?.cues.length ? ex.cues : (saved?.cues ?? null),
+      voiceId: user?.voiceId ?? null,
+    };
+  },
+});
+
+export const saveFormCues = internalMutation({
+  args: { key: v.string(), cues: v.array(v.string()) },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    const row = await ctx.db.query("formCues").withIndex("by_key", (q) => q.eq("key", args.key)).unique();
+    if (!row) await ctx.db.insert("formCues", args);
+    return null;
+  },
+});
+
+/** Pick the reminders, record them in the coach's voice, and schedule each for its moment. */
+export const planFormCues = internalAction({
+  args: { timerId: v.id("timers"), endsAt: v.number() },
+  returns: v.null(),
+  handler: async (ctx, { timerId, endsAt }) => {
+    const info = await ctx.runQuery(internal.timerFlow.formInfo, { timerId });
+    if (!info || info.timer.endsAt !== endsAt) return null;
+    const moments = formMoments(info.timer, Date.now());
+    if (!moments.length) return null;
+    let cues = info.cues;
+    if (!cues?.length) {
+      const model = process.env.COACH_MODEL ?? "anthropic/claude-sonnet-5.5";
+      const { text } = await generateText({
+        model: wrapLanguageModel({ model: convexGateway(model), middleware: metered(ctx, { userId: info.timer.userId, model, action: "form cues" }) }),
+        prompt:
+          `Exercise: "${info.name}".${info.howTo ? ` How it's done: ${info.howTo}` : ""}\n` +
+          "Write four short form reminders a coach would say to someone in the middle of this exercise, each a few plain words " +
+          "ending in a period (like \"Keep your hips level.\"), different from each other, no numbers. One per line, nothing else.",
+      });
+      cues = text.split("\n").map((l) => l.replace(/^[\s\-*\d.)]+/, "").trim()).filter((l) => l && l.length < 60).slice(0, 4);
+      if (!cues.length) return null;
+      await ctx.runMutation(internal.timerFlow.saveFormCues, { key: keyOf(info.name), cues });
+    }
+    // Start where the last hold of this exercise left off, so the same line doesn't open every set.
+    const offset = Math.floor(info.timer.startedAt / 1000) % cues.length;
+    const planned = await Promise.all(
+      moments.map(async (at, i) => {
+        const text = cues![(offset + i) % cues!.length]!;
+        const audioUrl = await cueClip(ctx, info.voiceId, text);
+        return { at, text, audioUrl, ms: audioUrl ? await clipMs(audioUrl, text) : 0 };
+      }),
+    );
+    await ctx.runMutation(internal.timerFlow.addFormCues, {
+      timerId,
+      endsAt,
+      cues: planned.flatMap((c) => (c.audioUrl ? [{ at: c.at, text: c.text, audioUrl: c.audioUrl, ms: c.ms }] : [])),
+    });
+    return null;
+  },
+});
+
+/** How long a recorded line plays: from its size (the clips are 128 kbps MP3), else its words. */
+async function clipMs(url: string, text: string) {
+  try {
+    const n = Number((await fetch(url, { method: "HEAD" })).headers.get("content-length"));
+    if (n > 0) return Math.round((n * 8) / 128);
+  } catch {}
+  return 700 + text.split(/\s+/).length * 330;
+}
+
+/** Silence kept on both sides of a reminder, so it never runs into another sound. */
+const FORM_GAP_MS = 1_200;
+
+/**
+ * The timer's quiet stretches. `fit` gives the first moment from `from` to `latest` when a line
+ * of `ms` fits without running into another sound (and takes it), or null.
+ */
+async function quietSlots(ctx: QueryCtx, t: Doc<"timers">) {
+  // Every other sound this timer will make, as [from, to].
+  const busy: Array<[number, number]> = (await timerEventsOf(ctx, t._id))
+    .filter((e) => e.status === "scheduled" && e.kind !== "followUp")
+    .map((e) => [e.at, e.at + (e.kind === "start" ? TONE_MS : 700 + e.text.split(/\s+/).length * 330)]);
+  busy.push([t.endsAt, Infinity]);
+  const clashes = (from: number, to: number) => busy.some(([a, b]) => from < b + FORM_GAP_MS && to + FORM_GAP_MS > a);
+  return {
+    fit(from: number, latest: number, ms: number): number | null {
+      let at = from;
+      while (at <= latest && clashes(at, at + ms)) at += 250;
+      if (at > latest) return null;
+      busy.push([at, at + ms]);
+      return at;
+    },
+  };
+}
+
+export const addFormCues = internalMutation({
+  args: {
+    timerId: v.id("timers"),
+    endsAt: v.number(),
+    cues: v.array(v.object({ at: v.number(), text: v.string(), audioUrl: v.string(), ms: v.number() })),
+  },
+  returns: v.null(),
+  handler: async (ctx, { timerId, endsAt, cues }) => {
+    const t = await ctx.db.get(timerId);
+    // Stopped or changed while the clips were made: its new plan makes its own.
+    if (!t || t.status !== "running" || t.endsAt !== endsAt) return null;
+    const quiet = await quietSlots(ctx, t);
+    for (const c of cues) {
+      const at = quiet.fit(Math.max(c.at, Date.now() + 1_000), c.at + FORM_EVERY_MS / 2, c.ms);
+      if (at === null) continue;
+      const eventId = await ctx.db.insert("timerEvents", { userId: t.userId, timerId, kind: "cue", status: "scheduled", at, text: c.text, audioUrl: c.audioUrl });
+      await ctx.scheduler.runAt(at, internal.timerFlow.fire, { eventId });
+      // With the camera on, this reminder may become a correction of what it sees (cameraCue).
+      await ctx.scheduler.runAt(Math.max(Date.now(), at - CAMERA_LOOK_AHEAD_MS), internal.timerFlow.cameraCue, { eventId });
+    }
+    return null;
+  },
+});
+
+// ---------- form from the camera ----------
+// Just before each reminder, if the camera is watching, a fast model reads the last few seconds
+// of their joints. If it shows something to fix, the reminder becomes that correction; if not,
+// or the camera can't see them, the planned reminder plays as it is.
+
+/** How early the look happens: the model, the recording, and the phone loading the clip (it
+ * schedules a sound 2.5 seconds ahead) all have to fit before the moment. */
+const CAMERA_LOOK_AHEAD_MS = 7_000;
+const CAMERA_WINDOW_MS = 10_000;
+const CAMERA_MODEL = process.env.COACH_FAST_MODEL ?? "anthropic/claude-haiku-5.5";
+
+/** The reminder's timer and what the camera saw lately, or null when it isn't watching. */
+export const cameraLook = internalQuery({
+  args: { eventId: v.id("timerEvents") },
+  returns: v.union(v.null(), v.object({ timerId: v.id("timers"), pose: v.string() })),
+  handler: async (ctx, { eventId }) => {
+    const e = await ctx.db.get(eventId);
+    if (!e || e.status !== "scheduled") return null;
+    const pose = await recentPose(ctx, e.userId, CAMERA_WINDOW_MS);
+    return pose ? { timerId: e.timerId, pose } : null;
+  },
+});
+
+export const cameraCue = internalAction({
+  args: { eventId: v.id("timerEvents") },
+  returns: v.null(),
+  handler: async (ctx, { eventId }) => {
+    const look = await ctx.runQuery(internal.timerFlow.cameraLook, { eventId });
+    if (!look) return null;
+    const ex = await ctx.runQuery(internal.timerFlow.formInfo, { timerId: look.timerId });
+    if (!ex) return null;
+    const info = { ...look, name: ex.name as string, howTo: ex.howTo as string | null, voiceId: ex.voiceId as string | null, userId: ex.timer.userId as Id<"users"> };
+    const { text } = await generateText({
+      model: wrapLanguageModel({
+        model: convexGateway(CAMERA_MODEL),
+        middleware: metered(ctx, { userId: info.userId, model: CAMERA_MODEL, action: "camera form cue" }),
+      }),
+      prompt:
+        `Someone is in the middle of "${info.name}".${info.howTo ? ` How it's done: ${info.howTo}` : ""}
+` +
+        `A phone propped up facing them tracks their joints. Over the last ${CAMERA_WINDOW_MS / 1000} seconds: ${info.pose}
+` +
+        "Angles are as the flat picture shows them: a body pointing toward or away from the phone looks shorter and more upright than it is. " +
+        "If these measures clearly show a form fault, write the correction a coach would call out, a few plain words ending in a period, no numbers (like \"Hips up.\"). " +
+        "If they don't clearly show one, including when this camera angle can't show it, answer exactly: none",
+    });
+    const line = text.trim().split("\n")[0]!.trim();
+    await ctx.runMutation(internal.xray.record, {
+      userId: info.userId,
+      key: info.timerId,
+      kind: "model",
+      label: `Camera form check → ${line}`,
+      detail: JSON.stringify({ pose: info.pose, answer: text }),
+    });
+    if (!line || /^none\b/i.test(line) || line.length > 60) return null;
+    const audioUrl = await cueClip(ctx, info.voiceId, line);
+    if (audioUrl) await ctx.runMutation(internal.timerFlow.placeCorrection, { eventId, text: line, audioUrl, ms: await clipMs(audioUrl, line) });
+    return null;
+  },
+});
+
+/** The phone loads a sound 2.5 seconds before it plays; a change after that isn't heard. */
+const PHONE_LOADS_MS = 3_000;
+
+/**
+ * Say the camera's correction instead of the planned reminder: in its place if the phone hasn't
+ * loaded it yet, else (a new line takes a few seconds to record) in the next quiet stretch.
+ */
+export const placeCorrection = internalMutation({
+  args: { eventId: v.id("timerEvents"), text: v.string(), audioUrl: v.string(), ms: v.number() },
+  returns: v.null(),
+  handler: async (ctx, { eventId, text, audioUrl, ms }) => {
+    const e = await ctx.db.get(eventId);
+    const t = e && (await ctx.db.get(e.timerId));
+    if (!e || !t || t.status !== "running") return null;
+    const now = Date.now();
+    if (e.status === "scheduled" && e.at - now >= PHONE_LOADS_MS) {
+      await ctx.db.patch(eventId, { text, audioUrl, detail: `From the camera, instead of "${e.text}"` });
+      return null;
+    }
+    // Too late to swap: drop the reminder if it hasn't played, so they don't hear both.
+    if (e.status === "scheduled") await ctx.db.patch(eventId, { status: "canceled", detail: "Replaced by a camera correction" });
+    const at = (await quietSlots(ctx, t)).fit(now + PHONE_LOADS_MS, now + PHONE_LOADS_MS + 8_000, ms);
+    if (at === null) return null;
+    const id = await ctx.db.insert("timerEvents", { userId: t.userId, timerId: t._id, kind: "cue", status: "scheduled", at, text, audioUrl, detail: "From the camera" });
+    await ctx.scheduler.runAt(at, internal.timerFlow.fire, { eventId: id });
+    return null;
+  },
+});
 
 /**
  * The start tone, planned slightly ahead so every device hears of it in time to play it at the
@@ -138,7 +380,19 @@ export const fire = internalMutation({
     let detail: string | null = null;
     if (e.kind === "end") detail = await ctx.runMutation(internal.training.finishTimer, { timerId: e.timerId });
     await ctx.db.patch(eventId, { status: "fired", firedAt: Date.now(), ...(detail ? { detail } : {}) });
+    // The phone speaks the cue now; the coach's model hears it too (convex/appLines.ts).
+    if (e.kind !== "start") await recordSpoken(ctx, e.userId, e.text);
     if (e.kind === "end") await playPrepared(ctx, e.timerId);
+    return null;
+  },
+});
+
+export const dropFollowUp = internalMutation({
+  args: { eventId: v.id("timerEvents") },
+  returns: v.null(),
+  handler: async (ctx, { eventId }) => {
+    const e = await ctx.db.get(eventId);
+    if (e?.status === "scheduled") await ctx.db.patch(eventId, { status: "canceled" });
     return null;
   },
 });
@@ -154,6 +408,8 @@ export const followUpContext = internalQuery({
     if (!e || e.status !== "scheduled") return null;
     const t = await ctx.db.get(e.timerId);
     if (!t) return null;
+    // A routine is on: it says what's next, so a second voice would only contradict it.
+    if (await activeRun(ctx, t.userId)) return null;
     const end = (await timerEventsOf(ctx, e.timerId)).find((x) => x.kind === "end");
     return { userId: t.userId, timerId: t._id, label: t.label, exercise: t.exercise ?? null, logged: end?.detail ?? null };
   },
@@ -243,6 +499,7 @@ async function playPrepared(ctx: MutationCtx, timerId: Id<"timers">) {
   const t = await ctx.db.get(timerId);
   const p = t?.prepared;
   if (!t || !p || p.endsAt !== t.endsAt) return;
+  if (await activeRun(ctx, t.userId)) return; // the routine says what's next
   const said = await ctx.db
     .query("messages")
     .withIndex("by_user_at", (q) => q.eq("userId", t.userId).gt("at", p.at))
@@ -251,8 +508,9 @@ async function playPrepared(ctx: MutationCtx, timerId: Id<"timers">) {
   if (said) return;
   const follow = (await timerEventsOf(ctx, timerId)).find((x) => x.kind === "followUp" && x.status === "scheduled");
   if (!follow) return;
-  const messageId = await ctx.db.insert("messages", { userId: t.userId, role: "coach", text: p.text, ...(p.audioUrl ? { audioUrl: p.audioUrl } : {}), at: Date.now() });
-  await ctx.db.patch(follow._id, { status: "fired", firedAt: Date.now(), detail: p.text });
+  const messageId = await postUnprompted(ctx, t.userId, { text: p.text, ...(p.audioUrl ? { audioUrl: p.audioUrl } : {}) });
+  await ctx.db.patch(follow._id, { status: "fired", firedAt: Date.now(), detail: messageId ? p.text : "Not said: they were waiting on a reply." });
+  if (!messageId) return;
   await recordTrace(ctx, {
     userId: t.userId,
     key: messageId,
@@ -285,7 +543,10 @@ export const followUp = internalAction({
   returns: v.null(),
   handler: async (ctx, { eventId }): Promise<null> => {
     const f = await ctx.runQuery(internal.timerFlow.followUpContext, { eventId });
-    if (!f) return null;
+    if (!f) {
+      await ctx.runMutation(internal.timerFlow.dropFollowUp, { eventId });
+      return null;
+    }
     const ready = await ctx.runQuery(internal.timerFlow.usablePrepared, { eventId });
     if (ready) {
       const messageId = await ctx.runMutation(internal.timerFlow.postFollowUp, {
@@ -357,8 +618,8 @@ export const postFollowUp = internalMutation({
   handler: async (ctx, { eventId, userId, text, audioUrl }) => {
     const e = await ctx.db.get(eventId);
     if (!e || e.status !== "scheduled") return null; // canceled meanwhile, or already posted
-    const id = await ctx.db.insert("messages", { userId, role: "coach", text, ...(audioUrl ? { audioUrl } : {}), at: Date.now() });
-    await ctx.db.patch(eventId, { status: "fired", firedAt: Date.now(), detail: text });
+    const id = await postUnprompted(ctx, userId, { text, ...(audioUrl ? { audioUrl } : {}) });
+    await ctx.db.patch(eventId, { status: "fired", firedAt: Date.now(), detail: id ? text : "Not said: they were waiting on a reply." });
     return id;
   },
 });
@@ -387,6 +648,6 @@ export const events = query({
     return rows
       .filter((e) => e.status === "scheduled" || e.at > cutoff)
       .reverse()
-      .map(({ _id, timerId, kind, text, at, status, firedAt, detail }) => ({ _id, timerId, kind, text, at, status, firedAt, detail }));
+      .map(({ _id, timerId, kind, text, at, status, firedAt, detail, audioUrl }) => ({ _id, timerId, kind, text, at, status, firedAt, detail, audioUrl }));
   },
 });

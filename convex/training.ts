@@ -15,7 +15,9 @@ import { internal } from "./_generated/api";
 import { setFields } from "./schema";
 import { requireUserId } from "./users";
 import { planStartTone, startTimerFlow, stopTimerFlow } from "./timerFlow";
-import { adjust as adjustRoutine, control as routineControl, describeRun, startRun } from "./routineRun";
+import { describeGoals } from "./goals";
+import { describePose } from "./pose";
+import { activeRun, adjust as adjustRoutine, control as routineControl, describeRun, startRun } from "./routineRun";
 import { allExercises, describeRoutine, matchExercise } from "./library";
 
 const DAY = 24 * 60 * 60 * 1000;
@@ -490,6 +492,11 @@ export const finishTimer = internalMutation({
     const logged = await logTimedSet(ctx, t, t.durationSec);
     // A routine's step: the run moves on.
     if (t.runId) await ctx.scheduler.runAfter(0, internal.routineRun.stepEnded, { runId: t.runId, timerId });
+    else {
+      // Any other timer (a rest they asked for) ending while the routine is paused: carry on.
+      const run = await activeRun(ctx, t.userId);
+      if (run?.status === "paused") await ctx.scheduler.runAfter(0, internal.routineRun.breakEnded, { runId: run._id });
+    }
     return logged;
   },
 });
@@ -691,35 +698,48 @@ export const toolRepeatLastSet = internalMutation({
   },
 });
 
-export const toolUndoLastSet = internalMutation({
-  args: vUser,
-  returns: v.string(),
-  handler: async (ctx, { userId }) => {
-    const last = await ctx.db
+/**
+ * The set the coach means: the `number`th set of `of` in today's workout, in the order "Done so
+ * far" lists them (the last one if no number), or the most recent set of all.
+ */
+async function pickSet(ctx: QueryCtx, userId: Id<"users">, of?: string, number?: number) {
+  if (!of) {
+    return await ctx.db
       .query("sets")
       .withIndex("by_user_at", (q) => q.eq("userId", userId))
       .order("desc")
       .first();
-    if (!last) return "Nothing to remove.";
-    await ctx.db.delete(last._id);
-    return `Removed ${describeSet(last)}`;
+  }
+  const workout = await openWorkout(ctx, userId);
+  if (!workout) return null;
+  const name = (await canonicalName(ctx, userId, of)).toLowerCase();
+  const rows = (await workoutSets(ctx, workout._id)).filter((s) => s.exercise.toLowerCase() === name);
+  return (number ? rows[number - 1] : rows[rows.length - 1]) ?? null;
+}
+
+const vWhich = { setOf: v.optional(v.string()), number: v.optional(v.number()) };
+
+export const toolRemoveSet = internalMutation({
+  args: { ...vUser, ...vWhich },
+  returns: v.string(),
+  handler: async (ctx, { userId, setOf, number }) => {
+    const s = await pickSet(ctx, userId, setOf, number);
+    if (!s) return setOf ? `No ${number ? `set ${number} of ` : ""}${setOf} logged today.` : "Nothing to remove.";
+    await ctx.db.delete(s._id);
+    return `Removed ${describeSet(s)}`;
   },
 });
 
-/** Change or add details on the most recent set, including one a timer logged. */
-export const toolEditLastSet = internalMutation({
-  args: { ...vUser, ...setFields, exercise: v.optional(v.string()) },
+/** Change or add details on a logged set, including one a timer logged. */
+export const toolEditSet = internalMutation({
+  args: { ...vUser, ...vWhich, ...setFields, exercise: v.optional(v.string()) },
   returns: v.string(),
-  handler: async (ctx, { userId, ...changes }) => {
-    const last = await ctx.db
-      .query("sets")
-      .withIndex("by_user_at", (q) => q.eq("userId", userId))
-      .order("desc")
-      .first();
-    if (!last) return "No set to change.";
+  handler: async (ctx, { userId, setOf, number, ...changes }) => {
+    const s = await pickSet(ctx, userId, setOf, number);
+    if (!s) return "No such set to change.";
     const patch = { ...changes, ...(changes.exercise ? { exercise: await canonicalName(ctx, userId, changes.exercise) } : {}) };
-    await ctx.db.patch(last._id, patch);
-    return `Changed the last set to ${describeSet({ ...last, ...patch })}`;
+    await ctx.db.patch(s._id, patch);
+    return `Changed that set to ${describeSet({ ...s, ...patch })}`;
   },
 });
 
@@ -892,8 +912,9 @@ export const currentUserId = internalQuery({
 });
 
 export const coachContext = internalQuery({
-  args: { userId: v.id("users") },
-  handler: async (ctx, { userId }) => {
+  // `since`: when the current turn began. Sets logged after it are marked as the turn's own.
+  args: { userId: v.id("users"), since: v.optional(v.number()) },
+  handler: async (ctx, { userId, since }) => {
     const user = await ctx.db.get(userId);
     const workout = await openWorkout(ctx, userId);
     const routine = workout?.routineId ? await ctx.db.get(workout.routineId) : null;
@@ -948,9 +969,12 @@ export const coachContext = internalQuery({
         return `${t.label}: side ${side} of 2, ${sideLeft} seconds remaining on this side (${left} seconds total)`;
       }),
       run: await describeRun(ctx, userId, now),
+      pose: await describePose(ctx, userId, now),
+      goals: await describeGoals(ctx, userId, now),
       stopwatches: activities.map((a) => `${a.exercise}, running ${Math.round((now - a.startedAt) / 1000)}s`),
       recentDays: [...byDay].map(([day, rows]) => `${day}: ${summarizeSets(rows.reverse()).join("; ")}`),
       routines: routines.map(describeRoutine),
+      thisTurn: since === undefined ? [] : summarizeSets(recentSets.filter((s) => s.at >= since).reverse()),
       lastBodyWeight: lastWeight
         ? `${lastWeight.weight}${lastWeight.unit} on ${new Date(lastWeight.at).toISOString().slice(0, 10)}`
         : null,
@@ -992,13 +1016,20 @@ export const toolRunRoutine = internalMutation({
 export const toolRoutine = internalMutation({
   args: {
     ...vUser,
-    action: v.union(v.literal("next"), v.literal("skip"), v.literal("pause"), v.literal("resume"), v.literal("restart"), v.literal("stop")),
+    action: v.union(v.literal("next"), v.literal("skip"), v.literal("pause"), v.literal("resume"), v.literal("restart"), v.literal("stop"), v.literal("goTo")),
     step: v.optional(v.number()),
+    to: v.optional(v.number()),
     startsAt: v.optional(v.number()),
+    turnId: v.optional(v.id("turns")),
   },
   returns: v.string(),
-  handler: async (ctx, { userId, action, step, startsAt }) =>
-    await routineControl(ctx, userId, action, { ...(step !== undefined ? { item: step } : {}), ...(startsAt ? { startsAt } : {}) }),
+  handler: async (ctx, { userId, action, step, to, startsAt, turnId }) =>
+    await routineControl(ctx, userId, action, {
+      ...(turnId ? { turnId } : {}),
+      ...(step !== undefined ? { item: step } : {}),
+      ...(to !== undefined ? { to } : {}),
+      ...(startsAt ? { startsAt } : {}),
+    }),
 });
 
 export const toolAdjustRoutineStep = internalMutation({

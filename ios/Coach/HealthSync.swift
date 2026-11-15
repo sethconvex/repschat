@@ -204,7 +204,7 @@ final class HealthSync: ObservableObject {
       if let title = w.title { metadata["CoachTitle"] = title }
       try await builder.addMetadata(metadata)
       guard let saved = try await builder.finishWorkout() else { return }
-      try await Backend.client.mutation(
+      try await Backend.client.run(
         "training:markWorkoutSynced", with: ["workoutId": w._id, "healthKitId": saved.uuid.uuidString])
     } catch {
       lastError = "Couldn't save a workout to Health: \(error.localizedDescription)"
@@ -221,7 +221,7 @@ final class HealthSync: ObservableObject {
       type: bodyMass, quantity: HKQuantity(unit: unit, doubleValue: r.weight), start: r.date, end: r.date)
     do {
       try await store.save(sample)
-      try await Backend.client.mutation(
+      try await Backend.client.run(
         "training:markBodyWeightSynced", with: ["bodyWeightId": r._id, "healthKitId": sample.uuid.uuidString])
     } catch {
       lastError = "Couldn't save body weight to Health: \(error.localizedDescription)"
@@ -249,7 +249,7 @@ final class HealthSync: ObservableObject {
         ] as [String: ConvexEncodable?]
       }
       if !rows.isEmpty {
-        try await Backend.client.mutation("training:importBodyWeights", with: ["samples": rows])
+        try await Backend.client.run("training:importBodyWeights", with: ["samples": rows])
       }
     } catch {
       lastError = "Couldn't read body weight from Health: \(error.localizedDescription)"

@@ -25,7 +25,9 @@ export const LIMIT_REPLY =
 /** The limit reply again, shorter, so nobody hears the whole speech twice in a row. */
 export const LIMIT_AGAIN = "Still over today's limit. Your timers and sets still work.";
 
-export const CUES = [LIMIT_REPLY, LIMIT_AGAIN, "Ten seconds.", "Five.", "Four.", "Three.", "Two.", "One.", "Time!", "Rest's over. Let's go.", "Starting.", "Switch sides."] as const;
+export const CUES = [LIMIT_REPLY, LIMIT_AGAIN, "Ten seconds.", "Five.", "Four.", "Three.", "Two.", "One.", "Time!", "Rest's over. Let's go.", "Starting.", "Switch sides.",
+  // The phone-on-back sensor's form calls (ios/Coach/BackSensor.swift).
+  "Hips up.", "Lower your hips a little.", "That's it, hold that line."] as const;
 
 export const cachedCue = internalQuery({
   args: { voiceId: v.string(), text: v.string() },

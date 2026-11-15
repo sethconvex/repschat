@@ -11,7 +11,7 @@ settings:
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
     MARKETING_VERSION: "1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    CURRENT_PROJECT_VERSION: "6"
 packages:
   ConvexMobile:
     # Seth's fork (query-cache branch, local: ~/Projects/optimisticupdates/convex-swift-fork):
@@ -22,21 +22,27 @@ targets:
   Coach:
     type: application
     platform: iOS
-    scheme: {}
+    scheme:
+      testTargets: [CoachShots]
     sources:
       - Coach
+      - Shared
     dependencies:
       - package: ConvexMobile
       - sdk: HealthKit.framework
+      - target: CoachWidgets
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.magicseth.repschat
+        TARGETED_DEVICE_FAMILY: "1"
         CODE_SIGN_ENTITLEMENTS: Coach/Coach.entitlements
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: Coach
         INFOPLIST_KEY_NSMicrophoneUsageDescription: Coach listens so you can talk to it during your workout.
         INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: Coach turns what you say into text so it can log sets and start timers.
+        INFOPLIST_KEY_NSCameraUsageDescription: Propped up facing you, Coach uses the camera to check your form and count reps. The picture stays on your phone; only joint angles go to the coach.
+        INFOPLIST_KEY_NSMotionUsageDescription: With the phone on your back, Coach uses its motion sensors to time your plank and check your hips.
         INFOPLIST_KEY_NSHealthShareUsageDescription: Coach reads your body weight and heart rate from Apple Health so it can track your progress and answer when you ask.
         INFOPLIST_KEY_NSHealthUpdateUsageDescription: Coach saves your workouts and body weight to Apple Health.
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
@@ -50,6 +56,40 @@ targets:
             CFBundleURLSchemes: [repschat]
         # Keep listening and timing with the screen locked.
         UIBackgroundModes: [audio]
+        # The workout on the lock screen and in the Dynamic Island (LiveWorkout).
+        NSSupportsLiveActivities: true
         ITSAppUsesNonExemptEncryption: false
+        # Portrait only, so it opts out of iPad multitasking (App Store upload requires one or the other).
+        UIRequiresFullScreen: true
         UILaunchScreen: {}
         CoachConvexURL: https://grand-loris-783.convex.cloud
+  CoachWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - CoachWidgets
+      - Shared
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.magicseth.repschat.widgets
+        TARGETED_DEVICE_FAMILY: "1"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: Coach
+    info:
+      path: CoachWidgets/Info.plist
+      properties:
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.widgetkit-extension
+  # App Store screenshots: `xcodebuild test -only-testing:CoachShots` on the 6.9" simulator.
+  CoachShots:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - CoachShots
+    dependencies:
+      - target: Coach
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.magicseth.repschat.shots
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_TARGET_NAME: Coach

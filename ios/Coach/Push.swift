@@ -47,7 +47,7 @@ final class PushDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCen
     #else
       let env = "production"
     #endif
-    try? await Backend.client.mutation(
+    try? await Backend.client.run(
       "push:register", with: ["token": token, "env": env, "bundleId": Bundle.main.bundleIdentifier ?? ""])
   }
 }

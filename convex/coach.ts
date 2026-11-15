@@ -166,6 +166,14 @@ async function makeCue(ctx: ActionCtx, voiceId: string, text: string): Promise<s
   return last!.url;
 }
 
+/** One short line in a voice, from the checked cache or made and checked now. */
+export async function cueClip(ctx: ActionCtx, voiceId: string | null, text: string): Promise<string | null> {
+  const voice = voiceId ?? DEFAULT_VOICE;
+  const cached: { url: string; verified: boolean | null } | null = await ctx.runQuery(internal.voices.cachedCue, { voiceId: voice, text });
+  if (cached) return cached.url;
+  return await makeCue(ctx, voice, text);
+}
+
 /** Countdown clips in the user's voice, as { text, url }. Made once per voice, checked, cached. */
 export const cueClips = action({
   args: {},

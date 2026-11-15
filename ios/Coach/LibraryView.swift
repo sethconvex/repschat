@@ -86,7 +86,7 @@ struct ExerciseDetailView: View {
       }
       Section {
         Button("Read it to me") {
-          session.speak("\(exercise.name). \(exercise.howTo) \(exercise.cues.joined(separator: ". ")).", audioUrl: nil)
+          session.speakOwn("\(exercise.name). \(exercise.howTo) \(exercise.cues.joined(separator: ". ")).")
         }
         NavigationLink("Progress") { ExerciseProgressView(exercise: exercise.name) }
       }
@@ -126,8 +126,9 @@ struct SettingsView: View {
   @State private var email: String?
   @State private var voiceId: String?
   @State private var voices: [VoiceOption] = []
-  @AppStorage("xray") private var xray = true
+  @AppStorage("xray") private var xray = false
   @State private var chaos = false
+  @State private var confirmDelete = false
 
   private struct Me: Decodable {
     let id: String
@@ -150,6 +151,17 @@ struct SettingsView: View {
             dismiss()
             Task { await auth.signOut() }
           }
+          Button("Delete account", role: .destructive) { confirmDelete = true }
+            .confirmationDialog(
+              "Delete your account?", isPresented: $confirmDelete, titleVisibility: .visible
+            ) {
+              Button("Delete everything", role: .destructive) {
+                dismiss()
+                Task { await auth.deleteAccount() }
+              }
+            } message: {
+              Text("Your workouts, sets, routines, goals and conversation are deleted for good. Workouts already saved to Apple Health stay there.")
+            }
         }
         Section {
           Toggle("Natural coach voice", isOn: $session.useNiceVoice)
@@ -159,7 +171,7 @@ struct SettingsView: View {
               set: { id in
                 voiceId = id
                 Task {
-                  try? await Backend.client.mutation("training:setVoice", with: ["voiceId": id])
+                  try? await Backend.client.run("training:setVoice", with: ["voiceId": id])
                   session.voiceChanged()
                 }
               })
@@ -178,7 +190,7 @@ struct SettingsView: View {
             get: { chaos },
             set: { on in
               chaos = on
-              Task { try? await Backend.client.mutation("conversation:setChaos", with: ["on": on]) }
+              Task { try? await Backend.client.run("conversation:setChaos", with: ["on": on]) }
             }))
         } header: {
           Text("Under the hood")

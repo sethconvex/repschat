@@ -21,6 +21,7 @@ import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, internalQuery, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { STEP_TOOLS, WAIT_TOOLS, type WriteTool } from "./agent";
 import { recordTrace } from "./xray";
+import { APP_AGENT, spokenSince } from "./appLines";
 
 // One workflow component runs coach turns and timers (timerFlow.ts) through one shared queue.
 // Its default of 10 steps at a time capped the whole app at a few turns a second: a load test
@@ -71,8 +72,9 @@ async function turnMessages(ctx: QueryCtx | MutationCtx, threadId: string, promp
   // Messages said during the turn belong to it, and so does everything after them.
   const joined = new Set(joinedIds);
   const firstJoinedOrder = Math.min(...seen.filter((m) => joined.has(m._id)).map((m) => m.order), Infinity);
+  // Lines the app said by itself (convex/appLines.ts) are in the thread but belong to no turn.
   const mine = seen
-    .filter((m) => m.order === order || m.order >= firstJoinedOrder)
+    .filter((m) => m.agentName !== APP_AGENT && (m.order === order || m.order >= firstJoinedOrder))
     .sort((a, b) => a.order - b.order || a.stepOrder - b.stepOrder);
   const newer = seen.some((m) => m.order > order! && m.message?.role === "user" && !joined.has(m._id) && m.order > firstJoinedOrder);
   return { mine, newer };
@@ -138,6 +140,10 @@ export const beginGeneration = internalMutation({
       generation: v.number(),
       // When the fast path marked a start, if nothing has used the mark yet.
       markedAt: v.union(v.null(), v.number()),
+      // Lines the app spoke since this turn began, which the thread up to the prompt can't show.
+      spoken: v.array(v.string()),
+      // When the turn began: what was logged after this is the turn's own doing.
+      startedAt: v.number(),
     }),
   ),
   handler: async (ctx, { turnId }) => {
@@ -148,7 +154,8 @@ export const beginGeneration = internalMutation({
     const generation = mine.filter((m) => m.message?.role === "assistant").length;
     const mark = t.markId ? await ctx.db.get(t.markId) : null;
     const markedAt = mark?.status === "pending" ? mark.startedAt : null;
-    return { userId: t.userId, threadId: t.threadId, promptMessageId: anchorOf(t), generation, markedAt };
+    const spoken = await spokenSince(ctx, t.threadId, t.promptMessageId);
+    return { userId: t.userId, threadId: t.threadId, promptMessageId: anchorOf(t), generation, markedAt, spoken, startedAt: t._creationTime };
   },
 });
 
@@ -177,9 +184,9 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
   extendTimer: (ctx, t, i) => ctx.runMutation(internal.training.toolExtendTimer, { userId: t.userId, seconds: i.seconds }),
   cancelTimers: (ctx, t) => ctx.runMutation(internal.training.toolCancelTimers, { userId: t.userId }),
   logSet: (ctx, t, i) => ctx.runMutation(internal.training.toolLogSet, { userId: t.userId, ...i }),
-  editLastSet: (ctx, t, i) => ctx.runMutation(internal.training.toolEditLastSet, { userId: t.userId, ...i }),
+  editSet: (ctx, t, i) => ctx.runMutation(internal.training.toolEditSet, { userId: t.userId, ...i }),
   repeatLastSet: (ctx, t, i) => ctx.runMutation(internal.training.toolRepeatLastSet, { userId: t.userId, ...i }),
-  undoLastSet: (ctx, t) => ctx.runMutation(internal.training.toolUndoLastSet, { userId: t.userId }),
+  removeSet: (ctx, t, i) => ctx.runMutation(internal.training.toolRemoveSet, { userId: t.userId, ...i }),
   startWorkout: (ctx, t, i) => ctx.runMutation(internal.training.toolStartWorkout, { userId: t.userId, ...i }),
   endWorkout: (ctx, t, i) => ctx.runMutation(internal.training.toolEndWorkout, { userId: t.userId, ...i }),
   addExercise: async (ctx, t, i) => {
@@ -202,11 +209,15 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
       userId: t.userId,
       action: i.action,
       ...(i.step !== undefined ? { step: i.step } : {}),
+      ...(i.to !== undefined ? { to: i.to } : {}),
+      turnId: t._id,
       ...(mark?.status === "pending" ? { startsAt: mark.startedAt } : {}),
     });
   },
   adjustRoutineStep: (ctx, t, i) => ctx.runMutation(internal.training.toolAdjustRoutineStep, { userId: t.userId, ...i }),
   logBodyWeight: (ctx, t, i) => ctx.runMutation(internal.training.toolLogBodyWeight, { userId: t.userId, ...i }),
+  setGoal: (ctx, t, i) => ctx.runMutation(internal.goals.toolSetGoal, { userId: t.userId, ...i }),
+  updateGoal: (ctx, t, i) => ctx.runMutation(internal.goals.toolUpdateGoal, { userId: t.userId, ...i }),
 };
 
 async function saveToolResult(ctx: MutationCtx, t: Doc<"turns">, call: Call, output: string) {

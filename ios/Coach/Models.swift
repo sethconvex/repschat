@@ -61,12 +61,17 @@ struct WorkoutDetail: Decodable, Identifiable, Hashable {
 struct TimerRow: Decodable, Identifiable, Hashable {
   let _id: String
   let label: String
+  /// Set when the countdown times an exercise; nil for rest.
+  let exercise: String?
+  /// "One minute per side": the clock shows each side in turn.
+  let perSideSec: Double?
   let durationSec: Double
   let startedAt: Double
   let endsAt: Double
   let status: String
   var id: String { _id }
   var endDate: Date { Date(timeIntervalSince1970: endsAt / 1000) }
+  var startDate: Date { Date(timeIntervalSince1970: startedAt / 1000) }
 }
 
 /// One step a timer's workflow will run (or ran): a cue, the end, the coach's follow-up.
@@ -79,6 +84,8 @@ struct TimerEvent: Decodable, Identifiable, Hashable {
   let status: String
   let firedAt: Double?
   let detail: String?
+  /// A cue with its own recording (a form reminder), fetched when it's planned.
+  let audioUrl: String?
   var id: String { _id }
   var date: Date { Date(timeIntervalSince1970: at / 1000) }
   /// How late the workflow fired it, in milliseconds.
@@ -169,6 +176,8 @@ struct ChatMessage: Decodable, Identifiable, Hashable {
   let audioUrl: String?
   /// A quick "Starting a timer." from the fast path, before the real reply.
   let ack: Bool?
+  /// Exercises the reply explains; their pictures show under it.
+  let shows: [String]?
   var id: String { _id }
 }
 

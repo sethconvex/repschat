@@ -34,6 +34,8 @@ type TimerEvent = {
   status: "scheduled" | "fired" | "canceled";
   firedAt?: number;
   detail?: string;
+  /** A cue with its own recording (a form reminder), loaded when it's planned. */
+  audioUrl?: string;
 };
 
 function useNow(ms = 250) {
@@ -161,10 +163,15 @@ function Coach() {
   useEffect(() => {
     keepClockSynced();
     const scheduled = new Map<string, () => void>();
+    const fetched = new Set<string>();
     const run = () => {
       const nowPerf = performance.now();
       for (const e of eventsRef.current ?? []) {
         if (e.kind === "followUp") continue;
+        if (e.audioUrl && !fetched.has(e.audioUrl)) {
+          fetched.add(e.audioUrl);
+          void loadCueClips([{ text: e.text, url: e.audioUrl }]);
+        }
         if (e.status === "canceled") {
           scheduled.get(e._id)?.();
           scheduled.set(e._id, () => {});
@@ -656,10 +663,10 @@ function Timer({ t }: { t: Doc<"timers"> }) {
   const segEnd = per !== null && !secondSide ? t.startedAt + per : t.endsAt;
   const segLen = per ?? t.durationSec * 1000;
   const waiting = now < t.startedAt; // a routine step, about to start
-  const left = waiting
-    ? (per ?? t.durationSec * 1000)
-    : Math.max(0, segEnd - now);
-  const frac = Math.min(1, left / segLen);
+  // Before a routine step starts, the clock counts down the rest in front of it.
+  const resting = waiting && t.startedAt - now > 4000;
+  const left = waiting ? t.startedAt - now : Math.max(0, segEnd - now);
+  const frac = waiting ? 1 : Math.min(1, left / segLen);
   const s = Math.ceil(left / 1000);
   const R = 88;
   const C = 2 * Math.PI * R;
@@ -680,7 +687,9 @@ function Timer({ t }: { t: Doc<"timers"> }) {
           </svg>
           <div className="face">
             <div className="label">
-              {waiting
+              {resting
+                ? "Rest"
+                : waiting
                 ? "Get ready"
                 : per !== null
                   ? secondSide

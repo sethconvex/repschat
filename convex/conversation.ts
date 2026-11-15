@@ -12,6 +12,7 @@ import { internalMutation, mutation, type MutationCtx } from "./_generated/serve
 import { workflow } from "./turns";
 import { requireUserId } from "./users";
 import { recordTrace } from "./xray";
+import { recordSpoken } from "./appLines";
 
 const vSay = { text: v.string(), speak: v.optional(v.boolean()), localTime: v.optional(v.string()) };
 
@@ -124,6 +125,16 @@ export const setChaosFor = internalMutation({
   returns: v.null(),
   handler: async (ctx, { userId, on }) => {
     await ctx.db.patch(userId, { chaos: on });
+    return null;
+  },
+});
+
+/** A line the phone said by itself (an apology when a reply is late, a how-to read aloud). */
+export const spokeOnPhone = mutation({
+  args: { text: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { text }) => {
+    await recordSpoken(ctx, await requireUserId(ctx), text.slice(0, 2000));
     return null;
   },
 });

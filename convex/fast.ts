@@ -89,7 +89,7 @@ export const apply = internalMutation({
     const run = await activeRun(ctx, t.userId);
     if (run) {
       if (finished && run.status === "waiting") {
-        const r = await routineControl(ctx, t.userId, "next", { item: run.item + 1 });
+        const r = await routineControl(ctx, t.userId, "next", { item: run.item + 1, turnId });
         return await trace("⚡ Fast path: done, routine moved on", `${r} The coach's own "next" for this step does nothing now.`);
       }
       return await trace("⚡ Fast path: a routine is running", "The routine starts its own countdowns, so nothing to mark.");

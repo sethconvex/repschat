@@ -8,6 +8,7 @@ import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import { internalAction, internalMutation } from "./_generated/server";
 import { speakText } from "./coach";
+import { postUnprompted } from "./appLines";
 
 const spokenMinutes = (ms: number) => {
   const m = Math.round(ms / 60_000);
@@ -42,17 +43,16 @@ export const announce = internalAction({
   handler: async (ctx, { userId, text }) => {
     const voiceId = await ctx.runQuery(internal.users.voiceOf, { userId });
     const audioUrl = await speakText(ctx, text, voiceId, userId);
-    await ctx.runMutation(internal.watchdog.post, { userId, text, ...(audioUrl ? { audioUrl } : {}) });
-    await ctx.runAction(internal.pushSend.toUser, { userId, title: "Coach", body: text, thread: "watchdog" });
+    const said = await ctx.runMutation(internal.watchdog.post, { userId, text, ...(audioUrl ? { audioUrl } : {}) });
+    if (said) await ctx.runAction(internal.pushSend.toUser, { userId, title: "Coach", body: text, thread: "watchdog" });
     return null;
   },
 });
 
 export const post = internalMutation({
   args: { userId: v.id("users"), text: v.string(), audioUrl: v.optional(v.string()) },
-  returns: v.null(),
+  returns: v.boolean(),
   handler: async (ctx, { userId, text, audioUrl }) => {
-    await ctx.db.insert("messages", { userId, role: "coach", text, ...(audioUrl ? { audioUrl } : {}), at: Date.now() });
-    return null;
+    return (await postUnprompted(ctx, userId, { text, ...(audioUrl ? { audioUrl } : {}) })) !== null;
   },
 });

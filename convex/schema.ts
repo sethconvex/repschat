@@ -1,5 +1,6 @@
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
+import { vPoseReading } from "./poseShape";
 
 export const vMeasure = v.union(v.literal("reps"), v.literal("time"), v.literal("distance"));
 
@@ -81,6 +82,8 @@ export default defineSchema({
     // The coach call was over the user's AI budget: the turn ends with a plain answer.
     limited: v.optional(v.boolean()),
     timerStarted: v.optional(v.boolean()),
+    // A routine tool handed the reply the step's announcement, so the routine won't say it.
+    routineLine: v.optional(v.boolean()),
     // Chaos already crashed this turn once.
     crashed: v.optional(v.boolean()),
     startedAt: v.number(),
@@ -131,6 +134,17 @@ export default defineSchema({
     ticketHash: v.optional(v.string()),
     used: v.optional(v.boolean()),
   }).index("by_email", ["email"]),
+
+  // A checked Sign in with Apple identity token, waiting to be spent once (convex/appleSignIn.ts).
+  appleTickets: defineTable({
+    ticketHash: v.string(),
+    sub: v.string(),
+    email: v.optional(v.string()),
+    emailVerified: v.boolean(),
+    name: v.optional(v.string()),
+    expiresAt: v.number(),
+    used: v.optional(v.boolean()),
+  }).index("by_ticket", ["ticketHash"]),
 
   // The exercise library. Built-ins have no userId; users can add their own.
   exercises: defineTable({
@@ -191,8 +205,11 @@ export default defineSchema({
     // Each transition line, recorded when the run starts so moving on never waits on speech.
     lines: v.array(v.object({ key: v.string(), text: v.string(), url: v.optional(v.string()) })),
     startedAt: v.number(),
-    // The coach turn that started it: the first line waits for that turn's reply.
+    // The coach turn that started it.
     turnId: v.optional(v.id("turns")),
+    // A step that something the user said moved to waits for that turn's reply, so the coach
+    // and the routine never announce the same step one after the other (routineRun.release).
+    heldFor: v.optional(v.id("turns")),
   }).index("by_user_status", ["userId", "status"]),
 
   // A workout session, from "let's go" to "I'm done".
@@ -268,7 +285,13 @@ export default defineSchema({
     ms: v.optional(v.number()),
     detail: v.string(),
     at: v.number(),
-  }).index("by_key", ["key"]),
+  })
+    .index("by_key", ["key"])
+    .index("by_user", ["userId"]),
+
+  // Short form reminders said mid-hold ("Keep your hips level."), per exercise and shared by
+  // every user: the library's cues, or written once by a model for an exercise it doesn't have.
+  formCues: defineTable({ key: v.string(), cues: v.array(v.string()) }).index("by_key", ["key"]),
 
   // What a timer's workflow will do and when: cues, the end, the coach's follow-up.
   timerEvents: defineTable({
@@ -281,9 +304,33 @@ export default defineSchema({
     firedAt: v.optional(v.number()),
     // The end: what it logged. The follow-up: what the coach said.
     detail: v.optional(v.string()),
+    // A cue that isn't one of the fixed countdown clips (a form reminder): its recording.
+    audioUrl: v.optional(v.string()),
   })
     .index("by_timer", ["timerId"])
     .index("by_user_at", ["userId", "at"]),
+
+  // What the user is training for (convex/goals.ts).
+  goals: defineTable({
+    userId: v.id("users"),
+    // In their words: "five strict pull-ups", "lose ten pounds", "climb the silks".
+    text: v.string(),
+    why: v.optional(v.string()),
+    // The exercises that count toward it, as logged.
+    exercises: v.array(v.string()),
+    target: v.optional(
+      v.object({
+        metric: v.union(v.literal("reps"), v.literal("weight"), v.literal("seconds"), v.literal("bodyWeight")),
+        value: v.number(),
+        unit: v.optional(v.string()),
+      }),
+    ),
+    // "March", "2027-03-01": as they said it.
+    by: v.optional(v.string()),
+    status: v.union(v.literal("active"), v.literal("done"), v.literal("dropped")),
+    setAt: v.number(),
+    endedAt: v.optional(v.number()),
+  }).index("by_user_status", ["userId", "status"]),
 
   bodyWeights: defineTable({
     userId: v.id("users"),
@@ -325,4 +372,21 @@ export default defineSchema({
   })
     .index("by_user_at", ["userId", "at"])
     .index("by_replyTo", ["replyTo"]),
+
+  // What the phone's camera measured of the user's body, latest only (convex/pose.ts).
+  poseReadings: defineTable({
+    userId: v.id("users"),
+    on: v.boolean(),
+    at: v.number(),
+    reading: v.optional(vPoseReading),
+    // The last reading that saw them, for when it loses them (lying low, turned away).
+    seenReading: v.optional(vPoseReading),
+  }).index("by_user", ["userId"]),
+  // Every reading from the last few minutes, so the coach can judge a whole hold ("how was my
+  // form?" after a plank), not just the second it's asked in.
+  poseSamples: defineTable({
+    userId: v.id("users"),
+    at: v.number(),
+    reading: vPoseReading,
+  }).index("by_user_at", ["userId", "at"]),
 });

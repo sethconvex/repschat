@@ -249,6 +249,52 @@ export const signInWithEmailTicket: RegisteredMutation<
   },
 });
 
+// ---------- Sign in with Apple (iPhone) ----------
+
+type AppleProfile = { email?: string; emailVerified: boolean; userId?: Id<"users"> };
+const appleProvider = (
+  auth as unknown as {
+    bindProvider(o: { name: "apple-native"; createUser: typeof internal.users.createAppleUser }): {
+      authMutation<A extends PropertyValidators, R>(fn: {
+        args: A;
+        returns: Validator<R, "required", string>;
+        handler: (ctx: AuthCtx<AppleProfile>, args: ObjectType<A>) => Promise<R>;
+      }): RegisteredMutation<"public", ObjectType<A>, Promise<R>>;
+    };
+  }
+).bindProvider({ name: "apple-native", createUser: internal.users.createAppleUser });
+
+/**
+ * Spend a ticket from appleSignIn.verify. The Apple account signs in to the account it made
+ * before; a first sign-in joins the account that already owns Apple's verified address, or
+ * makes a new one.
+ */
+export const signInWithAppleTicket: RegisteredMutation<"public", { ticket: string }, Promise<{ status: "complete"; tokens: Tokens }>> =
+  appleProvider.authMutation({
+    args: { ticket: v.string() },
+    returns: vSignInComplete,
+    handler: async (ctx: AuthCtx<AppleProfile>, { ticket }: { ticket: string }) => {
+      const hash = await sha256(ticket);
+      const row = await ctx.db
+        .query("appleTickets")
+        .withIndex("by_ticket", (q) => q.eq("ticketHash", hash))
+        .unique();
+      if (!row || row.used || row.expiresAt < Date.now()) throw new ConvexError("That sign-in expired. Try again.");
+      await ctx.db.patch(row._id, { used: true });
+      const accountId = `apple:${row.sub}`;
+      const base = { emailVerified: row.emailVerified, ...(row.email ? { email: row.email } : {}) };
+      if (await ctx.convexAuth.resolveUserId(accountId)) {
+        return { status: "complete" as const, tokens: await ctx.convexAuth.completeSignIn({ providerAccountId: accountId, profile: base }) };
+      }
+      const owner = row.email && row.emailVerified ? await verifiedUserByEmail(ctx, row.email) : null;
+      const tokens = await ctx.convexAuth.completeSignUp({
+        providerAccountId: accountId,
+        profile: owner ? { ...base, userId: owner._id } : base,
+      });
+      return { status: "complete" as const, tokens };
+    },
+  });
+
 export const signInDemo: RegisteredMutation<"public", Record<string, never>, Promise<{ status: "complete"; tokens: Tokens }>> =
   demoProvider.authMutation({
     args: {},

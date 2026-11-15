@@ -132,13 +132,28 @@ final class AuthModel: ObservableObject {
       let r: SignInResult = try await Backend.anon.mutation(
         "auth:finishSignUpWithUsernamePasskey", with: ["username": email, "response": response.convex])
       try await self.finish(r)
-      try await Backend.client.mutation("auth:claimEmail", with: ["email": email, "ticket": ticket])
+      try await Backend.client.run("auth:claimEmail", with: ["email": email, "ticket": ticket])
     }
   }
 
   /// "Not now": sign in with the ticket, no passkey.
   func skipPasskey(email: String, ticket: String) async {
     await run { try await self.signIn(ticket: ticket, email: email) }
+  }
+
+  /// Delete the account and everything in it (account.deleteAccount), then sign out here.
+  func deleteAccount() async {
+    try? await Backend.client.run("account:deleteAccount")
+    Keychain.clear()
+    await signOut()
+  }
+
+  /// Try it without an account: a demo account, like the homepage's button.
+  func tryWithoutAccount() async {
+    await run {
+      let r: SignInResult = try await Backend.anon.mutation("auth:signInDemo", with: [:])
+      try await self.finish(r)
+    }
   }
 
   func signOut() async {
@@ -183,6 +198,20 @@ final class AuthModel: ObservableObject {
       "auth:finishSignInWithUsernamePasskey", with: ["response": response.convex])
     try await finish(r)
   }
+
+  /// Sign in with Apple: the server checks Apple's identity token (appleSignIn.verify), then a
+  /// one-time ticket signs in.
+  func signInWithApple(identityToken: String, nonce: String, name: String?) async {
+    await run {
+      var args: [String: ConvexEncodable?] = ["identityToken": identityToken, "nonce": nonce]
+      if let name, !name.isEmpty { args["name"] = name }
+      let ticket: String = try await Backend.anon.action("appleSignIn:verify", with: args)
+      let r: SignInResult = try await Backend.anon.mutation("auth:signInWithAppleTicket", with: ["ticket": ticket])
+      try await self.finish(r)
+    }
+  }
+
+  func appleFailed(_ message: String) { error = message }
 
   private func signIn(ticket: String, email: String) async throws {
     let r: SignInResult = try await Backend.anon.mutation(

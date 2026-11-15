@@ -165,17 +165,49 @@ enum Backend {
 }
 
 extension ConvexClient {
-  /// A subscription as an async sequence that ends quietly on error.
+  /// A subscription as an async sequence. A failed query (signed in a moment ago and the token
+  /// hasn't reached the server, a network blip, a deploy) subscribes again after a pause, so a
+  /// screen never stops updating because of one error. It ends only when the caller stops.
   func live<T: Decodable>(_ name: String, _ args: [String: ConvexEncodable?]? = nil, as: T.Type)
-    -> AsyncPublisher<AnyPublisher<T?, Never>>
+    -> AsyncStream<T?>
   {
-    subscribe(to: name, with: args, yielding: T.self)
-      .map { Optional($0) }
-      .catch { error -> Just<T?> in
-        print("Subscription \(name) failed: \(error)")
-        return Just(nil)
+    AsyncStream { continuation in
+      let task = Task {
+        var pause: Double = 0.5
+        while !Task.isCancelled {
+          do {
+            for try await value in subscribe(to: name, with: args, yielding: T.self).values {
+              pause = 0.5
+              continuation.yield(value)
+            }
+          } catch {
+            NSLog("Subscription \(name) failed, retrying in \(pause)s: \(error)")
+          }
+          try? await Task.sleep(for: .seconds(pause))
+          pause = min(pause * 2, 30)
+        }
+        continuation.finish()
       }
-      .eraseToAnyPublisher()
-      .values
+      continuation.onTermination = { _ in task.cancel() }
+    }
+  }
+}
+
+/// A function's result, read and thrown away. Any JSON decodes into it.
+private struct Discarded: Decodable { init(from decoder: Decoder) throws {} }
+
+extension ConvexClient {
+  /// Run a mutation whose result the caller doesn't need. ConvexMobile's result-less
+  /// `mutation(_:with:)` decodes the result as `String?`, so a mutation that returns a number or an
+  /// object (importBodyWeights returns how many it added) runs and then throws "the data isn't in
+  /// the correct format". Every call that ignores the result goes through here instead.
+  func run(_ name: String, with args: [String: ConvexEncodable?]? = nil) async throws {
+    let _: Discarded = try await mutation(name, with: args)
+  }
+
+  func run(
+    _ name: String, with args: [String: ConvexEncodable?]? = nil, optimisticUpdate: @escaping OptimisticUpdate
+  ) async throws {
+    let _: Discarded = try await mutation(name, with: args, optimisticUpdate: optimisticUpdate)
   }
 }

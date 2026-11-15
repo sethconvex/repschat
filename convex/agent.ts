@@ -45,6 +45,11 @@ const setFields = {
 };
 
 const done = z.string();
+/** Which logged set: as "Done so far" lists them. Leave both out for the most recent set. */
+const whichSet = {
+  setOf: z.string().optional().describe("The exercise whose set it is, as \"Done so far\" names it"),
+  number: z.number().optional().describe("Which of that exercise's sets today, counting from 1 in the order listed; leave out for its latest"),
+};
 
 /** Write tools: proposed by the model, applied by the turn workflow. */
 const writeTools = {
@@ -109,14 +114,14 @@ const writeTools = {
     inputSchema: z.object({ count: z.number().optional() }),
     outputSchema: done,
   }),
-  editLastSet: createTool({
-    description: "Change or add details on the most recently logged set, including one a timer or stopwatch logged: reps done in a timed set, a corrected weight, a different exercise.",
-    inputSchema: z.object({ exercise: z.string().optional(), ...setFields }),
+  editSet: createTool({
+    description: "Change or add details on a logged set, including one a timer or stopwatch logged: reps done in a timed set, a corrected weight, a different exercise.",
+    inputSchema: z.object({ ...whichSet, exercise: z.string().optional().describe("Only to change which exercise it was"), ...setFields }),
     outputSchema: done,
   }),
-  undoLastSet: createTool({
-    description: "Delete the most recently logged set when the user says it was wrong.",
-    inputSchema: z.object({}),
+  removeSet: createTool({
+    description: "Delete a logged set the user says was wrong or didn't happen.",
+    inputSchema: z.object(whichSet),
     outputSchema: done,
   }),
   startWorkout: createTool({
@@ -176,10 +181,11 @@ const writeTools = {
   }),
   routine: createTool({
     description:
-      "Control the running routine. next: they finished this step (\"done\") or want to move on, logging it. skip: move on without logging. pause / resume. restart: start this set over now (\"wait, I'm starting now\"). stop: end the routine.",
+      "Control the running routine. next: they finished this step (\"done\") or want to move on, logging it. skip: move on without logging. pause / resume. restart: start this set over now (\"wait, I'm starting now\"). goTo: jump to any step, done or still to come, and carry on from there. stop: end the routine.",
     inputSchema: z.object({
-      action: z.enum(["next", "skip", "pause", "resume", "restart", "stop"]),
+      action: z.enum(["next", "skip", "pause", "resume", "restart", "goTo", "stop"]),
       step: z.number().optional().describe("For next and skip: the step number they're on now, from the current state"),
+      to: z.number().optional().describe("For goTo: the step number to go to"),
     }),
     outputSchema: done,
   }),
@@ -196,6 +202,26 @@ const writeTools = {
   logBodyWeight: createTool({
     description: "Record the user's body weight. Also saved to Apple Health.",
     inputSchema: z.object({ weight: z.number(), unit: z.enum(["lb", "kg"]) }),
+    outputSchema: done,
+  }),
+  setGoal: createTool({
+    description:
+      "Save something they're training toward (\"I want to do five pull-ups\", \"lose ten pounds by summer\", \"get better at silks\"), or change one, matched by its wording.",
+    inputSchema: z.object({
+      text: z.string().describe("The goal in a few words, as they'd say it"),
+      why: z.string().optional().describe("Why it matters to them, if they said"),
+      exercises: z.array(z.string()).optional().describe("Exercises that build toward it and that you'll track, including stepping stones (negatives and hangs for pull-ups)"),
+      target: z
+        .object({ metric: z.enum(["reps", "weight", "seconds", "bodyWeight"]), value: z.number(), unit: z.string().optional() })
+        .optional()
+        .describe("A number that means done, when there is one"),
+      by: z.string().optional().describe("When, as they said it"),
+    }),
+    outputSchema: done,
+  }),
+  updateGoal: createTool({
+    description: "Mark a goal reached or dropped, by its wording in the current state.",
+    inputSchema: z.object({ goal: z.string(), status: z.enum(["done", "dropped"]) }),
     outputSchema: done,
   }),
 };
@@ -285,7 +311,9 @@ export const generate = internalAction({
     const t = await ctx.runMutation(internal.turns.beginGeneration, { turnId });
     if (!t) return null;
     const { userId, threadId, promptMessageId } = t;
-    const c = await ctx.runQuery(internal.training.coachContext, { userId });
+    // A turn that waited (on the phone, say) starts again here, and the state is read afresh: it
+    // then holds what this turn already logged, which must not read as something done earlier.
+    const c = await ctx.runQuery(internal.training.coachContext, { userId, since: t.startedAt });
     const log: CallLog = [];
     const model = wrapLanguageModel({
       model: convexGateway.messages(MODEL),
@@ -309,9 +337,9 @@ export const generate = internalAction({
         onStepEnd: () => {
           stepEnds.push(Date.now());
         },
-        instructions: `${INSTRUCTIONS}\n\nCurrent state:\n${currentState(c, localTime)}${
+        instructions: `${INSTRUCTIONS}\n\nCurrent state, read just now: after everything in the conversation below, including your own tool calls, so it already shows what they did:\n${currentState(c, localTime)}${
           t.markedAt === null ? "" : `\n${markNote(Date.now() - t.markedAt)}`
-        }`,
+        }${t.spoken.length ? `\nSince they spoke, the app has said aloud: "${t.spoken.join(" ")}"` : ""}`,
       },
     ));
     if (result === LIMITED) {

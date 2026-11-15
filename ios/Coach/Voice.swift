@@ -18,8 +18,20 @@ enum AudioSessionConfig {
     guard applied != options else { return }
     let s = AVAudioSession.sharedInstance()
     try? s.setCategory(.playAndRecord, mode: .default, options: options)
+    // The mic stays open while the coach talks through the speaker, so it must not hear the
+    // coach: have the system remove the phone's own playback from the input.
+    if #available(iOS 18.2, *), s.isEchoCancelledInputAvailable {
+      try? s.setPrefersEchoCancelledInput(true)
+    }
     if applied == nil { try? s.setActive(true) }
     applied = options
+  }
+
+  /// Whether the system is removing the coach's voice from the mic. When it isn't (older
+  /// phones), the listener turns on voice processing, which does the same.
+  static var cancelsEcho: Bool {
+    if #available(iOS 18.2, *) { return AVAudioSession.sharedInstance().isEchoCancelledInputEnabled }
+    return false
   }
 
   static func activate() {
@@ -88,6 +100,10 @@ final class Listener: ObservableObject {
     request = req
 
     let input = engine.inputNode
+    if !AudioSessionConfig.cancelsEcho, !input.isVoiceProcessingEnabled {
+      do { try input.setVoiceProcessingEnabled(true) } catch { print("No echo cancellation: \(error)") }
+    }
+    print("Echo cancellation: session \(AudioSessionConfig.cancelsEcho), voice processing \(input.isVoiceProcessingEnabled)")
     let format = input.outputFormat(forBus: 0)
     input.removeTap(onBus: 0)
     input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
@@ -272,6 +288,14 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
 final class CuePlayer {
   private var clips: [String: Data] = [:]
   private var players: [AVAudioPlayer] = []
+
+  func stopAll() {
+    players.forEach { $0.stop() }
+    players.removeAll()
+    ends.removeAll()
+    synth.stopSpeaking(at: .immediate)
+    busyUntil = .distantPast
+  }
   /// When each player finishes. A player scheduled for later isn't playing yet, so `isPlaying`
   /// alone would drop it (and silence it) before its moment.
   private var ends: [ObjectIdentifier: Date] = [:]
@@ -301,11 +325,22 @@ final class CuePlayer {
         guard let url = URL(string: c.url) else { continue }
         if let (data, _) = try? await URLSession.shared.data(from: url) { next[c.text] = data }
       }
-      clips = next
+      clips.merge(next) { _, new in new }
     } catch {
       print("Cue clips failed: \(error)")
     }
   }
+
+  /// A line that isn't a countdown word (a form reminder), recorded for one timer.
+  func add(_ text: String, url: String) {
+    guard clips[text] == nil, !fetching.contains(text), let u = URL(string: url) else { return }
+    fetching.insert(text)
+    Task {
+      if let (data, _) = try? await URLSession.shared.data(from: u) { clips[text] = data }
+      fetching.remove(text)
+    }
+  }
+  private var fetching = Set<String>()
 
   /// A short rising two-note beep, made in code: the timer's start tone.
   private lazy var startTone: Data = Self.beep(notes: [880, 1320], noteSec: 0.12)
@@ -417,6 +452,16 @@ final class CoachSession: ObservableObject {
   /// The line being spoken, and until when its echo may still reach the recognizer.
   private var saying = ""
   private var echoUntil = Date.distantPast
+  /// Lines waiting for the one being said to finish. Everything the coach posts is said, in
+  /// order (the routine runner times its countdowns on that); cutting in drops what's queued.
+  private var queued: [(text: String, audioUrl: String?)] = []
+  private var talking = false
+
+  private func hush() {
+    queued.removeAll()
+    talking = false
+    speaker.stop()
+  }
 
   init() {
     listener.onUtterance = { [weak self] text in self?.send(text) }
@@ -427,7 +472,7 @@ final class CoachSession: ObservableObject {
     // Talking over the coach cuts it off; what they said goes through as usual.
     listener.onCutIn = { [weak self] in
       guard let self, self.phase == .speaking else { return }
-      self.speaker.stop()
+      self.hush()
       AudioSessionConfig.duck(false)
       self.echoUntil = Date().addingTimeInterval(2.5)
       self.phase = .listening
@@ -452,10 +497,19 @@ final class CoachSession: ObservableObject {
     Task { await cues.load() }
   }
 
+  /// Signed out: stop everything that listens or makes a sound, not just the message feed.
   func stopWatching() {
     messagesTask?.cancel()
     messagesTask = nil
     messages = []
+    handsFree = false
+    pending = nil
+    pendingTimeout?.cancel()
+    listener.stop()
+    hush()
+    cues.stopAll()
+    AudioSessionConfig.duck(false)
+    phase = .idle
   }
 
   /// The big button: start hands-free listening, or interrupt and stop.
@@ -470,7 +524,7 @@ final class CoachSession: ObservableObject {
       phase = .idle
     case .speaking:
       // Tap while it talks: cut it off and listen.
-      speaker.stop()
+      hush()
       Task { await listen() }
     case .thinking:
       handsFree = false
@@ -513,11 +567,11 @@ final class CoachSession: ObservableObject {
           guard let self, !Task.isCancelled, self.pending == id else { return }
           self.pending = nil
           self.lastError = "The coach is taking too long."
-          self.speak("Sorry, I lost my train of thought. Say that again?", audioUrl: nil)
+          self.speakOwn("Sorry, I lost my train of thought. Say that again?")
         }
       } catch {
         lastError = "Couldn't reach the coach. \(error.localizedDescription)"
-        speak("Sorry, I couldn't reach the coach just now.", audioUrl: nil)
+        speakOwn("Sorry, I couldn't reach the coach just now.")
       }
     }
   }
@@ -525,12 +579,11 @@ final class CoachSession: ObservableObject {
   private func checkForReply() {
     // The fast path's "Starting." is a timer cue now, played right after the start tone by the
     // cue scheduler (Store.scheduleCues), so it isn't said over the tone.
-    // A timer workflow's follow-up: say it unless the coach is mid-conversation.
-    for m in messages where m.role != "user" && m.replyTo == nil && m.at > startedAt && !spoken.contains(m._id) {
+    // Lines nobody asked for: a routine's "First up: …", a timer's follow-up. Queued behind
+    // whatever is being said.
+    for m in messages where m.role != "user" && m.replyTo == nil && m.ack != true && m.at > startedAt && !spoken.contains(m._id) {
       spoken.insert(m._id)
-      if pending == nil, phase != .thinking, phase != .speaking {
-        speak(m.text, audioUrl: useNiceVoice ? m.audioUrl : nil)
-      }
+      speak(m.text, audioUrl: useNiceVoice ? m.audioUrl : nil)
     }
     guard let id = pending,
       let reply = messages.last(where: { $0.role != "user" && $0.replyTo == id && $0.ack != true }),
@@ -543,7 +596,20 @@ final class CoachSession: ObservableObject {
   }
 
   /// Speak something, then go back to listening when hands-free.
-  func speak(_ text: String, audioUrl: String?) {
+  /// A line the phone says by itself, not one of the coach's messages. It goes into the coach's
+  /// conversation first, so the coach knows it was said (convex/appLines.ts).
+  func speakOwn(_ text: String) {
+    Task { try? await Backend.client.run("conversation:spokeOnPhone", with: ["text": text]) }
+    speak(text, audioUrl: nil)
+  }
+
+  /// Plays a line. Only for lines already in the coach's conversation; anything else uses speakOwn.
+  private func speak(_ text: String, audioUrl: String?) {
+    if talking {
+      queued.append((text, audioUrl))
+      return
+    }
+    talking = true
     // Hands-free keeps the mic open so the user can cut in.
     if !handsFree { listener.stop() } else if !listener.isListening, !inCountdown { listener.start() }
     saying = text
@@ -551,7 +617,10 @@ final class CoachSession: ObservableObject {
     Task { [weak self] in
       guard let self else { return }
       await self.cues.finishPlaying()
-      guard self.phase == .speaking else { return }
+      guard self.phase == .speaking, self.talking else {
+        self.talking = false
+        return
+      }
       self.startSpeaking(text, audioUrl: audioUrl)
     }
   }
@@ -560,6 +629,12 @@ final class CoachSession: ObservableObject {
     speaker.say(text, audioUrl: audioUrl) { [weak self] in
       guard let self else { return }
       self.echoUntil = Date().addingTimeInterval(2.5)
+      self.talking = false
+      if !self.queued.isEmpty {
+        let next = self.queued.removeFirst()
+        self.speak(next.text, audioUrl: next.audioUrl)
+        return
+      }
       if self.handsFree {
         Task { await self.listen() }
       } else {

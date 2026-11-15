@@ -20,14 +20,36 @@ export const ai = new AIBudget(components.aiBudget);
 
 const DOLLAR = 1_000_000_000; // nanodollars
 // One person's coaching: a long workout is ~100 model calls at well under a cent each.
-export const USER_LIMITS = { dailySpendLimitNanos: 2 * DOLLAR, requestsPerMinute: 40, maxConcurrent: 6, warnAtPct: 0.8 };
+// The dollar cap bounds spend. The per-minute and concurrency caps only stop a runaway loop, so
+// they sit well above normal use: every spoken line is its own speech call, and starting a
+// routine records a clip for each cue, so one busy minute is easily 20 to 30 calls.
+export const USER_LIMITS = { dailySpendLimitNanos: 2 * DOLLAR, requestsPerMinute: 120, maxConcurrent: 12, warnAtPct: 0.8 };
 // A demo account: enough for a short workout (about 15 spoken coach turns at ~2.5 cents each),
 // and it can't be refilled by anyone but us. Past it, the app asks for an email (users.me outOfCredit).
-export const DEMO_LIMITS = { ...USER_LIMITS, dailySpendLimitNanos: (2 * DOLLAR) / 5, requestsPerMinute: 20 };
+export const DEMO_LIMITS = { ...USER_LIMITS, dailySpendLimitNanos: (2 * DOLLAR) / 5 };
 // The whole deployment, as a backstop.
 const GLOBAL_DAILY_NANOS = 50 * DOLLAR;
 
 export const isBudgetLimit = (e: unknown) => e instanceof ConvexError && (e.data as any)?.kind === "AIBudgetLimit";
+
+/** A per-minute or concurrency limit: it clears in seconds, unlike a spend cap. */
+const isMomentary = (e: unknown) => isBudgetLimit(e) && /rate_limit|max_concurrent/.test(String((e as ConvexError<any>).data?.code));
+
+/**
+ * `ai.meter`, waiting out a per-minute or concurrency limit (up to about 20 seconds) instead of
+ * failing, so a burst of calls is slowed, not refused. Only a spend cap reaches the caller as a
+ * limit. A rejected call reserved nothing, so trying it again is safe.
+ */
+async function meter(ctx: ActionCtx, opts: Parameters<typeof ai.meter>[1], run: Parameters<typeof ai.meter>[2]) {
+  for (let wait = 1000; ; wait *= 2) {
+    try {
+      return await ai.meter(ctx, opts, run);
+    } catch (e) {
+      if (!isMomentary(e) || wait > 8000) throw e;
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+}
 
 /** The prompt as plain messages, for the budget's estimate and its request log. */
 function asMessages(prompt: any[]): Array<{ role: string; content: string }> {
@@ -59,7 +81,7 @@ export async function meterCost<T>(
   actual?: (result: T) => number | undefined,
 ): Promise<T> {
   let out: T;
-  await ai.meter(
+  await meter(
     ctx,
     { userId: opts.userId, model: opts.model, action: opts.action, messages: [{ role: "user", content: opts.what }] as any, estimatedCostNanos: opts.costNanos },
     async () => {
@@ -75,7 +97,7 @@ export function metered(ctx: ActionCtx, opts: { userId: Id<"users">; model: stri
   return {
     wrapGenerate: async ({ doGenerate, params }) => {
       let result: Awaited<ReturnType<typeof doGenerate>> | undefined;
-      await ai.meter(
+      await meter(
         ctx,
         { userId: opts.userId, model: opts.model, action: opts.action, messages: asMessages(params.prompt as any) as any },
         async () => {

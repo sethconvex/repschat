@@ -5,15 +5,24 @@ struct CoachView: View {
   @EnvironmentObject var training: TrainingStore
   @State private var typed = ""
   @State private var showSettings = false
-  @AppStorage("xray") private var xray = true
+  @AppStorage("xray") private var xray = false
   @State private var xrayMessage: ChatMessage?
+  @StateObject private var runs = RoutineRunStore()
+  @StateObject private var back = BackSensor()
+  @StateObject private var pose = BodyPose()
 
   var body: some View {
     NavigationStack {
       VStack(spacing: 0) {
-        ActiveStrip()
-        WorkflowTimeline()
+        ActiveStrip(run: runs.run)
+        if xray { WorkflowTimeline() }
         HeartRateCard()
+        if pose.on {
+          CameraStage(
+            pose: pose,
+            coachSaid: session.messages.last(where: { $0.role == "coach" && $0.ack != true })?.text,
+            hearing: session.phase == .listening ? session.listener.partial : nil)
+        } else {
         ScrollViewReader { proxy in
           ScrollView {
             LazyVStack(alignment: .leading, spacing: 10) {
@@ -31,6 +40,10 @@ struct CoachView: View {
             .padding()
           }
           .defaultScrollAnchor(.bottom)
+          .mask(VStack(spacing: 0) {
+            LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom).frame(height: 16)
+            Color.black
+          })
           .scrollDismissesKeyboard(.interactively)
           // Keep the newest words in view: new messages, the live transcript, and the
           // timer card growing or shrinking above.
@@ -39,6 +52,7 @@ struct CoachView: View {
           .onChange(of: session.phase) { _, _ in scrollDown(proxy) }
           .onChange(of: training.events.count) { _, _ in scrollDown(proxy) }
           .onAppear { scrollDown(proxy, animated: false) }
+        }
         }
         if let err = session.lastError {
           Text(err).font(.footnote).foregroundStyle(.red).padding(.horizontal)
@@ -55,6 +69,11 @@ struct CoachView: View {
       }
       .sheet(isPresented: $showSettings) { SettingsView() }
       .sheet(item: $xrayMessage) { m in XrayView(message: m) }
+      .onAppear {
+        runs.start()
+        back.session = session
+      }
+      .onDisappear { back.stop() }
     }
   }
 
@@ -74,16 +93,8 @@ struct CoachView: View {
   }
 
   @ViewBuilder private func bubble(_ m: ChatMessage) -> some View {
-    if m.ack == true {
-      Label(m.text, systemImage: "bolt.fill")
-        .font(.caption.bold())
-        .foregroundStyle(.yellow)
-        .padding(.horizontal, 10).padding(.vertical, 5)
-        .background(Color.yellow.opacity(0.12), in: Capsule())
-        .frame(maxWidth: .infinity, alignment: .leading)
-    } else {
-      fullBubble(m)
-    }
+    // The fast path's "Starting." is heard as a cue after the start tone; the clock above shows it.
+    if m.ack != true { fullBubble(m) }
   }
 
   private func fullBubble(_ m: ChatMessage) -> some View {
@@ -93,6 +104,7 @@ struct CoachView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(mine ? Color.accent.opacity(0.85) : Color.card, in: RoundedRectangle(cornerRadius: 18))
+      ForEach(m.shows ?? [], id: \.self) { ExercisePicture(name: $0) }
       if xray, !mine {
         Button { xrayMessage = m } label: {
           Label("X-ray", systemImage: "eye").font(.caption2.bold())
@@ -108,22 +120,25 @@ struct CoachView: View {
     .onTapGesture { if xray { xrayMessage = m } }
   }
 
+  /// One bar at the bottom: the mic, and a field that says what the coach is doing (or takes
+  /// typing). Sensors sit in a small row above it.
   private var controls: some View {
-    VStack(spacing: 12) {
-      Button { session.toggle() } label: {
-        ZStack {
-          Circle()
-            .fill(buttonColor)
-            .frame(width: 96, height: 96)
-            .scaleEffect(session.phase == .listening ? 1 + CGFloat(session.listener.level) * 0.25 : 1)
-            .animation(.easeOut(duration: 0.1), value: session.listener.level)
-          Image(systemName: buttonIcon).font(.system(size: 36, weight: .semibold)).foregroundStyle(.white)
+    VStack(spacing: 8) {
+      sensorChips
+      HStack(spacing: 10) {
+        Button { session.toggle() } label: {
+          ZStack {
+            Circle()
+              .fill(buttonColor)
+              .frame(width: 52, height: 52)
+              .scaleEffect(session.phase == .listening ? 1 + CGFloat(session.listener.level) * 0.25 : 1)
+              .animation(.easeOut(duration: 0.1), value: session.listener.level)
+            Image(systemName: buttonIcon).font(.system(size: 22, weight: .semibold)).foregroundStyle(.white)
+          }
         }
-      }
-      .buttonStyle(.plain)
-      Text(statusText).font(.footnote).foregroundStyle(.secondary)
-      HStack {
-        TextField("Or type…", text: $typed)
+        .buttonStyle(.plain)
+        .accessibilityLabel(statusText)
+        TextField(statusText, text: $typed)
           .submitLabel(.send)
           .onSubmit(sendTyped)
           .field()
@@ -132,7 +147,49 @@ struct CoachView: View {
         }
       }
     }
-    .padding()
+    .padding(.horizontal)
+    .padding(.vertical, 8)
+  }
+
+  /// Ways the phone can watch the workout.
+  private var sensorChips: some View {
+    HStack(spacing: 8) {
+      backSensorButton
+      CameraFormButton(pose: pose)
+    }
+  }
+
+  /// Phone on your back for a plank: it starts the hold, calls your hips, and reports at the end.
+  private var backSensorButton: some View {
+    Button { back.toggle() } label: {
+      HStack(spacing: 6) {
+        Image(systemName: "iphone.gen3.radiowaves.left.and.right")
+        Text(backLabel)
+      }
+      .font(.caption.bold())
+      .padding(.horizontal, 12).padding(.vertical, 6)
+      .background(back.on ? backColor.opacity(0.25) : Color.white.opacity(0.08), in: Capsule())
+      .foregroundStyle(back.on ? backColor : .secondary)
+    }
+    .buttonStyle(.plain)
+  }
+
+  private var backLabel: String {
+    switch back.reading {
+    case .off: return "Phone on back for planks"
+    case .waiting: return "Lay it on your back, top to your head"
+    case .holding: return "Holding · straight line"
+    case .low: return "Hips sagging"
+    case .high: return "Hips too high"
+    }
+  }
+
+  private var backColor: Color {
+    switch back.reading {
+    case .low, .high: return .yellow
+    case .holding: return .green
+    default: return .accent
+    }
   }
 
   private func scrollDown(_ proxy: ScrollViewProxy, animated: Bool = true) {
@@ -173,77 +230,93 @@ struct CoachView: View {
 
   private var statusText: String {
     switch session.phase {
-    case .idle: return "Tap to talk. It keeps listening until you tap again."
-    case .listening: return "Listening… tap to stop"
-    case .thinking: return session.listener.isListening ? "Thinking… (still listening: add to it)" : "Thinking…"
-    case .speaking: return "Tap to interrupt"
+    case .idle: return "Tap the mic, or type…"
+    case .listening: return "Listening… tap the mic to stop"
+    case .thinking: return session.listener.isListening ? "Thinking… keep talking to add" : "Thinking…"
+    case .speaking: return "Talking… tap the mic to interrupt"
     }
   }
 }
 
-/// Running timers and stopwatches, always visible on the Coach and Today tabs.
+/// What's happening now, always visible on the Coach and Today tabs: the running routine (one
+/// card, its step's clock inside it), then any other timers and stopwatches, one line each.
+/// Compact on purpose: the conversation below needs the room.
 struct ActiveStrip: View {
   @EnvironmentObject var training: TrainingStore
+  var run: RoutineRun? = nil
 
   var body: some View {
     let timers = training.runningTimers
     let activities = training.current?.activities ?? []
-    if !timers.isEmpty || !activities.isEmpty {
-      ScrollView(.horizontal, showsIndicators: false) {
-        HStack(spacing: 10) {
-          ForEach(timers) { t in
-            let left = t.endDate.timeIntervalSince(training.now)
-            chip(
-              title: t.label, value: left > 0 ? clock(left) : "Done", icon: "timer",
-              progress: max(0, left) / t.durationSec, color: left > 0 ? .accent : .green,
-              onExtend: { training.extendTimer(t, seconds: 15) }
-            ) { training.cancelTimer(t) }
-          }
-          ForEach(activities) { a in
-            chip(
-              title: a.exercise, value: clock(training.now.timeIntervalSince(a.startDate)),
-              icon: "stopwatch", progress: nil, color: .blue
-            ) { training.finishActivity(a) }
+    let step = run.flatMap { r in Int(r.item) < r.items.count ? r.items[Int(r.item)].exercise.lowercased() : nil }
+    // The countdown timing the routine's current step shows inside the routine's card.
+    let stepTimer = step.flatMap { s in timers.first { $0.exercise?.lowercased() == s } }
+    let others = timers.filter { $0.id != stepTimer?.id }
+    if run != nil || !timers.isEmpty || !activities.isEmpty {
+      VStack(spacing: 8) {
+        if let run {
+          RoutinePanel(run: run, clock: stepTimer.map { t in
+            let (title, left, length) = face(t)
+            return (title, left > 0 ? clock(left) : "Done", max(0, left) / length)
+          })
+        }
+        ForEach(others) { t in
+          let (title, left, length) = face(t)
+          card {
+            NowRow(picture: t.exercise, title: title, clock: left > 0 ? clock(left) : "Done",
+                   progress: max(0, left) / length, color: left > 0 ? .accent : .green)
+            extendButton { training.extendTimer(t, seconds: 15) }
+            stopButton { training.cancelTimer(t) }
           }
         }
-        .padding(.horizontal)
-        .padding(.vertical, 8)
+        ForEach(activities) { a in
+          card {
+            NowRow(picture: a.exercise, title: a.exercise, subtitle: "Stopwatch",
+                   clock: clock(training.now.timeIntervalSince(a.startDate)), color: .blue)
+            stopButton { training.finishActivity(a) }
+          }
+        }
       }
+      .padding(.horizontal)
+      .padding(.vertical, 8)
       .background(Color.black)
     }
   }
 
-  private func chip(
-    title: String, value: String, icon: String, progress: Double?, color: Color,
-    onExtend: (() -> Void)? = nil, onStop: @escaping () -> Void
-  ) -> some View {
-    HStack(spacing: 10) {
-      ZStack {
-        Circle().stroke(color.opacity(0.25), lineWidth: 4)
-        if let progress {
-          Circle().trim(from: 0, to: progress).stroke(color, style: StrokeStyle(lineWidth: 4, lineCap: .round))
-            .rotationEffect(.degrees(-90))
-        } else {
-          Circle().stroke(color, lineWidth: 4)
-        }
-        Image(systemName: icon).font(.caption).foregroundStyle(color)
-      }
-      .frame(width: 34, height: 34)
-      VStack(alignment: .leading, spacing: 0) {
-        Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-        Text(value).font(.title3.monospacedDigit().bold())
-      }
-      if let onExtend {
-        Button(action: onExtend) {
-          Text("+15s").font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 5)
-            .background(Color.white.opacity(0.12), in: Capsule())
-        }
-        .buttonStyle(.plain)
-      }
-      Button(action: onStop) { Image(systemName: "stop.circle.fill").font(.title2).foregroundStyle(.secondary) }
+  private func card<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+    HStack(spacing: 8) { content() }
+      .padding(10)
+      .background(Color.card, in: RoundedRectangle(cornerRadius: 16))
+  }
+
+  private func extendButton(_ action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+      Text("+15s").font(.caption.bold()).padding(.horizontal, 8).padding(.vertical, 5)
+        .background(Color.white.opacity(0.12), in: Capsule())
     }
-    .padding(10)
-    .background(Color.card, in: RoundedRectangle(cornerRadius: 14))
+    .buttonStyle(.plain)
+  }
+
+  private func stopButton(_ action: @escaping () -> Void) -> some View {
+    Button(action: action) { Image(systemName: "stop.circle.fill").font(.title2).foregroundStyle(.secondary) }
+      .buttonStyle(.plain)
+  }
+
+  /// What the clock shows: "Get ready" before a routine step starts, each side of a per-side
+  /// hold in turn, otherwise the whole countdown.
+  private func face(_ t: TimerRow) -> (String, TimeInterval, TimeInterval) {
+    let now = training.now
+    let per = t.perSideSec
+    // Before a routine step starts, count down the rest in front of it.
+    if now < t.startDate {
+      let wait = t.startDate.timeIntervalSince(now)
+      return ("\(wait > 4 ? "Rest" : "Get ready") · \(t.label)", wait, wait)
+    }
+    guard let per else { return (t.label, t.endDate.timeIntervalSince(now), t.durationSec) }
+    let firstEnds = t.startDate.addingTimeInterval(per)
+    return now < firstEnds
+      ? ("Side 1 of 2 · \(t.label)", firstEnds.timeIntervalSince(now), per)
+      : ("Side 2 of 2 · \(t.label)", t.endDate.timeIntervalSince(now), per)
   }
 }
 

@@ -258,7 +258,7 @@ struct BodyWeightView: View {
     entry = ""
     let unit = weights.first?.unit ?? (Locale.current.measurementSystem == .metric ? "kg" : "lb")
     Task {
-      try? await Backend.client.mutation("training:logBodyWeight", with: ["weight": value, "unit": unit])
+      try? await Backend.client.run("training:logBodyWeight", with: ["weight": value, "unit": unit])
     }
   }
 }

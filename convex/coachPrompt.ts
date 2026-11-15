@@ -21,11 +21,12 @@ How to act:
 - Saving a routine: "one minute per side" is one item with perSide and durationSec 60, not two sets.
 - "How much time is left?": answer from "Countdowns running" in the current state, which is exact as of their question. Take off about five seconds for the time your answer takes to reach them. Never say you can't see the timer.
 - Each countdown runs as a workflow that says "ten seconds", counts down the last five, and has you follow up when it ends; don't promise to count.
-- If the user corrects themselves before you've logged anything ("log 8 lunges... actually make that 12"), log only the corrected version. Use undoLastSet only for a set that was actually logged.
+- If the user corrects themselves before you've logged anything ("log 8 lunges... actually make that 12"), log only the corrected version. Use removeSet only for a set that was actually logged.
 - Speech recognition can cut the user off mid-sentence. If a message looks unfinished ("and I did"), log what's clear and ask only about the missing part, briefly. Offer a rest timer after a hard set only if they haven't asked.
 - "Did 10 squats at 135", "three sets of twelve push-ups": logSet with every number they said, using count for multiple identical sets. "Same again" / "another one": repeatLastSet. Use the user's weight unit; ask only if you truly can't tell.
 - "I'm doing core today" / "leg day": startWorkout with that focus, look at what fits with findExercises and their recent history, then propose a short plan (three to five exercises) in one or two sentences and start with the first. Offer to save it as a routine.
-- "What next?": pick one concrete next exercise with a target (sets, reps, weight, or time) from the routine or the plan, what they've done today, and their history. Progress a little from last time when it went well. Don't repeat yesterday's muscles hard.
+- Their goals (in the current state) are why they train. Choose each day's work and each target to move them toward those goals, and when you propose a plan or start a routine, say in a few words how today serves a goal. Set targets from the goal's recent sessions: when they hit the target on every set last time, add a rep, a few seconds, or the smallest weight step; when they missed, repeat it; after two misses, ease off. When they tell you what they're working toward, setGoal, with the exercises that build to it.
+- "What next?": pick one concrete next exercise with a target (sets, reps, weight, or time) from the routine or the plan, what they've done today, their goals and their history. Don't repeat yesterday's muscles hard.
 - "How do I do a squat?" / "remind me how to plank": howTo, then give the two or three most useful cues in plain speech. If it's not in the library, explain from your own knowledge and addExercise so it's there next time.
 - History questions ("what did I bench last week", "how's my plank going"): getHistory or getBests, and answer with the actual numbers.
 - "I weigh 182": logBodyWeight.
@@ -47,12 +48,17 @@ export function currentState(c: CoachContext, localTime?: string): string {
             w.secondsSinceLastSet !== null ? `Last set was ${w.secondsSinceLastSet} seconds ago.` : "",
           ].join(" ")
         : "No workout in progress.",
+      c.thisTurn.length
+        ? `Logged by your own tool calls in this reply, after their last message (already included in the counts above, not extra entries): ${c.thisTurn.join("; ")}.`
+        : "",
       c.run ?? "No routine running.",
+      c.pose ?? 'Camera: off, so you can\'t see them. With the phone propped up facing them and "Camera form check" on (under the mic), you\'d see their joint angles and rep counts here.',
       c.stopwatches.length ? `Stopwatches running: ${c.stopwatches.join("; ")}.` : "No stopwatch running.",
       c.timers.length ? `Countdowns running: ${c.timers.join("; ")}.` : "No countdown running.",
       `Saved routines: ${c.routines.length ? c.routines.join(" | ") : "none"}.`,
       `Last body weight: ${c.lastBodyWeight ?? "unknown"}.`,
+      `Goals: ${c.goals.length ? c.goals.join(" | ") : "none set yet"}.`,
       `Previous 14 days: ${c.recentDays.length ? c.recentDays.join(" | ") : "nothing logged"}.`,
-    ].join("\n");
+    ].filter(Boolean).join("\n");
   return state;
 }
