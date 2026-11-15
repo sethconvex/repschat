@@ -10,7 +10,7 @@
     "build": "vite build web --outDir ../dist --emptyOutDir"
   },
   "dependencies": {
-    "@convex-dev/agent": "^0.7.9",
+    "@convex-dev/agent": "file:vendor/convex-dev-agent-27b75db.tgz",
     "@convex-dev/ai-budget": "^1.1.2",
     "@convex-dev/ai-sdk-provider": "^0.3.0",
     "@convex-dev/auth": "file:vendor/convex-dev-auth-2.0.0-beta.0.tgz",

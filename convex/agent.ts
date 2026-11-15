@@ -313,7 +313,6 @@ export const generate = internalAction({
     const { userId, threadId, promptMessageId } = t;
     // A turn that waited (on the phone, say) starts again here, and the state is read afresh: it
     // then holds what this turn already logged, which must not read as something done earlier.
-    const c = await ctx.runQuery(internal.training.coachContext, { userId, since: t.startedAt });
     const log: CallLog = [];
     const model = wrapLanguageModel({
       model: convexGateway.messages(MODEL),
@@ -337,9 +336,19 @@ export const generate = internalAction({
         onStepEnd: () => {
           stepEnds.push(Date.now());
         },
-        instructions: `${INSTRUCTIONS}\n\nCurrent state, read just now: after everything in the conversation below, including your own tool calls, so it already shows what they did:\n${currentState(c, localTime)}${
-          t.markedAt === null ? "" : `\n${markNote(Date.now() - t.markedAt)}`
-        }${t.spoken.length ? `\nSince they spoke, the app has said aloud: "${t.spoken.join(" ")}"` : ""}`,
+        // The same on every call, and marked for Anthropic's prompt cache (tools and this prompt).
+        instructions: { role: "system", content: INSTRUCTIONS, providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } } },
+        // Read again before every model call and sent last, after this reply's own tool calls, so
+        // it always shows what they did. The prompt above stays the same and can be cached.
+        contextMessage: async () => {
+          const c = await ctx.runQuery(internal.training.coachContext, { userId, since: t.startedAt });
+          return [
+            "[From the app, not the user. Current state, read just now; it already includes everything above.]",
+            currentState(c, localTime),
+            t.markedAt === null ? "" : markNote(Date.now() - t.markedAt),
+            t.spoken.length ? `Since they spoke, the app has said aloud: "${t.spoken.join(" ")}"` : "",
+          ].filter(Boolean).join("\n");
+        },
       },
     ));
     if (result === LIMITED) {
