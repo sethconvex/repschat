@@ -15,7 +15,7 @@ import { ConvexError, v } from "convex/values";
 import { z } from "zod";
 import { components, internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
-import { internalAction } from "./_generated/server";
+import { internalAction, type ActionCtx } from "./_generated/server";
 import { speakReply } from "./coach";
 import { currentState, INSTRUCTIONS } from "./coachPrompt";
 import { readRequest } from "./xray";
@@ -392,9 +392,45 @@ const markNote = (agoMs: number) =>
 export const generate = internalAction({
   args: { turnId: v.id("turns"), speak: v.optional(v.boolean()), localTime: v.optional(v.string()) },
   returns: v.null(),
-  handler: async (ctx, { turnId, speak, localTime }) => {
-    const t = await ctx.runMutation(internal.turns.beginGeneration, { turnId });
+  handler: async (ctx, { turnId, speak, localTime }): Promise<null> => {
+    const actionAt = Date.now();
+    // beginGeneration claims the turn's model call. If another generate holds it, wait for that
+    // one, then the workflow reads the thread again and goes on from what it did.
+    const t: Began | { busy: true } | null = await ctx.runMutation(internal.turns.beginGeneration, { turnId });
     if (!t) return null;
+    if ("busy" in t) {
+      while (Date.now() - actionAt < 60_000 && (await ctx.runQuery(internal.turns.generatingNow, { turnId }))) {
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      return null;
+    }
+    try {
+      return await generateOnce(ctx, { turnId, speak, localTime, actionAt, t });
+    } finally {
+      await ctx.runMutation(internal.turns.releaseGeneration, { turnId });
+    }
+  },
+});
+
+/** What beginGeneration returns when it claimed the call. */
+type Began = {
+  userId: Id<"users">;
+  threadId: string;
+  promptMessageId: string;
+  generation: number;
+  markedAt: number | null;
+  spoken: string[];
+  startedAt: number;
+  unsaid: string[];
+};
+
+async function generateOnce(
+  ctx: ActionCtx,
+  { turnId, speak, localTime, actionAt, t }: { turnId: Id<"turns">; speak?: boolean; localTime?: string; actionAt: number; t: Began },
+): Promise<null> {
+  {
+    const begunAt = Date.now();
+    let timed = false;
     const { userId, threadId, promptMessageId } = t;
     // A turn that waited (on the phone, say) starts again here, and the state is read afresh: it
     // then holds what this turn already logged, which must not read as something done earlier.
@@ -447,7 +483,21 @@ export const generate = internalAction({
           // Read again before every model call and sent last, after this reply's own tool calls, so
           // it always shows what they did. The prompt above stays the same and can be cached.
           contextMessage: async () => {
+            const c0 = Date.now();
             const c = await ctx.runQuery(internal.training.coachContext, { userId, since: t.startedAt });
+            // Where the time before the first model call went.
+            if (!timed && t.generation === 0) {
+              timed = true;
+              const done = Date.now();
+              await ctx.runMutation(internal.xray.record, {
+                userId,
+                key: turnId,
+                kind: "note",
+                label: `⏱ Before the model: queue ${actionAt - t.startedAt}ms, begin ${begunAt - actionAt}ms, thread ${c0 - begunAt}ms, state ${done - c0}ms`,
+                ms: done - t.startedAt,
+                detail: JSON.stringify({ queue: actionAt - t.startedAt, begin: begunAt - actionAt, thread: c0 - begunAt, state: done - c0 }),
+              });
+            }
             return [
               "[From the app, not the user. Current state:]",
               currentState(c, localTime),
@@ -470,5 +520,5 @@ export const generate = internalAction({
     // Words with tool calls: record them while the writes run (convex/turnSpeech.ts).
     else if (s.kind === "needsTools" && s.pending.some((c) => c.spoke)) await ctx.runMutation(internal.turnSpeech.prepare, { turnId, speak });
     return null;
-  },
-});
+  }
+}

@@ -91,6 +91,8 @@ export async function sayFor(
     { startAsync: true, onComplete: internal.turns.finished, context: { turnId } },
   );
   await ctx.db.patch(turnId, { workflowId });
+  // The first model call starts now, ahead of the workflow's queue (agent.ts holds one per turn).
+  await ctx.scheduler.runAfter(0, internal.agent.generate, { turnId, ...(speak !== undefined ? { speak } : {}), ...(localTime ? { localTime } : {}) });
   // Race a small model for "start a timer" (convex/fast.ts).
   await ctx.scheduler.runAfter(0, internal.fast.run, { turnId, userId, text });
   return messageId;

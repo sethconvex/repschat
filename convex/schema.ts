@@ -86,6 +86,8 @@ export default defineSchema({
     routineLine: v.optional(v.boolean()),
     // The model said its reply in the same response as its writes (convex/turns.ts).
     spokeWithTools: v.optional(v.boolean()),
+    // A generate action holds the turn's model call until this time (convex/agent.ts).
+    generating: v.optional(v.number()),
     // The reply was a sayIf case, matched on what the tools came to.
     saidCase: v.optional(v.object({ when: v.string(), text: v.string() })),
     // Chaos already crashed this turn once.

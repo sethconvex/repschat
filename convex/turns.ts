@@ -158,6 +158,8 @@ export const beginGeneration = internalMutation({
   args: { turnId: v.id("turns") },
   returns: v.union(
     v.null(),
+    // Another generate holds the turn's model call (claimGeneration).
+    v.object({ busy: v.literal(true) }),
     v.object({
       userId: v.id("users"),
       threadId: v.string(),
@@ -176,6 +178,9 @@ export const beginGeneration = internalMutation({
   handler: async (ctx, { turnId }) => {
     const t = await ctx.db.get(turnId);
     if (!t) return null;
+    // Claim the turn's model call, in the same transaction that starts it.
+    if (t.generating && t.generating > Date.now()) return { busy: true as const };
+    await ctx.db.patch(turnId, { generating: Date.now() + 60_000 });
     if (t.injected) await ctx.db.patch(turnId, { injected: false });
     const { mine } = await turnMessages(ctx, t.threadId, t.promptMessageId, t.joinedIds);
     const generation = mine.filter((m) => m.message?.role === "assistant").length;
@@ -395,6 +400,30 @@ export async function matchedCase(ctx: QueryCtx | MutationCtx, mine: MessageDoc[
   }
   return null;
 }
+
+/**
+ * One model call at a time per turn (claimed in beginGeneration). `say` starts the first one
+ * directly, a scheduler hop instead of the workflow's two queue hops; the workflow's own
+ * generate step then finds it running, waits, and carries on from the thread. The claim runs
+ * out if its holder dies.
+ */
+export const releaseGeneration = internalMutation({
+  args: { turnId: v.id("turns") },
+  returns: v.null(),
+  handler: async (ctx, { turnId }) => {
+    if (await ctx.db.get(turnId)) await ctx.db.patch(turnId, { generating: undefined });
+    return null;
+  },
+});
+
+export const generatingNow = internalQuery({
+  args: { turnId: v.id("turns") },
+  returns: v.boolean(),
+  handler: async (ctx, { turnId }) => {
+    const g = (await ctx.db.get(turnId))?.generating;
+    return !!g && g > Date.now();
+  },
+});
 
 /** Has this turn already answered its newest message? */
 export const delivered = internalQuery({
