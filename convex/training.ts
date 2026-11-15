@@ -11,7 +11,8 @@ import {
   QueryCtx,
 } from "./_generated/server";
 import { Doc, Id } from "./_generated/dataModel";
-import { internal } from "./_generated/api";
+import { components, internal } from "./_generated/api";
+import { saveMessages } from "@convex-dev/agent";
 import { setFields } from "./schema";
 import { requireUserId } from "./users";
 import { planStartTone, startTimerFlow, stopTimerFlow } from "./timerFlow";
@@ -579,14 +580,32 @@ export const saveReply = internalMutation({
     actions: v.array(v.string()),
     shows: v.optional(v.array(v.string())),
     audioUrl: v.optional(v.string()),
+    // The reply is a sayIf case (convex/turns.ts, matchedCase).
+    fromCase: v.optional(v.string()),
   },
   returns: v.boolean(),
-  handler: async (ctx, { turnId, replyTo, ...fields }) => {
+  handler: async (ctx, { turnId, replyTo, fromCase, ...fields }) => {
     const t = await ctx.db.get(turnId);
     if (!t || t.replied) return false;
     if (replyTo && (t.replyTo !== replyTo || t.injected)) return false;
     await ctx.db.insert("messages", { userId: t.userId, role: "coach", replyTo: t.replyTo, ...fields, at: Date.now() });
-    await ctx.db.patch(turnId, { replied: true });
+    await ctx.db.patch(turnId, { replied: true, ...(fromCase ? { saidCase: { when: fromCase, text: fields.text } } : {}) });
+    // The model's thread gets the case that was said, as its own words, so it knows what was heard.
+    if (fromCase) {
+      await saveMessages(ctx, components.agent, {
+        threadId: t.threadId,
+        userId: t.userId,
+        agentName: "Coach",
+        promptMessageId: t.joinedIds?.at(-1) ?? t.promptMessageId,
+        messages: [{ role: "assistant", content: fields.text }],
+      });
+    }
+    // A case for a best already said so: skip the app's own "New best" line.
+    if (fromCase === "best") {
+      for (const r of await ctx.db.query("turnSpeech").withIndex("by_turn", (q) => q.eq("turnId", turnId)).collect()) {
+        if (r.kind === "after" && !r.posted) await ctx.db.patch(r._id, { posted: true });
+      }
+    }
     // Lines the turn's writes added ("New best: …") follow the reply (convex/turnSpeech.ts).
     await postAfterLines(ctx, turnId);
     return true;

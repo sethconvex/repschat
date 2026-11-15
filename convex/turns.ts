@@ -24,7 +24,7 @@ import { recordTrace } from "./xray";
 import { setCamera } from "./pose";
 import { patchDisplay } from "./ui";
 import { APP_AGENT, spokenSince } from "./appLines";
-import { addAfterLine, bestLine, postIfReady } from "./turnSpeech";
+import { addAfterLine, addCaseLine, bestLine, postIfReady } from "./turnSpeech";
 
 // One workflow component runs coach turns and timers (timerFlow.ts) through one shared queue.
 // Its default of 10 steps at a time capped the whole app at a few turns a second: a load test
@@ -117,6 +117,8 @@ export async function computeState(ctx: QueryCtx | MutationCtx, t: Doc<"turns">)
   // The model said its reply along with its writes, and they all went through: that reply is
   // the answer, spoken now, with no second model call. A failed write, a wait on the phone, or
   // a write whose result the reply has to carry (a routine step's announcement) needs one more.
+  // A sayIf case matched what the tools came to: that's the reply, with no second model call.
+  if (!t.replied && (await matchedCase(ctx, mine))) return { kind: "done" };
   const lastSaid = mine.filter((m) => m.message?.role === "assistant").at(-1);
   if (lastSaid && saysSomething(lastSaid) && mine.at(-1)?.message?.role === "tool" && !t.routineLine) {
     const its = partsOf(lastSaid).filter((p) => p.type === "tool-call");
@@ -208,6 +210,10 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
     };
     const fromMark = t.markId && (await ctx.runMutation(internal.training.timerFromMark, { markId: t.markId, ...args }));
     return fromMark || ctx.runMutation(internal.training.toolStartTimer, { userId: t.userId, ...args });
+  },
+  sayIf: async (ctx, t, i) => {
+    for (const k of (i.cases ?? []) as Case[]) await addCaseLine(ctx, t, k.say);
+    return "Noted: the app says the case that matches.";
   },
   keepGoing: (ctx, t) => ctx.runMutation(internal.training.toolKeepGoing, { userId: t.userId }),
   extendTimer: (ctx, t, i) => ctx.runMutation(internal.training.toolExtendTimer, { userId: t.userId, seconds: i.seconds }),
@@ -313,10 +319,15 @@ export const applyWrite = internalMutation({
     await saveResult(ctx, t, pending, output);
     // Sets this write logged that beat every earlier one get a line after the reply.
     const logged = await ctx.db.query("sets").withIndex("by_user_at", (q) => q.eq("userId", t.userId).gte("at", started)).take(20);
+    let best = false;
     for (const set of logged) {
       const line = await bestLine(ctx, set);
-      if (line) await addAfterLine(ctx, t, line);
+      if (line) {
+        best = true;
+        await addAfterLine(ctx, t, line);
+      }
     }
+    await saveOutcome(ctx, t, call, { ...(output.startsWith("Failed") ? { failed: true } : {}), ...(best ? { best } : {}) });
     // The reply was said with these writes and may be recorded already: post it now.
     await postIfReady(ctx, turnId);
     return null;
@@ -332,6 +343,9 @@ export const saveWaitResult = internalMutation({
     const pending = await stillPending(ctx, t, call.toolCallId);
     if (!pending) return null;
     await saveResult(ctx, t, pending, output);
+    const bpm = /(\d+(?:\.\d+)?)\s*bpm/i.exec(output);
+    await saveOutcome(ctx, t, call, bpm ? { bpm: Number(bpm[1]) } : { failed: true });
+    await postIfReady(ctx, turnId);
     await recordTrace(ctx, {
       userId: t.userId,
       key: turnId,
@@ -343,6 +357,44 @@ export const saveWaitResult = internalMutation({
     return null;
   },
 });
+
+async function saveOutcome(ctx: MutationCtx, t: Doc<"turns">, call: Call, outcome: Doc<"toolOutcomes">["outcome"]) {
+  await ctx.db.insert("toolOutcomes", { turnId: t._id, userId: t.userId, toolCallId: call.toolCallId, tool: call.toolName, outcome });
+}
+
+type Case = { tool: string; when: "failed" | "ok" | "best" | "above" | "below"; value?: number; say: string };
+
+/**
+ * The sayIf case that matches what the last step's tools came to, once they all have. Checked
+ * in code against each call's saved outcome: no model call, and it can't misread a result.
+ */
+export async function matchedCase(ctx: QueryCtx | MutationCtx, mine: MessageDoc[]): Promise<Case | null> {
+  const step = mine.filter((m) => m.message?.role === "assistant" && partsOf(m).some((p) => p.type === "tool-call")).at(-1);
+  if (!step) return null;
+  const calls = partsOf(step).filter((p) => p.type === "tool-call");
+  const sayIf = calls.find((p) => p.toolName === "sayIf");
+  const cases: Case[] = (sayIf?.input ?? sayIf?.args)?.cases ?? [];
+  if (!cases.length) return null;
+  const outcomes = new Map<string, Doc<"toolOutcomes">>();
+  for (const c of calls) {
+    if (c.toolName === "sayIf") continue;
+    const o = await ctx.db.query("toolOutcomes").withIndex("by_toolCall", (q) => q.eq("toolCallId", c.toolCallId)).first();
+    if (!o) return null; // not all in yet
+    outcomes.set(c.toolName, o);
+  }
+  for (const k of cases) {
+    const o = outcomes.get(k.tool)?.outcome;
+    if (!o) continue;
+    const hit =
+      k.when === "failed" ? !!o.failed :
+      k.when === "ok" ? !o.failed :
+      k.when === "best" ? !!o.best :
+      k.when === "above" ? o.bpm !== undefined && k.value !== undefined && o.bpm > k.value :
+      o.bpm !== undefined && k.value !== undefined && o.bpm < k.value;
+    if (hit) return k;
+  }
+  return null;
+}
 
 /** Has this turn already answered its newest message? */
 export const delivered = internalQuery({
@@ -387,12 +439,16 @@ export async function outcomeOf(ctx: QueryCtx | MutationCtx, threadId: string, p
     }
   }
   const last = mine.filter(saysSomething).at(-1) ?? mine.filter((m) => m.message?.role === "assistant").at(-1);
-  return { text: (last?.text ?? "").trim(), actions, shows };
+  // A matched case replaces the step's own words, unless the model has spoken again since.
+  const k = await matchedCase(ctx, mine);
+  const lastIsCalls = last && partsOf(last).some((p) => p.type === "tool-call");
+  if (k && (!last || lastIsCalls)) return { text: k.say, actions, shows, fromCase: k.when };
+  return { text: (last?.text ?? "").trim(), actions, shows, fromCase: null as string | null };
 }
 
 export const outcome = internalQuery({
   args: { threadId: v.string(), promptMessageId: v.string(), joinedIds: v.optional(v.array(v.string())) },
-  returns: v.object({ text: v.string(), actions: v.array(v.string()), shows: v.array(v.string()) }),
+  returns: v.object({ text: v.string(), actions: v.array(v.string()), shows: v.array(v.string()), fromCase: v.union(v.string(), v.null()) }),
   handler: async (ctx, { threadId, promptMessageId, joinedIds }) => await outcomeOf(ctx, threadId, promptMessageId, joinedIds),
 });
 
@@ -414,7 +470,9 @@ export const turn = workflow
         continue; // Something said during delivery means another model call.
       }
       if (s.kind === "needsTools") {
-        for (const call of s.pending) {
+        // Writes first: they shouldn't wait on the phone, and sayIf's cases record during the wait.
+        const ordered = [...s.pending].sort((a, b) => Number(WAIT_TOOLS.has(a.toolName)) - Number(WAIT_TOOLS.has(b.toolName)));
+        for (const call of ordered) {
           if (WAIT_TOOLS.has(call.toolName)) {
             // Pause until the phone answers or the wait times out (convex/device.ts).
             const started = await step.runMutation(

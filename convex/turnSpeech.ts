@@ -22,7 +22,7 @@ import { recordTrace } from "./xray";
 const rowsOf = (ctx: MutationCtx, turnId: Id<"turns">) =>
   ctx.db.query("turnSpeech").withIndex("by_turn", (q) => q.eq("turnId", turnId)).collect();
 
-async function add(ctx: MutationCtx, t: Doc<"turns">, kind: "reply" | "after", text: string, speak: boolean) {
+async function add(ctx: MutationCtx, t: Doc<"turns">, kind: "reply" | "after" | "case", text: string, speak: boolean) {
   const rows = await rowsOf(ctx, t._id);
   if (rows.some((r) => r.kind === kind && r.text === text)) return;
   const id = await ctx.db.insert("turnSpeech", { turnId: t._id, userId: t.userId, kind, text, status: speak ? "recording" : "ready", at: Date.now() });
@@ -42,6 +42,11 @@ export const prepare = internalMutation({
   },
 });
 
+/** A sayIf case, recorded in case it's the one said. */
+export async function addCaseLine(ctx: MutationCtx, t: Doc<"turns">, text: string) {
+  await add(ctx, t, "case", text, true);
+}
+
 /** A line a write adds after the reply. */
 export async function addAfterLine(ctx: MutationCtx, t: Doc<"turns">, text: string) {
   await add(ctx, t, "after", text, true);
@@ -56,7 +61,7 @@ export const get = internalQuery({
 export const forReply = internalQuery({
   args: { turnId: v.id("turns"), text: v.string() },
   handler: async (ctx, { turnId, text }) =>
-    (await ctx.db.query("turnSpeech").withIndex("by_turn", (q) => q.eq("turnId", turnId)).collect()).find((r) => r.kind === "reply" && r.text === text) ?? null,
+    (await ctx.db.query("turnSpeech").withIndex("by_turn", (q) => q.eq("turnId", turnId)).collect()).find((r) => r.kind !== "after" && r.text === text) ?? null,
 });
 
 export const record = internalAction({
@@ -84,11 +89,11 @@ export const recorded = internalMutation({
       userId: row.userId,
       key: row.turnId,
       kind: "speech",
-      label: `${row.kind === "reply" ? "Reply" : "Line after the reply"} recorded ahead${audioUrl ? "" : " (failed, phone voice)"}`,
+      label: `${row.kind === "reply" ? "Reply" : row.kind === "case" ? "Case" : "Line after the reply"} recorded ahead${audioUrl ? "" : " (failed, phone voice)"}`,
       ms,
       detail: { text: row.text, audioUrl, how: "Recorded while the writes ran, so it's ready when they're done." },
     });
-    if (row.kind === "reply") await postIfReady(ctx, row.turnId);
+    if (row.kind !== "after") await postIfReady(ctx, row.turnId);
     else await postAfterLines(ctx, row.turnId);
     return null;
   },
@@ -100,7 +105,7 @@ export async function postIfReady(ctx: MutationCtx, turnId: Id<"turns">) {
   if (!t || t.replied) return;
   if ((await computeState(ctx, t)).kind !== "done") return;
   const o = await outcomeOf(ctx, t.threadId, t.promptMessageId, t.joinedIds);
-  const row = (await rowsOf(ctx, turnId)).find((r) => r.kind === "reply" && r.text === o.text && r.status !== "recording");
+  const row = (await rowsOf(ctx, turnId)).find((r) => r.kind !== "after" && r.text === o.text && r.status !== "recording");
   if (!row) return;
   const posted = await ctx.runMutation(internal.training.saveReply, {
     turnId,
@@ -109,6 +114,7 @@ export async function postIfReady(ctx: MutationCtx, turnId: Id<"turns">) {
     actions: o.actions,
     ...(o.shows.length ? { shows: o.shows } : {}),
     ...(row.audioUrl ? { audioUrl: row.audioUrl } : {}),
+    ...(o.fromCase ? { fromCase: o.fromCase } : {}),
   });
   if (posted) {
     await recordTrace(ctx, {

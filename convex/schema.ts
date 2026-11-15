@@ -86,6 +86,8 @@ export default defineSchema({
     routineLine: v.optional(v.boolean()),
     // The model said its reply in the same response as its writes (convex/turns.ts).
     spokeWithTools: v.optional(v.boolean()),
+    // The reply was a sayIf case, matched on what the tools came to.
+    saidCase: v.optional(v.object({ when: v.string(), text: v.string() })),
     // Chaos already crashed this turn once.
     crashed: v.optional(v.boolean()),
     startedAt: v.number(),
@@ -416,6 +418,17 @@ export default defineSchema({
     at: v.number(),
     reading: vPoseReading,
   }).index("by_user_at", ["userId", "at"]),
+  // What each tool call came to, for sayIf's cases (convex/turnSpeech.ts): ok or failed, a
+  // set that's a best, a heart rate. Saved with the tool's result, in the same transaction.
+  toolOutcomes: defineTable({
+    turnId: v.id("turns"),
+    userId: v.id("users"),
+    toolCallId: v.string(),
+    tool: v.string(),
+    outcome: v.object({ failed: v.optional(v.boolean()), best: v.optional(v.boolean()), bpm: v.optional(v.number()) }),
+  })
+    .index("by_toolCall", ["toolCallId"])
+    .index("by_user", ["userId"]),
   // The latest heart rate from the watch (convex/heartRate.ts).
   heartRateNow: defineTable({ userId: v.id("users"), bpm: v.number(), at: v.number() }).index("by_user", ["userId"]),
   // What a turn will say, recorded ahead (convex/turnSpeech.ts).
@@ -423,7 +436,7 @@ export default defineSchema({
     turnId: v.id("turns"),
     userId: v.id("users"),
     // The reply, or a line a write adds after it.
-    kind: v.union(v.literal("reply"), v.literal("after")),
+    kind: v.union(v.literal("reply"), v.literal("after"), v.literal("case")),
     text: v.string(),
     status: v.union(v.literal("recording"), v.literal("ready"), v.literal("failed")),
     audioUrl: v.optional(v.string()),

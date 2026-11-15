@@ -1,6 +1,7 @@
 // Internal helpers for testing the coach from the CLI.
 import { listMessages } from "@convex-dev/agent";
 import { vPoseReading } from "./poseShape";
+import { answerWaiting } from "./device";
 import { ai, DEMO_LIMITS } from "./budget";
 import { components } from "./_generated/api";
 import { v } from "convex/values";
@@ -174,5 +175,18 @@ export const latency = internalQuery({
       for (const [d, l] of rows) out.push(`  +${d} ${l}`);
     }
     return out;
+  },
+});
+
+/** For tests: a heart rate from a demo user's "watch". */
+export const fakeHeartRate = internalMutation({
+  args: { userId: v.id("users"), bpm: v.number() },
+  returns: v.null(),
+  handler: async (ctx, { userId, bpm }) => {
+    const row = await ctx.db.query("heartRateNow").withIndex("by_user", (q) => q.eq("userId", userId)).unique();
+    if (row) await ctx.db.patch(row._id, { bpm, at: Date.now() });
+    else await ctx.db.insert("heartRateNow", { userId, bpm, at: Date.now() });
+    await answerWaiting(ctx, userId, "readHeartRate", `Heart rate: ${bpm} bpm from their watch, just now.`);
+    return null;
   },
 });

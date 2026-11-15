@@ -35,6 +35,7 @@ const OWNED: Array<[TableNames, string]> = [
   ["audioLog", "by_user_at"],
   ["turnSpeech", "by_user"],
   ["heartRateNow", "by_user"],
+  ["toolOutcomes", "by_user"],
 ];
 const BATCH = 400;
 

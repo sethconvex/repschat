@@ -90,6 +90,24 @@ const writeTools = {
     }),
     outputSchema: done,
   }),
+  sayIf: createTool({
+    description:
+      "Alongside tool calls whose result changes what you'd say: what to say for each result. The app checks the results as they come in and says the first case that matches instead of your words, with no second response from you. Cases are checked in order. when: failed (that call failed), ok (it worked), best (a set it logged beats every earlier one), above or below `value` (readHeartRate's bpm). Your own words stay what's said when no case matches.",
+    inputSchema: z.object({
+      cases: z
+        .array(
+          z.object({
+            tool: z.string().describe("The tool whose result this checks"),
+            when: z.enum(["failed", "ok", "best", "above", "below"]),
+            value: z.number().optional(),
+            say: z.string(),
+          }),
+        )
+        .min(1)
+        .max(4),
+    }),
+    outputSchema: done,
+  }),
   keepGoing: createTool({
     description:
       "They're carrying on past the countdown (\"I'm going to keep holding\", \"let me see how long I can go\"), while it runs or just after it ended: it becomes an open stopwatch from when the countdown started, so the set is the whole hold. \"Done\" then stops it (stopStopwatch, or routine next in a routine).",
