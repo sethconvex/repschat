@@ -531,10 +531,11 @@ export const start = action({
 export const talk = action({
   // `audio: "phone"`: the app fetches each streamed sentence's audio itself (http.ts, /speech).
   // `draft`: the user paused but may go on (conversation.ts, commitDraft and dropDraft).
-  args: { text: v.string(), clientId: v.string(), speak: v.optional(v.boolean()), localTime: v.optional(v.string()), audio: v.optional(v.literal("phone")), draft: v.optional(v.boolean()) },
+  // `heardParts`: they talked over the reply in flight; how many of its sentences they heard.
+  args: { text: v.string(), clientId: v.string(), speak: v.optional(v.boolean()), localTime: v.optional(v.string()), audio: v.optional(v.literal("phone")), draft: v.optional(v.boolean()), heardParts: v.optional(v.number()) },
   // Not null: the app's "result not needed" decoder takes any JSON value but fails on null.
   returns: v.boolean(),
-  handler: async (ctx, { text, clientId, speak, localTime, audio, draft }): Promise<boolean> => {
+  handler: async (ctx, { text, clientId, speak, localTime, audio, draft, heardParts }): Promise<boolean> => {
     // Typed for a different convex version than this one, so the action ctx is passed as any.
     const userId = (await getAuthUserId(ctx as any)) as Id<"users"> | null;
     if (!userId) throw new Error("Not signed in");
@@ -546,6 +547,7 @@ export const talk = action({
       starts: true,
       ...(audio === "phone" ? { audioByPhone: true } : {}),
       ...(draft ? { draft } : {}),
+      ...(heardParts !== undefined ? { heardParts } : {}),
       ...(speak !== undefined ? { speak } : {}),
       ...(localTime ? { localTime } : {}),
     });

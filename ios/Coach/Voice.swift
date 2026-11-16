@@ -58,10 +58,12 @@ final class Listener: ObservableObject {
   var echo: () -> String = { "" }
   /// The user started talking over the coach.
   var onCutIn: (() -> Void)?
+  /// New words from the user (the coach's own voice taken out), as they're recognized.
+  var onWords: ((String) -> Void)?
   /// How long a pause ends an utterance. Longer when the words so far trail off ("and I did"),
   /// since people catch their breath mid-sentence during a workout. Short otherwise: words said
   /// after the pause still reach the coach, joined to the same turn (conversation.ts, sayFor).
-  var silence: TimeInterval = 0.6
+  var silence: TimeInterval = 0.9
   var trailingSilence: TimeInterval = 2.0
 
   private static let trailing: Set<String> = [
@@ -183,6 +185,7 @@ final class Listener: ObservableObject {
             return
           }
           if !echo.isEmpty, Self.isCutIn(mine) { self.onCutIn?() }
+          if changed { self.onWords?(mine) }
           if changed, let d = self.drafted, !Self.sameWords(d, mine) {
             self.drafted = nil
             self.pauseOverride = nil
@@ -861,6 +864,30 @@ final class CoachSession: ObservableObject {
     speaker.stop()
   }
 
+  /// They started talking again before the coach's reply to their last words was done: how many
+  /// of its sentences they heard. Sent with their next words, which stop that reply on the server
+  /// (conversation.ts, heardParts); its unheard sentences are never played.
+  private var talkedOver: Int?
+  private var heardFor: [String: Int] = [:]
+
+  /// New words while a reply is on its way: go quiet (the "Got it." too) and drop the rest of
+  /// it. While the coach is talking, only enough to count as cutting in ("wait", two words), so
+  /// what's left of its own voice in the mic doesn't stop it.
+  private func userTalking(_ words: String) {
+    guard talkedOver == nil, pending != nil || pendingClient != nil else { return }
+    guard phase == .thinking || (phase == .speaking && Listener.isCutIn(words)) else { return }
+    let reply = pending.flatMap { id in messages.last(where: { $0.role != "user" && $0.replyTo == id && $0.ack != true }) }
+    let handed = reply.flatMap { partsSaid[$0._id] } ?? 0
+    let waiting = reply.map { r in queued.filter { $0.fetch?.messageId == r._id }.count } ?? 0
+    let heard = max(0, handed - waiting)
+    talkedOver = heard
+    AudioLog.shared.note("talkedOver", words, detail: "heard \(heard) of the reply's sentences; the rest is dropped")
+    hush()
+    cues.stopAll()
+    AudioSessionConfig.duck(false)
+    if phase == .speaking { phase = .listening }
+  }
+
   /// Words sent at a short pause as a draft turn (conversation.ts): the server starts on them but
   /// writes and says nothing until `send` commits it; new words drop it.
   private var draft: (text: String, clientId: String)?
@@ -879,6 +906,7 @@ final class CoachSession: ObservableObject {
     listener.onUtterance = { [weak self] text in self?.send(text) }
     listener.onDraft = { [weak self] text in self?.startDraft(text) }
     listener.onDraftStale = { [weak self] in self?.dropDraft() }
+    listener.onWords = { [weak self] in self?.userTalking($0) }
     cues.onPlayed = { [weak self] text, end in self?.playedAloud(text, until: end) }
     listener.echo = { [weak self] in
       guard let self else { return "" }
@@ -973,6 +1001,7 @@ final class CoachSession: ObservableObject {
     let local = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withInternetDateTime])
     var args: [String: ConvexEncodable?] = ["text": text, "clientId": clientId, "speak": useNiceVoice, "localTime": "\(local) (\(weekday()))"]
     if fetchAudio { args["audio"] = "phone" }
+    if let h = heardFor[clientId] { args["heardParts"] = h }
     return args
   }
 
@@ -1038,6 +1067,8 @@ final class CoachSession: ObservableObject {
       Task { try? await Backend.client.run("conversation:dropDraft", with: ["clientId": d.clientId]) }
     }
     let committing = d.flatMap { Listener.sameWords($0.text, text) ? $0 : nil }
+    let heard = talkedOver
+    talkedOver = nil
     // A short "Okay." or "Hmm, let me see." in the coach's voice now, while the reply is made.
     // The server kept it for this turn before the reply's prompt was built, so the reply knows it
     // was said and the chat shows it (convex/turns.ts, takeOpener).
@@ -1048,6 +1079,7 @@ final class CoachSession: ObservableObject {
     // One call saves the words and runs the model (convex/agent.ts, talk). It returns only when
     // the model is done, so the message and its reply are found by this ID instead.
     let clientId = committing?.clientId ?? UUID().uuidString
+    if let heard { heardFor[clientId] = heard }
     pending = nil
     pendingClient = clientId
     let fetchAudio = useNiceVoice
@@ -1074,6 +1106,7 @@ final class CoachSession: ObservableObject {
         if r == nil { try? await Backend.client.run("conversation:dropDraft", with: ["clientId": clientId]) }
         let fresh = UUID().uuidString
         guard pendingClient == clientId else { return }
+        if let heard { heardFor[fresh] = heard }
         pendingClient = fresh
         if fetchAudio { fetcher.begin(clientId: fresh) }
         await talk(text, fresh, fetchAudio: fetchAudio)
@@ -1126,7 +1159,8 @@ final class CoachSession: ObservableObject {
       spoken.insert(m._id)
       speak(m.text, audioUrl: useNiceVoice ? m.audioUrl : nil)
     }
-    guard let id = pending,
+    // They're talking over this reply: none of the rest is played (userTalking).
+    guard talkedOver == nil, let id = pending,
       let reply = messages.last(where: { $0.role != "user" && $0.replyTo == id && $0.ack != true }),
       !spoken.contains(reply._id)
     else { return }

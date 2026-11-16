@@ -29,6 +29,9 @@ const vSay = {
   audioByPhone: v.optional(v.boolean()),
   // The user paused but may not be done: start the turn, held until the app commits or drops it.
   draft: v.optional(v.boolean()),
+  // They kept talking over the reply in flight: it stops, and only its first `heardParts`
+  // sentences count as said. The reply to these words answers everything.
+  heardParts: v.optional(v.number()),
 };
 
 /** "2026-11-15T17:40:00-08:00 (Sunday)" → -480. */
@@ -54,20 +57,22 @@ export const watcherNote = (from: string, text: string) =>
 export async function sayFor(
   ctx: MutationCtx,
   userId: Id<"users">,
-  { text: said, speak, localTime, stream, starts, clientId, from, audioByPhone, draft }: { text: string; speak?: boolean; localTime?: string; stream?: boolean; starts?: boolean; clientId?: string; from?: string; audioByPhone?: boolean; draft?: boolean },
+  { text: said, speak, localTime, stream, starts, clientId, from, audioByPhone, draft, heardParts }: { text: string; speak?: boolean; localTime?: string; stream?: boolean; starts?: boolean; clientId?: string; from?: string; audioByPhone?: boolean; draft?: boolean; heardParts?: number },
 ): Promise<Id<"messages"> | null> {
   const user = await ctx.db.get(userId);
   if (!user) throw new Error("no such user");
   const text = from ? `${from} (watching): ${said}` : said;
   const threadText = from ? watcherNote(from, said) : said;
   const fromField = from ? { from } : {};
-  // The same words twice within a few seconds is the phone sending one utterance twice.
+  // The same words twice within a few seconds is the phone sending one utterance twice. Only the
+  // user's lines are read: the newest message is often a reply whose sentences are being
+  // recorded, and reading it made words said over it fail on every retry.
   const last = await ctx.db
     .query("messages")
-    .withIndex("by_user_at", (q) => q.eq("userId", userId))
+    .withIndex("by_user_role_at", (q) => q.eq("userId", userId).eq("role", "user"))
     .order("desc")
     .first();
-  if (last && last.role === "user" && last.text === text && Date.now() - last.at < 5000) return last._id;
+  if (last && last.text === text && Date.now() - last.at < 5000) return last._id;
   const offset = offsetOf(localTime);
   if (offset !== null && offset !== user.utcOffsetMin) await ctx.db.patch(userId, { utcOffsetMin: offset });
 
@@ -113,9 +118,20 @@ export async function sayFor(
       injected: true,
       joinedIds: [...(running.joinedIds ?? []), ...saved.map((m) => m._id)],
     });
-    // A reply already streaming answers these words too: the app waits for the reply to its
-    // latest message, so point it there, or the rest of it would never be played.
-    if (running.streamMessageId) await ctx.db.patch(running.streamMessageId, { replyTo: messageId });
+    if (heardParts !== undefined) {
+      // They talked over the reply in flight: it stops where they stopped hearing it. Its unheard
+      // sentences leave the chat and count as unsaid (turns.ts, `unsaid`), and the old model
+      // call streams nothing more (`superseded`), so the next call answers everything.
+      const sm = running.streamMessageId ? await ctx.db.get(running.streamMessageId) : null;
+      const keep = (sm?.parts ?? []).slice(0, heardParts);
+      if (sm && keep.length) await ctx.db.patch(sm._id, { parts: keep, text: keep.map((p) => p.text).join(" "), streaming: false });
+      else if (sm) await ctx.db.delete(sm._id);
+      await ctx.db.patch(running._id, { streamMessageId: undefined, streamed: (running.streamed ?? []).slice(0, heardParts), superseded: true });
+    } else if (running.streamMessageId) {
+      // A reply already streaming answers these words too: the app waits for the reply to its
+      // latest message, so point it there, or the rest of it would never be played.
+      await ctx.db.patch(running.streamMessageId, { replyTo: messageId });
+    }
     await recordTrace(ctx, {
       userId,
       key: running._id,

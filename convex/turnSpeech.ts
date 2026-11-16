@@ -50,7 +50,7 @@ export const streamPart = internalMutation({
   returns: v.union(v.null(), v.object({ messageId: v.id("messages"), index: v.number(), byPhone: v.boolean() })),
   handler: async (ctx, { turnId, text, speak }) => {
     const t = await ctx.db.get(turnId);
-    if (!t || t.replied || t.dropped) return null;
+    if (!t || t.replied || t.dropped || t.superseded) return null;
     // The app fetches this sentence's audio as soon as it sees it (http.ts, /speech). If it
     // hasn't asked in a few seconds (backgrounded, offline), the server records it as before.
     // Otherwise the server records it now (agent.ts), and a request from the app waits for that.

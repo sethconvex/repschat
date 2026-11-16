@@ -238,7 +238,7 @@ export async function begin(ctx: MutationCtx, turnId: Id<"turns">) {
     // Claim the turn's model call, in the same transaction that starts it.
     if (t.generating && t.generating > Date.now()) return { busy: true as const };
     await ctx.db.patch(turnId, { generating: Date.now() + 60_000 });
-    if (t.injected) await ctx.db.patch(turnId, { injected: false });
+    if (t.injected || t.superseded) await ctx.db.patch(turnId, { injected: false, superseded: undefined });
     const { mine } = await turnMessages(ctx, t.threadId, t.promptMessageId, t.joinedIds);
     const generation = mine.filter((m) => m.message?.role === "assistant").length;
     const mark = t.markId ? await ctx.db.get(t.markId) : null;

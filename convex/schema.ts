@@ -123,6 +123,9 @@ export default defineSchema({
     // The reply message this turn streams into, and the sentences already sent to it (heard).
     streamMessageId: v.optional(v.id("messages")),
     streamed: v.optional(v.array(v.string())),
+    // The user talked over the reply in flight (conversation.ts): the model call writing it
+    // streams nothing more; the next call clears this.
+    superseded: v.optional(v.boolean()),
     // Chaos already crashed this turn once.
     crashed: v.optional(v.boolean()),
     // Started from a pause the user may not be done with (conversation.ts, drafts): the model
@@ -527,7 +530,9 @@ export default defineSchema({
     at: v.number(),
   })
     .index("by_user_at", ["userId", "at"])
-    .index("by_replyTo", ["replyTo"]),
+    .index("by_replyTo", ["replyTo"])
+    // The user's own lines alone: reading the newest doesn't clash with a reply being streamed.
+    .index("by_user_role_at", ["userId", "role", "at"]),
 
   // What the phone's camera measured of the user's body, latest only (convex/pose.ts).
   // How the user wants the app drawn (convex/ui.ts): set in the app or by the coach.
