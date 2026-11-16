@@ -110,6 +110,7 @@ struct RoutineItem: Decodable, Hashable {
   let distance: Double?
   let distanceUnit: String?
   let restSec: Double?
+  let perSide: Bool?
   let notes: String?
 
   var target: String {
@@ -118,7 +119,7 @@ struct RoutineItem: Decodable, Hashable {
     else if let sets { parts.append("\(sets.clean) sets") }
     else if let reps { parts.append("\(reps.clean) reps") }
     if let weight { parts.append("\(weight.clean) \(weightUnit ?? "")".trimmed) }
-    if let durationSec { parts.append(formatDuration(durationSec)) }
+    if let durationSec { parts.append(formatDuration(durationSec) + (perSide == true ? " per side" : "")) }
     if let distance { parts.append("\(distance.clean) \(distanceUnit ?? "")".trimmed) }
     if let restSec { parts.append("rest \(formatDuration(restSec))") }
     return parts.joined(separator: " · ")
@@ -182,6 +183,8 @@ struct ChatMessage: Decodable, Identifiable, Hashable {
   let shows: [String]?
   /// A link the reply made for the user to send (convex/gifts.ts): a routine for a friend.
   let share: Share?
+  /// Saved routines shown under the reply, as they are now, to read and edit (convex/library.ts).
+  let routineCards: [SavedRoutine]?
   struct Share: Decodable, Hashable {
     let url: String
     let label: String

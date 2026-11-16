@@ -204,9 +204,10 @@ const writeTools = {
     outputSchema: done,
   }),
   saveRoutine: createTool({
-    description: "Save or replace a named routine the user can start later (or share with shareRoutine).",
+    description: "Save or replace a named routine the user can start later (or share with shareRoutine). It shows under your reply as a card they can edit.",
     inputSchema: z.object({
       name: z.string(),
+      replaces: z.string().optional().describe("The name of a saved routine this one replaces, when the name changes (a rename, a misspelled name fixed). That routine is removed."),
       focus: z.string().optional(),
       items: z.array(
         z.object({
@@ -223,6 +224,13 @@ const writeTools = {
           notes: z.string().optional(),
         }),
       ),
+    }),
+    outputSchema: done,
+  }),
+  showRoutines: createTool({
+    description: "Show saved routines under your reply as cards the user can read and edit, when they want to see or change them. The cards list every step, so your words don't need to.",
+    inputSchema: z.object({
+      names: z.array(z.string()).optional().describe("The routines to show; leave out for all of them"),
     }),
     outputSchema: done,
   }),

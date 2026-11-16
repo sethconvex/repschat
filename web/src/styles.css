@@ -308,3 +308,23 @@ button.xl:hover:not(:disabled) { transform: translateY(-2px); box-shadow: 0 18px
 .camera-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
 .camera-dot.seeing { background: #50dca0; }
 .camera-dot.looking { background: var(--accent); }
+
+/* a saved routine under a coach reply (RoutineCard.tsx) */
+.rcard { margin-top: 10px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; font-size: 15px; }
+.rcard.gone { color: var(--muted); }
+.rcard-head { display: flex; align-items: center; gap: 8px; }
+.rcard-head strong { flex: 1; }
+.rcard ol { margin: 8px 0 0; padding-left: 20px; display: grid; gap: 4px; }
+.rcard li span.muted { color: var(--muted); margin-left: 8px; font-size: 14px; }
+.rcard button.small { padding: 5px 10px; font-size: 14px; }
+.rcard .rname { width: 100%; font-weight: 600; font-size: 16px; }
+.rcard .redit { display: grid; gap: 6px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.rcard .rex { width: 100%; }
+.rcard .rnums { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; color: var(--muted); font-size: 13px; }
+.rcard .rnums label { display: flex; align-items: center; gap: 4px; white-space: nowrap; }
+.rcard .rnums input:not([type=checkbox]) { width: 56px; }
+.rcard .rrow-btns { display: flex; gap: 4px; }
+.rcard-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 10px; }
+.rcard-foot .spacer { flex: 1; }
+.rcard button.danger { background: #c0392b; border-color: #c0392b; color: #fff; }
+.rcard input { background: var(--bg, #0b0d10); color: inherit; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; font: inherit; }

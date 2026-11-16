@@ -311,6 +311,12 @@ async function historySize(ctx: MutationCtx, threadId: string, promptMessageId: 
 }
 
 /** What each write tool does. Each returns a sentence for the model (and the transcript). */
+/** Show these routines with the reply, after any shown earlier this turn (training.ts, saveReply). */
+async function showCards(ctx: MutationCtx, t: Doc<"turns">, ids: Id<"routines">[]) {
+  const now = (await ctx.db.get(t._id))?.routines ?? [];
+  await ctx.db.patch(t._id, { routines: [...new Set([...now, ...ids])] });
+}
+
 const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) => Promise<string>> = {
   // Both count from the turn's start mark, if the fast path made one.
   startStopwatch: async (ctx, t, i) => {
@@ -351,8 +357,16 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
   },
   shareRoutine: (ctx, t, i) => ctx.runMutation(internal.gifts.toolShareRoutine, { userId: t.userId, turnId: t._id, ...i }),
   saveRoutine: async (ctx, t, i) => {
-    await ctx.runMutation(internal.library.toolSaveRoutine, { userId: t.userId, ...i });
-    return `Saved routine ${i.name}.`;
+    const id = await ctx.runMutation(internal.library.toolSaveRoutine, { userId: t.userId, ...i });
+    await showCards(ctx, t, [id]);
+    const renamed = i.replaces && i.replaces !== i.name ? ` It replaces ${i.replaces}, which is gone.` : "";
+    return `Saved routine ${i.name}.${renamed} It shows under your reply as a card they can edit.`;
+  },
+  showRoutines: async (ctx, t, i) => {
+    const found = await ctx.runQuery(internal.library.toolFindRoutines, { userId: t.userId, ...(i.names?.length ? { names: i.names } : {}) });
+    if (!found.length) return i.names?.length ? `Failed: no saved routine called ${i.names.join(" or ")}.` : "They have no saved routines.";
+    await showCards(ctx, t, found.map((r) => r._id));
+    return `Showing ${found.map((r) => r.name).join(", ")} under your reply as cards they can read and edit. Don't read the steps out.`;
   },
   runRoutine: async (ctx, t, i) => {
     await ctx.db.patch(t._id, { timerStarted: true }); // the run's countdowns replace any mark

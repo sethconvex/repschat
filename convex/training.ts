@@ -16,6 +16,7 @@ import { components, internal } from "./_generated/api";
 import { saveMessages } from "@convex-dev/agent";
 import { setFields } from "./schema";
 import { requireUserId } from "./users";
+import { routineCards } from "./library";
 import { planStartTone, startTimerFlow, stopTimerFlow } from "./timerFlow";
 import { describeGoals } from "./goals";
 import { describePose } from "./pose";
@@ -334,7 +335,9 @@ export const recentMessages = query({
       .withIndex("by_user_at", (q) => q.eq("userId", userId))
       .order("desc")
       .take(60);
-    return rows.reverse();
+    return await Promise.all(
+      rows.reverse().map(async (m) => (m.routines ? { ...m, routineCards: await routineCards(ctx, m.routines, userId) } : m)),
+    );
   },
 });
 
@@ -660,9 +663,10 @@ export const saveReply = internalMutation({
         actions: fields.actions,
         ...(fields.shows ? { shows: fields.shows } : {}),
         ...(t.share ? { share: t.share } : {}),
+        ...(t.routines?.length ? { routines: t.routines } : {}),
       });
     } else {
-      await ctx.db.insert("messages", { userId: t.userId, role: "coach", replyTo: t.replyTo, ...fields, ...(t.share ? { share: t.share } : {}), at: Date.now() });
+      await ctx.db.insert("messages", { userId: t.userId, role: "coach", replyTo: t.replyTo, ...fields, ...(t.share ? { share: t.share } : {}), ...(t.routines?.length ? { routines: t.routines } : {}), at: Date.now() });
     }
     await ctx.db.patch(turnId, { replied: true, ...(fromCase ? { saidCase: { when: fromCase, text: fields.text } } : {}) });
     // The model's thread gets the case that was said, as its own words, so it knows what was heard.

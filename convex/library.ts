@@ -1,7 +1,7 @@
 // The exercise library and saved routines.
 
 import { distanceWords, durationWords } from "./units";
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
 import { internalMutation, internalQuery, mutation, query, QueryCtx } from "./_generated/server";
 import { Doc, Id } from "./_generated/dataModel";
 import { CATALOG } from "./catalog";
@@ -151,20 +151,79 @@ export const toolSaveRoutine = internalMutation({
   args: {
     userId: v.id("users"),
     name: v.string(),
+    // The routine this one replaces, by its current name: a rename, or a fix under a new name.
+    replaces: v.optional(v.string()),
     focus: v.optional(v.string()),
     notes: v.optional(v.string()),
     items: v.array(vRoutineItem),
   },
-  handler: async (ctx, { userId, ...fields }) => {
-    const existing = await ctx.db
-      .query("routines")
-      .withIndex("by_user_name", (q) => q.eq("userId", userId).eq("name", fields.name))
-      .unique();
+  returns: v.id("routines"),
+  handler: async (ctx, { userId, replaces, ...fields }) => {
+    const named = (name: string) =>
+      ctx.db
+        .query("routines")
+        .withIndex("by_user_name", (q) => q.eq("userId", userId).eq("name", name))
+        .first();
+    const existing = await named(fields.name);
+    const old = replaces && replaces !== fields.name ? await named(replaces) : null;
+    // A rename keeps the routine itself, so cards shown before it show the new name.
+    if (old && !existing) {
+      await ctx.db.replace(old._id, { ...fields, userId });
+      return old._id;
+    }
+    if (old) await ctx.db.delete(old._id);
     if (existing) {
       await ctx.db.replace(existing._id, { ...fields, userId });
       return existing._id;
     }
     return await ctx.db.insert("routines", { ...fields, userId });
+  },
+});
+
+/** A routine edited by hand, from its card in the chat (web App.tsx, iOS RoutineCardView). */
+export const updateRoutine = mutation({
+  args: { routineId: v.id("routines"), name: v.string(), items: v.array(vRoutineItem) },
+  returns: v.null(),
+  handler: async (ctx, { routineId, name, items }) => {
+    const userId = await requireUserId(ctx);
+    const r = await ctx.db.get(routineId);
+    if (!r || r.userId !== userId) throw new ConvexError("That routine is gone.");
+    const trimmed = name.trim();
+    if (!trimmed) throw new ConvexError("Give it a name.");
+    if (!items.length) throw new ConvexError("Add at least one step.");
+    const clash = await ctx.db
+      .query("routines")
+      .withIndex("by_user_name", (q) => q.eq("userId", userId).eq("name", trimmed))
+      .first();
+    if (clash && clash._id !== routineId) throw new ConvexError(`You already have a routine called ${trimmed}.`);
+    await ctx.db.patch(routineId, { name: trimmed, items: items.map((i) => ({ ...i, exercise: i.exercise.trim() })).filter((i) => i.exercise) });
+    return null;
+  },
+});
+
+/** The routines a message shows, as they are now; null for one deleted since. */
+export async function routineCards(ctx: QueryCtx, ids: Id<"routines">[] | undefined, userId: Id<"users">) {
+  if (!ids?.length) return undefined;
+  return await Promise.all(
+    ids.map(async (id) => {
+      const r = await ctx.db.get(id);
+      return r && r.userId === userId ? { _id: r._id, name: r.name, items: r.items } : { _id: id, deleted: true as const };
+    }),
+  );
+}
+
+/** The coach's showRoutines tool: by name, or all of them. */
+export const toolFindRoutines = internalQuery({
+  args: { userId: v.id("users"), names: v.optional(v.array(v.string())) },
+  returns: v.array(v.object({ _id: v.id("routines"), name: v.string() })),
+  handler: async (ctx, { userId, names }) => {
+    const all = await routinesFor(ctx, userId);
+    if (!names?.length) return all.map((r) => ({ _id: r._id, name: r.name }));
+    const found = names.map((n) => {
+      const l = n.toLowerCase();
+      return all.find((r) => r.name.toLowerCase() === l) ?? all.find((r) => r.name.toLowerCase().includes(l));
+    });
+    return [...new Map(found.filter((r) => !!r).map((r) => [r!._id, { _id: r!._id, name: r!.name }])).values()];
   },
 });
 

@@ -1,3 +1,4 @@
+import ConvexMobile
 import SwiftUI
 
 /// The Coach tab. The server lays it out (convex/ui.ts, screen "coach"): what's running, then
@@ -160,6 +161,7 @@ struct CoachView: View {
             .foregroundStyle(.white)
         }
       }
+      ForEach(m.routineCards ?? []) { RoutineCardView(card: $0) }
       if xray, !mine {
         Button { xrayMessage = m } label: {
           Label("X-ray", systemImage: "eye").font(.caption2.bold())
@@ -419,5 +421,173 @@ struct HeartRateCard: View {
       .padding(.horizontal)
       .padding(.top, 6)
     }
+  }
+}
+
+
+// MARK: - Saved routines in the chat
+
+/// A saved routine under a coach reply (convex/library.ts, routineCards). Null fields: deleted.
+struct SavedRoutine: Decodable, Identifiable, Hashable {
+  let _id: String
+  let name: String?
+  let items: [RoutineItem]?
+  let deleted: Bool?
+  var id: String { _id }
+}
+
+/// Its steps, and Edit for its name and steps. It shows the routine as it is now, so an edit
+/// shows in every message with it, and the coach sees it in its state on the next turn.
+struct RoutineCardView: View {
+  let card: SavedRoutine
+  @State private var editing = false
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      if card.deleted == true {
+        Text("This routine was deleted.").foregroundStyle(.secondary)
+      } else {
+        HStack {
+          Text(card.name ?? "").font(.headline)
+          Spacer()
+          Button("Edit") { editing = true }.font(.subheadline.bold()).tint(.accent)
+        }
+        ForEach(Array((card.items ?? []).enumerated()), id: \.offset) { i, it in
+          HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("\(i + 1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 16, alignment: .trailing)
+            Text(it.exercise)
+            Spacer(minLength: 8)
+            Text(it.target).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+          }
+        }
+      }
+    }
+    .padding(14)
+    .frame(maxWidth: 360, alignment: .leading)
+    .background(Color.card, in: RoundedRectangle(cornerRadius: 16))
+    .sheet(isPresented: $editing) { RoutineEditor(card: card) }
+  }
+}
+
+private struct EditableStep: Identifiable {
+  let id = UUID()
+  var exercise: String
+  var sets: String
+  var reps: String
+  var seconds: String
+  var perSide: Bool
+  // Kept as they were: the editor doesn't show them.
+  var rest: [String: ConvexEncodable?]
+
+  init(_ it: RoutineItem) {
+    exercise = it.exercise
+    sets = it.sets.map { $0.clean } ?? ""
+    reps = it.reps.map { $0.clean } ?? ""
+    seconds = it.durationSec.map { $0.clean } ?? ""
+    perSide = it.perSide ?? false
+    var r: [String: ConvexEncodable?] = [:]
+    if let w = it.weight { r["weight"] = w }
+    if let u = it.weightUnit { r["weightUnit"] = u }
+    if let d = it.distance { r["distance"] = d }
+    if let u = it.distanceUnit { r["distanceUnit"] = u }
+    if let s = it.restSec { r["restSec"] = s }
+    if let n = it.notes { r["notes"] = n }
+    rest = r
+  }
+
+  init() {
+    exercise = ""; sets = ""; reps = ""; seconds = ""; perSide = false; rest = [:]
+  }
+
+  /// For library:updateRoutine. Blank numbers are left out (Convex takes no nulls there).
+  var encoded: [String: ConvexEncodable?] {
+    var d = rest
+    d["exercise"] = exercise.trimmingCharacters(in: .whitespaces)
+    if let n = Double(sets), n > 0 { d["sets"] = n }
+    if let n = Double(reps), n > 0 { d["reps"] = n }
+    if let n = Double(seconds), n > 0 { d["durationSec"] = n }
+    if perSide { d["perSide"] = true }
+    return d
+  }
+}
+
+private struct RoutineEditor: View {
+  let card: SavedRoutine
+  @Environment(\.dismiss) private var dismiss
+  @State private var name: String
+  @State private var steps: [EditableStep]
+  @State private var error: String?
+  @State private var busy = false
+  @State private var confirmDelete = false
+
+  init(card: SavedRoutine) {
+    self.card = card
+    _name = State(initialValue: card.name ?? "")
+    _steps = State(initialValue: (card.items ?? []).map(EditableStep.init))
+  }
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section("Name") { TextField("Name", text: $name) }
+        Section("Steps") {
+          ForEach($steps) { $s in
+            VStack(alignment: .leading, spacing: 8) {
+              TextField("Exercise", text: $s.exercise).font(.body.bold())
+              HStack(spacing: 12) {
+                number("sets", $s.sets)
+                number("reps", $s.reps)
+                number("secs", $s.seconds)
+                Toggle("per side", isOn: $s.perSide).toggleStyle(.button).font(.caption)
+              }
+            }
+            .padding(.vertical, 4)
+          }
+          .onMove { steps.move(fromOffsets: $0, toOffset: $1) }
+          .onDelete { steps.remove(atOffsets: $0) }
+          Button { steps.append(EditableStep()) } label: { Label("Add a step", systemImage: "plus") }
+        }
+        if let error { Section { Text(error).foregroundStyle(.red) } }
+        Section {
+          Button("Delete routine", role: .destructive) { confirmDelete = true }
+        }
+      }
+      .navigationTitle("Edit routine")
+      .navigationBarTitleDisplayMode(.inline)
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+        ToolbarItem(placement: .confirmationAction) {
+          Button(busy ? "Saving…" : "Save") { Task { await save() } }.disabled(busy)
+        }
+        ToolbarItem(placement: .bottomBar) { EditButton() }
+      }
+      .confirmationDialog("Delete \(card.name ?? "this routine")?", isPresented: $confirmDelete, titleVisibility: .visible) {
+        Button("Delete", role: .destructive) { Task { await delete() } }
+      }
+    }
+  }
+
+  private func number(_ label: String, _ value: Binding<String>) -> some View {
+    HStack(spacing: 4) {
+      TextField("–", text: value).keyboardType(.numberPad).frame(width: 40).multilineTextAlignment(.trailing)
+      Text(label).font(.caption).foregroundStyle(.secondary)
+    }
+  }
+
+  private func save() async {
+    busy = true
+    defer { busy = false }
+    let items: [ConvexEncodable?] = steps.filter { !$0.exercise.trimmingCharacters(in: .whitespaces).isEmpty }.map { $0.encoded }
+    do {
+      try await Backend.client.run("library:updateRoutine", with: ["routineId": card._id, "name": name, "items": items])
+      dismiss()
+    } catch { self.error = AuthModel.describe(error) }
+  }
+
+  private func delete() async {
+    do {
+      try await Backend.client.run("library:deleteRoutine", with: ["routineId": card._id])
+      dismiss()
+    } catch { self.error = AuthModel.describe(error) }
   }
 }

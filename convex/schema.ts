@@ -96,6 +96,8 @@ export default defineSchema({
     replied: v.boolean(),
     // A link a tool made this turn, shown with the reply (convex/gifts.ts).
     share: v.optional(vShare),
+    // Routines a tool saved or showed this turn, shown with the reply as cards to edit.
+    routines: v.optional(v.array(v.id("routines"))),
     // Something was said while the turn ran; the next model call must see it.
     injected: v.optional(v.boolean()),
     // Agent thread messages said during the turn that belong to it.
@@ -507,6 +509,9 @@ export default defineSchema({
     shows: v.optional(v.array(v.string())),
     // A link the reply made for the user to send (convex/gifts.ts): a button opens the share sheet.
     share: v.optional(vShare),
+    // Routines shown under the reply as cards the user can read and edit (library.ts). The card
+    // shows the routine as it is now, so an edit anywhere shows everywhere.
+    routines: v.optional(v.array(v.id("routines"))),
     // A coach reply points at the user message it answers; the app waits for it.
     replyTo: v.optional(v.id("messages")),
     audioUrl: v.optional(v.string()),

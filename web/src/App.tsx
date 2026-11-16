@@ -16,6 +16,7 @@ import {
 import { keepClockSynced, serverToPerf } from "./clock";
 import { canListen, useListener } from "./listen";
 import { Landing } from "./Landing";
+import { RoutineCard as SavedRoutineCard } from "./RoutineCard";
 import { fmtMs, Xray } from "./Xray";
 
 // The camera form check, loaded only when the camera goes on (onnxruntime and the model are big).
@@ -27,7 +28,7 @@ export function App() {
   return isAuthenticated ? <Coach /> : <Landing />;
 }
 
-type Msg = Doc<"messages">;
+type Msg = FunctionReturnType<typeof api.training.recentMessages>[number];
 type TimerEvent = {
   _id: Id<"timerEvents">;
   timerId: Id<"timers">;
@@ -479,6 +480,7 @@ function Message({
       {m.shows?.map((name) => (
         <ExercisePicture key={name} name={name} />
       ))}
+      {"routineCards" in m && m.routineCards?.map((c) => <SavedRoutineCard key={c._id} card={c} />)}
       {xray && m.actions?.length ? (
         <div className="actions">{m.actions.join(" · ")}</div>
       ) : null}
