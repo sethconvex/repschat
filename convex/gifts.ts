@@ -12,7 +12,7 @@ import { createThread } from "@convex-dev/agent";
 import { ConvexError, v } from "convex/values";
 import { components, internal } from "./_generated/api";
 import type { Doc } from "./_generated/dataModel";
-import { internalAction, internalMutation, mutation, query, type QueryCtx } from "./_generated/server";
+import { internalAction, internalMutation, internalQuery, mutation, query, type QueryCtx } from "./_generated/server";
 import { postAppLine } from "./appLines";
 import { speakText } from "./coach";
 
@@ -88,6 +88,34 @@ function welcome(g: Pick<Doc<"gifts">, "toName" | "fromName" | "called">, hour?:
   return `${greeting(g, hour)} Tell me "let's go" when you're ready.`;
 }
 
+function stepText(it: Doc<"gifts">["routine"]["items"][number]) {
+  const amount = it.durationSec
+    ? `${it.durationSec >= 60 && it.durationSec % 60 === 0 ? `${it.durationSec / 60} min` : `${it.durationSec} s`}${it.perSide ? " per side" : ""}`
+    : it.reps
+      ? `${it.reps} reps${it.perSide ? " per side" : ""}`
+      : "";
+  const sets = it.sets && it.sets > 1 ? `${it.sets} × ` : "";
+  return `${it.exercise}${amount ? ` · ${sets}${amount}` : ""}`;
+}
+
+/**
+ * The link preview (iMessage, WhatsApp, Slack) for /gift/<token> (http.ts). Their crawlers
+ * don't run the page's script, so the names go in the page's meta tags from the server.
+ */
+export const card = internalQuery({
+  args: { token: v.string() },
+  returns: v.union(v.null(), v.object({ title: v.string(), description: v.string() })),
+  handler: async (ctx, { token }) => {
+    const g = await findGift(ctx, token);
+    if (!g) return null;
+    const what = g.called.toLowerCase();
+    const title = g.toName ? `${g.toName}, ${g.fromName} made you a ${what}` : `${g.fromName} made you a ${what}`;
+    const names = [...new Set(g.routine.items.map((it) => it.exercise))];
+    const list = names.length > 4 ? `${names.slice(0, 4).join(", ")} and ${names.length - 4} more` : names.join(", ");
+    return { title, description: `${list}. Your coach talks you through it out loud. No signup.` };
+  },
+});
+
 /** What the friend's page shows before they start. Null for a wrong or expired link. */
 export const preview = query({
   args: { token: v.string(), hour: v.optional(v.number()) },
@@ -107,15 +135,7 @@ export const preview = query({
       greeting: greeting(g, hour),
       toName: g.toName ?? null,
       fromName: g.fromName,
-      steps: g.routine.items.map((it) => {
-        const amount = it.durationSec
-          ? `${it.durationSec >= 60 && it.durationSec % 60 === 0 ? `${it.durationSec / 60} min` : `${it.durationSec} s`}${it.perSide ? " per side" : ""}`
-          : it.reps
-            ? `${it.reps} reps${it.perSide ? " per side" : ""}`
-            : "";
-        const sets = it.sets && it.sets > 1 ? `${it.sets} × ` : "";
-        return `${it.exercise}${amount ? ` · ${sets}${amount}` : ""}`;
-      }),
+      steps: g.routine.items.map(stepText),
     };
   },
 });
