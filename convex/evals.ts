@@ -11,7 +11,8 @@ import { generateText } from "ai";
 import { convexGateway } from "@convex-dev/ai-sdk-provider";
 import { v } from "convex/values";
 import { components, internal } from "./_generated/api";
-import { internalAction, internalQuery } from "./_generated/server";
+import type { Doc } from "./_generated/dataModel";
+import { internalAction, internalMutation, internalQuery } from "./_generated/server";
 import { Evaluator } from "./agentReviewClient";
 import { replayTools } from "./agent";
 import { INSTRUCTIONS } from "./coachPrompt";
@@ -31,42 +32,79 @@ const QUESTIONS = {
   rightAction:
     "The answer is a voice workout coach's reply to the last user message, given the conversation and the app state in that message. Did it take the right action: the right tool with the right values (exercise, reps, weight, duration), or no tool when none was needed, or a short question when the request was truly unclear?",
   truthful: "Is everything the answer says true according to the conversation and the app state? Claims about past sets, records or totals must match the state.",
+  expected:
+    "If the case gives an expectation, does the answer meet it? If there is no expectation, answer yes.",
   speakable:
     "If the answer only calls lookup tools (findExercises, getHistory and the like) and says nothing, it is a first step and its words come after the lookup: answer yes. Otherwise: the answer is spoken aloud mid-workout. Is it short and plain enough for that: one to three short sentences, or a little longer only when the user asked for a plan or an explanation?",
 } as const;
 
-type Case = { id: string; at: number; system: string; messages: Array<{ role: "user" | "assistant"; content: string }> };
+type Case = { id: string; at: number; system: string; messages: Array<{ role: "user" | "assistant"; content: string }>; expect?: string };
 
-/** The newest first requests the X-ray kept in full, oldest first. */
+/** A model trace's first request as a case, or null if it isn't one. */
+function caseOf(t: Doc<"traces">): Case | null {
+  if (t.kind !== "model") return null;
+  let d: any;
+  try {
+    d = JSON.parse(t.detail);
+  } catch {
+    return null;
+  }
+  if (d.step !== 0 || d.reused || !d.request?.messages?.length) return null;
+  const messages = (d.request.messages as Array<{ role: string; text: string }>)
+    .filter((m) => (m.role === "user" || m.role === "assistant") && m.text.trim())
+    .map((m) => ({ role: m.role as "user" | "assistant", content: m.text }));
+  if (messages.at(-1)?.role !== "user") return null;
+  return { id: t._id, at: t.at, system: d.request.system, messages };
+}
+
+/** The pinned cases (pin), then the newest first requests the X-ray kept in full, oldest first. */
 export const cases = internalQuery({
   args: { n: v.number() },
   returns: v.array(v.any()),
   handler: async (ctx, { n }): Promise<Case[]> => {
+    const pinned: Case[] = [];
+    for (const p of await ctx.db.query("evalPins").collect()) {
+      const t = await ctx.db.get(p.traceId);
+      const c = t && caseOf(t);
+      if (!c) continue;
+      const fix = (s: string) => (p.replace ?? []).reduce((acc, r) => acc.split(r.from).join(r.to), s);
+      pinned.push({ ...c, messages: c.messages.map((m) => ({ ...m, content: fix(m.content) })), expect: p.expect });
+    }
     const out: Case[] = [];
     let scanned = 0;
     for await (const t of ctx.db.query("traces").order("desc")) {
       if (out.length >= n || ++scanned > 20_000) break;
-      if (t.kind !== "model") continue;
-      let d: any;
-      try {
-        d = JSON.parse(t.detail);
-      } catch {
-        continue;
-      }
-      if (d.step !== 0 || d.reused || !d.request?.messages?.length) continue;
-      const messages = (d.request.messages as Array<{ role: string; text: string }>)
-        .filter((m) => (m.role === "user" || m.role === "assistant") && m.text.trim())
-        .map((m) => ({ role: m.role as "user" | "assistant", content: m.text }));
-      if (messages.at(-1)?.role !== "user") continue;
-      out.push({ id: t._id, at: t.at, system: d.request.system, messages });
+      const c = caseOf(t);
+      if (c && !pinned.some((p) => p.id === c.id)) out.push(c);
     }
-    return out.reverse();
+    return [...pinned, ...out.reverse()];
+  },
+});
+
+/**
+ * Keep a turn as a regression case: every run replays it and checks `expect`. `replace` turns
+ * text in the old request into how today's app state writes it.
+ *   npx convex run evals:pin '{"traceId":"...","expect":"...","replace":[{"from":"(60m)","to":"(1 hr)"}]}'
+ */
+export const pin = internalMutation({
+  args: { traceId: v.id("traces"), expect: v.string(), replace: v.optional(v.array(v.object({ from: v.string(), to: v.string() }))) },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const t = await ctx.db.get(a.traceId);
+    if (!t || !caseOf(t)) throw new Error("not a model trace with a first request");
+    const old = await ctx.db.query("evalPins").withIndex("by_trace", (q) => q.eq("traceId", a.traceId)).first();
+    if (old) await ctx.db.patch(old._id, { ...a, at: Date.now() });
+    else await ctx.db.insert("evalPins", { ...a, at: Date.now() });
+    return null;
   },
 });
 
 /** What a judge sees: the last stretch of the conversation (the last message holds the state). */
 function stateOf(c: Case) {
-  return { conversation: c.messages.slice(-9).map((m) => `${m.role === "user" ? "user" : "coach"}: ${m.content.slice(0, 6000)}`) };
+  return {
+    conversation: c.messages.slice(-9).map((m) => `${m.role === "user" ? "user" : "coach"}: ${m.content.slice(0, 6000)}`),
+    ...(c.expect ? { expectation: c.expect } : {}),
+  };
 }
 
 // The prompt the coach sends today, so a run measures today's setup on past situations.
@@ -98,7 +136,7 @@ async function answer(model: string, c: Case) {
     messages: c.messages,
     tools: replayTools as any,
     maxOutputTokens: 1024,
-    providerOptions: { anthropic: { effort: "low", ...(model.includes("haiku") ? { thinking: { type: "disabled" } } : {}) } },
+    providerOptions: { anthropic: { effort: "low", ...(model.includes("haiku") || (model.includes("sonnet-5.5") && process.env.COACH_STRONG_THINKING !== "on") ? { thinking: { type: "disabled" } } : {}) } },
   });
   const calls = r.toolCalls.map((t: any) => `→ ${t.toolName}(${JSON.stringify(t.input)})`);
   return { output: [r.text.trim() ? `says: "${r.text.trim()}"` : "says nothing", ...calls].join("\n"), ms: Date.now() - t0 };

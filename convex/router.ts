@@ -9,6 +9,7 @@
 
 import { experimental_decide as decide, type LanguageModelMiddleware } from "ai";
 import { convexGateway } from "@convex-dev/ai-sdk-provider";
+import { INTERJECTIONS } from "./voices";
 
 export const STRONG_MODEL = process.env.COACH_STRONG_MODEL;
 const JEV = process.env.COACH_JEV_MODEL ?? "typesafe/jev-1.13";
@@ -148,11 +149,29 @@ export const SETUPS: Record<string, Setup> = {
       },
     },
   },
+  // The fast model's real misses (2026-11-16 eval) were turns that only make sense with the
+  // conversation: garbled or cut-off speech, a follow-up or correction, a long request. Those are
+  // hard; the fast model keeps only requests that stand on their own.
+  context: {
+    withState: true,
+    questions: {
+      reason: {
+        type: "boolean",
+        instructions:
+          "A voice workout coach answers what the user just said. A fast model handles clear requests that stand on their own. Does answering well need careful reading of the conversation, or careful reasoning?",
+        criteria: {
+          true: "Garbled, mis-heard or cut-off speech; a follow-up, correction or complaint about the coach's last answer; a request for something long (a story, a plan, an explanation); a question about what the app can do or what a picture shows; planning or changing a workout; an injury, pain or history; comparing data over time; a set that doesn't fit the session; judging a live reading; several changes at once.",
+          false: "A clear, complete request that makes sense on its own: logging a set that fits the session, starting, extending or stopping a timer, what's next on a running routine, a greeting or thanks.",
+        },
+      },
+    },
+  },
 };
 
-export const SETUP = process.env.COACH_JEV_SETUP ?? "reason";
+export const SETUP = process.env.COACH_JEV_SETUP ?? "context";
 // Jev's probability that the turn needs the strong model, at or above which it answers. Chosen on
-// half the eval cases (evals:routedScore) to send about a quarter of turns to the strong model.
+// half the eval cases (evals:routedScore). With "context" (2026-11-16, 80 turns) it sends about
+// half to the strong model and gets 73 right actions, against 62 for Haiku and 71 for Sonnet alone.
 export const THRESHOLD = Number(process.env.COACH_JEV_THRESHOLD ?? 0.65);
 
 export type Verdict = { p: number; answers: Record<string, number>; ms: number };
@@ -172,6 +191,53 @@ export async function askJev(turns: Turn[], opts: { setup?: string; abortSignal?
   return { p: Math.max(...Object.values(answers)), answers, ms: Date.now() - t0 };
 }
 
+/**
+ * Whether the user has finished what they're saying, from the words heard before a short pause
+ * and the last few lines (agent.ts, heardAll). The app answers at once when Jev is sure they
+ * have, and waits longer when Jev is sure they haven't.
+ */
+/**
+ * What the phone says the instant the user stops talking, while the reply is made: one for each
+ * kind of thing they said (Jev's questions below), each a cue clip in the coach's voice
+ * (voices.ts, CUES). None for something answered in a word, where the reply comes fast anyway.
+ */
+export async function askFinished(recent: string[], said: string): Promise<{ p: number; ms: number; sound: string | null; answers: Record<string, number> }> {
+  const t0 = Date.now();
+  // A fresh order every call, so where a line sits in the list doesn't decide how often it's said.
+  const lines = Object.keys(INTERJECTIONS).sort(() => Math.random() - 0.5);
+  const r = await decide({
+    model: convexGateway.evaluationModel(JEV),
+    state: { recent: recent.slice(-6), userJustSaid: said },
+    questions: {
+      quick: {
+        type: "boolean",
+        instructions: "Can the coach answer this in a word or two: a greeting, a thanks, a yes or no to what it just asked?",
+      },
+      sound: {
+        type: "choice",
+        instructions:
+          "The coach says one short line the instant the user stops talking, before its real reply, so they know they were heard. Which fits what they just said best? Pick one that sounds natural after their words, and doesn't promise or judge anything the reply might not do.",
+        criteria: Object.fromEntries(lines.map((l) => [l, INTERJECTIONS[l]])),
+      },
+      finished: {
+        type: "boolean",
+        instructions:
+          "The user is talking to a voice workout coach, often mid-workout, and has just paused. Speech recognition gives their words so far. Have they finished what they mean to say, so the coach should answer now?",
+        criteria: {
+          true: "A complete request, question, answer or remark, including a short one that answers what the coach just asked.",
+          false: "Words that stop partway: a sentence that breaks off, a request still missing what it's about, or a list that's still going.",
+        },
+      },
+    },
+    maxRetries: 0,
+  });
+  const quick = r.answers.quick.probability;
+  const pick = r.answers.sound.choice;
+  // Nothing when a one-word answer is plainly coming: the reply itself comes fast.
+  const sound = quick >= 0.6 || !(pick in INTERJECTIONS) ? null : pick;
+  return { p: r.answers.finished.probability, ms: Date.now() - t0, sound, answers: { quick, [`sound: ${pick}`]: r.answers.sound.probabilities?.[pick] ?? 1 } };
+}
+
 export type Route = {
   fast: string;
   strong: string;
@@ -185,11 +251,18 @@ export type Route = {
   raced?: boolean;
 };
 
-/** Strong models may not accept the fast one's options (Sonnet can't turn thinking off). */
+/**
+ * The strong model's thinking. Sonnet 5.5 can't disable thinking; @ai-sdk/anthropic sends
+ * "disabled" as `between_tools`, which skips thinking before the first response (no thinking
+ * before words, and no tool call without words). COACH_STRONG_THINKING=on lets it think first.
+ */
+export const STRONG_THINKING_OFF = process.env.COACH_STRONG_THINKING !== "on";
+export const STRONG_THINKING = STRONG_THINKING_OFF ? { thinking: { type: "disabled" as const } } : {};
+
 function forStrong(params: any) {
   const anthropic = { ...(params.providerOptions?.anthropic ?? {}) };
   delete anthropic.thinking;
-  return { ...params, providerOptions: { ...params.providerOptions, anthropic } };
+  return { ...params, providerOptions: { ...params.providerOptions, anthropic: { ...anthropic, ...STRONG_THINKING } } };
 }
 
 export function routed(route: Route): LanguageModelMiddleware {
