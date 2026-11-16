@@ -152,6 +152,14 @@ struct CoachView: View {
         .padding(.vertical, 10)
         .background(mine ? Color.accent.opacity(0.85) : Color.card, in: RoundedRectangle(cornerRadius: 18))
       ForEach(m.shows ?? [], id: \.self) { ExercisePicture(name: $0) }
+      if let s = m.share, let url = URL(string: s.url) {
+        ShareLink(item: url) {
+          Label(s.label, systemImage: "square.and.arrow.up").font(.subheadline.bold())
+            .padding(.horizontal, 14).padding(.vertical, 9)
+            .background(Color.accent, in: Capsule())
+            .foregroundStyle(.white)
+        }
+      }
       if xray, !mine {
         Button { xrayMessage = m } label: {
           Label("X-ray", systemImage: "eye").font(.caption2.bold())

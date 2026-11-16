@@ -8,6 +8,8 @@ import { awayTables } from "./awaySchema";
 export const vMeasure = v.union(v.literal("reps"), v.literal("time"), v.literal("distance"));
 
 /** One prescribed exercise in a routine. */
+export const vShare = v.object({ url: v.string(), label: v.string() });
+
 export const vRoutineItem = v.object({
   exercise: v.string(),
   sets: v.optional(v.number()),
@@ -92,6 +94,8 @@ export default defineSchema({
     replyTo: v.id("messages"),
     status: v.union(v.literal("running"), v.literal("done"), v.literal("failed")),
     replied: v.boolean(),
+    // A link a tool made this turn, shown with the reply (convex/gifts.ts).
+    share: v.optional(vShare),
     // Something was said while the turn ran; the next model call must see it.
     injected: v.optional(v.boolean()),
     // Agent thread messages said during the turn that belong to it.
@@ -407,6 +411,19 @@ export default defineSchema({
 
   // Short form reminders said mid-hold ("Keep your hips level."), per exercise and shared by
   // every user: the library's cues, or written once by a model for an exercise it doesn't have.
+  // A routine made for a friend, opened from a link (convex/gifts.ts). Only the token's hash is kept.
+  gifts: defineTable({
+    fromUserId: v.id("users"),
+    fromName: v.string(),
+    // The friend's first name, if the user said it; the greeting leaves it out otherwise.
+    toName: v.optional(v.string()),
+    // What the greeting calls it: "this little morning movement".
+    called: v.string(),
+    routine: v.object({ name: v.string(), focus: v.optional(v.string()), items: v.array(vRoutineItem) }),
+    tokenHash: v.string(),
+    expiresAt: v.number(),
+    opens: v.number(),
+  }).index("by_token", ["tokenHash"]),
   // The latency suite's runs (convex/latency.ts): per turn, how long until the first words.
   latencyRuns: defineTable({ at: v.number(), label: v.string(), settings: v.any(), summary: v.any(), turns: v.any() }),
   formCues: defineTable({ key: v.string(), cues: v.array(v.string()) }).index("by_key", ["key"]),
@@ -485,6 +502,8 @@ export default defineSchema({
     actions: v.optional(v.array(v.string())),
     // Exercises whose pictures appear with this reply (the coach looked them up with howTo).
     shows: v.optional(v.array(v.string())),
+    // A link the reply made for the user to send (convex/gifts.ts): a button opens the share sheet.
+    share: v.optional(vShare),
     // A coach reply points at the user message it answers; the app waits for it.
     replyTo: v.optional(v.id("messages")),
     audioUrl: v.optional(v.string()),

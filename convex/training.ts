@@ -659,9 +659,10 @@ export const saveReply = internalMutation({
         streaming: false,
         actions: fields.actions,
         ...(fields.shows ? { shows: fields.shows } : {}),
+        ...(t.share ? { share: t.share } : {}),
       });
     } else {
-      await ctx.db.insert("messages", { userId: t.userId, role: "coach", replyTo: t.replyTo, ...fields, at: Date.now() });
+      await ctx.db.insert("messages", { userId: t.userId, role: "coach", replyTo: t.replyTo, ...fields, ...(t.share ? { share: t.share } : {}), at: Date.now() });
     }
     await ctx.db.patch(turnId, { replied: true, ...(fromCase ? { saidCase: { when: fromCase, text: fields.text } } : {}) });
     // The model's thread gets the case that was said, as its own words, so it knows what was heard.

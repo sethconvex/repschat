@@ -30,6 +30,7 @@ import type * as domains from "../domains.js";
 import type * as email from "../email.js";
 import type * as evals from "../evals.js";
 import type * as fast from "../fast.js";
+import type * as gifts from "../gifts.js";
 import type * as goals from "../goals.js";
 import type * as health from "../health.js";
 import type * as hear from "../hear.js";
@@ -96,6 +97,7 @@ declare const fullApi: ApiFromModules<{
   email: typeof email;
   evals: typeof evals;
   fast: typeof fast;
+  gifts: typeof gifts;
   goals: typeof goals;
   health: typeof health;
   hear: typeof hear;

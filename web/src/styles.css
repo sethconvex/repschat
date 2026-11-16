@@ -289,3 +289,11 @@ button.xl:hover:not(:disabled) { transform: translateY(-2px); box-shadow: 0 18px
 .landing nav .navlink { text-decoration: none; color: var(--muted); display: inline-flex; align-items: center; padding: 8px 12px; border-radius: 10px; font-size: 14px; }
 .landing nav .navlink:hover { color: var(--fg); background: #ffffff0a; }
 @media (max-width: 520px) { .landing nav .navlink { display: none; } }
+
+/* A routine from a friend (Gift.tsx). */
+.gift { min-height: 100dvh; display: grid; place-items: center; padding: 24px 16px; box-sizing: border-box; }
+.gift-card { max-width: 440px; width: 100%; display: grid; gap: 18px; text-align: center; }
+.gift-card h1 { font-size: 28px; line-height: 1.25; margin: 0; font-weight: 650; }
+.gift-steps { text-align: left; margin: 0; padding: 14px 16px 14px 36px; background: var(--card); border: 1px solid var(--line); border-radius: 16px; display: grid; gap: 8px; }
+.gift-card .muted { color: var(--muted); margin: 0; }
+.gift-card .fine { color: var(--muted); font-size: 13px; margin: 0; }

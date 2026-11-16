@@ -180,6 +180,12 @@ struct ChatMessage: Decodable, Identifiable, Hashable {
   let opener: Bool?
   /// Exercises the reply explains; their pictures show under it.
   let shows: [String]?
+  /// A link the reply made for the user to send (convex/gifts.ts): a routine for a friend.
+  let share: Share?
+  struct Share: Decodable, Hashable {
+    let url: String
+    let label: String
+  }
   /// A streamed reply: its sentences as they're written, each played once `ready`
   /// (convex/turnSpeech.ts). `streaming` until the turn is done.
   let parts: [Part]?

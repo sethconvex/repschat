@@ -226,6 +226,17 @@ const writeTools = {
     }),
     outputSchema: done,
   }),
+  shareRoutine: createTool({
+    description:
+      "Make a link to one of their saved routines for a friend to do, when they want to send or share it. Save the routine first. The friend opens the link, sees who it's from, and their coach greets them by name and runs it. A button to send it appears under your reply.",
+    inputSchema: z.object({
+      routineName: z.string(),
+      friendName: z.string().optional().describe("The friend's first name, only if they said it. Leave it out otherwise; the greeting then has no name."),
+      fromName: z.string().describe("The user's own first name, from what they've told you; ask if you don't know it."),
+      called: z.string().optional().describe("What the greeting calls it: \"morning movement\" in \"made this little morning movement for you\". Default: the routine's name."),
+    }),
+    outputSchema: done,
+  }),
   runRoutine: createTool({
     description:
       "Run a saved routine start to finish. The app announces each step, runs its countdown (switching sides), logs it, and moves on by itself. Steps with no time wait for the user to say done.",
