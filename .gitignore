@@ -8,3 +8,4 @@ DerivedData
 ios/build-*
 .latency/
 web/public/models/*.onnx
+!web/public/models/rtmpose-m-body7-fp16.onnx

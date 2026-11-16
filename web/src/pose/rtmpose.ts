@@ -1,7 +1,7 @@
 // RTMPose-m (OpenMMLab mmpose, Apache-2.0), body7 weights, 256x192 input, in the browser with
 // onnxruntime-web: the same model and the same box tracking as ios/Coach/RTMPose.swift, so the
 // browser finds the same joints the iPhone does. The model file is served from
-// /models/rtmpose-m-body7.onnx (scripts/pose-model/get.sh puts it there).
+// /models/rtmpose-m-body7-fp16.onnx (half precision, kept in git; scripts/pose-model/get.sh).
 //
 // The model takes RGB normalized by ImageNet's mean and std. Unlike the iPhone's Core ML copy,
 // the ONNX doesn't do that itself: mmdeploy's pipeline.json does it before the model, so it's
@@ -16,7 +16,7 @@
 
 import type * as Ort from "onnxruntime-web";
 
-export const MODEL_URL = "/models/rtmpose-m-body7.onnx";
+export const MODEL_URL = "/models/rtmpose-m-body7-fp16.onnx";
 const IN_W = 192;
 const IN_H = 256;
 /** SimCC scores aren't probabilities (they run a little over 1); 0.3 is rtmlib's cutoff. */
