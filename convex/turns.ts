@@ -13,6 +13,7 @@
 
 import { LIMIT_AGAIN, LIMIT_REPLY, VOICES } from "./voices";
 import { listMessages, pendingToolCalls, saveMessages, saveToolResult, type MessageDoc, type PendingToolCall } from "@convex-dev/agent";
+import { coachContextFor } from "./training";
 import { cleanup, vWorkflowId, WorkflowManager } from "@convex-dev/workflow";
 import { vResultValidator } from "@convex-dev/workpool";
 import { v } from "convex/values";
@@ -173,6 +174,14 @@ export const beginGeneration = internalMutation({
       startedAt: v.number(),
       // Words this turn's earlier model calls wrote that were never said aloud.
       unsaid: v.array(v.string()),
+      // A model set for this user (test accounts), else the default.
+      model: v.optional(v.object({ id: v.string(), thinkingOff: v.boolean() })),
+      // Say the reply a sentence at a time as it's written.
+      streams: v.boolean(),
+      // The state for the first model call, read here to save a round trip (training.coachContextFor).
+      context: v.any(),
+      // How many thread messages the model sees (historySize).
+      history: v.number(),
     }),
   ),
   handler: async (ctx, { turnId }) => {
@@ -189,10 +198,54 @@ export const beginGeneration = internalMutation({
     const spoken = await spokenSince(ctx, t.threadId, t.promptMessageId);
     // Nothing a turn writes is heard until it posts its reply, so before that, every earlier
     // word of this turn went unsaid (a write failed, or something was said meanwhile).
-    const unsaid = t.replied ? [] : mine.filter(saysSomething).map((m) => (m.text ?? "").trim()).filter(Boolean);
-    return { userId: t.userId, threadId: t.threadId, promptMessageId: anchorOf(t), generation, markedAt, spoken, startedAt: t._creationTime, unsaid };
+    // Streamed sentences were heard as they were written (convex/turnSpeech.ts).
+    const norm = (x: string) => x.replace(/\s+/g, " ").trim();
+    const heard = norm((t.streamed ?? []).join(" "));
+    const unsaid = t.replied ? [] : mine.filter(saysSomething).map((m) => norm(m.text ?? "")).filter((x) => x && !heard.includes(x));
+    const user = await ctx.db.get(t.userId);
+    const model = user?.coachModel ? { id: user.coachModel, thinkingOff: user.coachThinkingOff ?? false } : undefined;
+    return { userId: t.userId, threadId: t.threadId, promptMessageId: anchorOf(t), generation, markedAt, spoken, startedAt: t._creationTime, unsaid, model, streams: !!t.streams, context: await coachContextFor(ctx, t.userId, t._creationTime), history: await historySize(ctx, t.threadId, anchorOf(t)) };
   },
 });
+
+/** The history window up to the thread's latest message (agent.ts, keepWarm). */
+export const historyNow = internalMutation({
+  args: { threadId: v.string() },
+  returns: v.number(),
+  handler: async (ctx, { threadId }) => {
+    const { page } = await ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+      threadId,
+      excludeToolMessages: false,
+      paginationOpts: { numItems: 1, cursor: null },
+      order: "desc",
+      statuses: ["success"],
+    });
+    return page.length ? await historySize(ctx, threadId, page[0]._id) : HISTORY_MAX_MESSAGES;
+  },
+});
+
+// The history the model sees starts at a fixed exchange and moves forward HISTORY_STEP exchanges
+// at a time, keeping at least HISTORY_MIN. A window that slid one message per turn would change
+// the start of every request, and Anthropic's prompt cache only reuses an unchanged start: the
+// whole history would be sent uncached on every call (agent.ts, cachedHistory).
+const HISTORY_MIN = 12;
+const HISTORY_STEP = 8;
+const HISTORY_MAX_MESSAGES = 120;
+
+/** How many of the thread's latest messages, up to and including the prompt's exchange, make that window. */
+async function historySize(ctx: MutationCtx, threadId: string, promptMessageId: string): Promise<number> {
+  const { page } = await ctx.runQuery(components.agent.messages.listMessagesByThreadId, {
+    threadId,
+    excludeToolMessages: false,
+    paginationOpts: { numItems: HISTORY_MAX_MESSAGES, cursor: null },
+    upToAndIncludingMessageId: promptMessageId as any,
+    order: "desc",
+    statuses: ["success"],
+  });
+  if (!page.length) return HISTORY_MAX_MESSAGES;
+  const from = Math.max(0, Math.floor((page[0].order - HISTORY_MIN) / HISTORY_STEP) * HISTORY_STEP);
+  return page.filter((m) => m.order >= from).length;
+}
 
 /** What each write tool does. Each returns a sentence for the model (and the transcript). */
 const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) => Promise<string>> = {
@@ -224,7 +277,7 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
   extendTimer: (ctx, t, i) => ctx.runMutation(internal.training.toolExtendTimer, { userId: t.userId, seconds: i.seconds }),
   cancelTimers: (ctx, t) => ctx.runMutation(internal.training.toolCancelTimers, { userId: t.userId }),
   logSet: (ctx, t, i) => ctx.runMutation(internal.training.toolLogSet, { userId: t.userId, ...i }),
-  editSet: (ctx, t, i) => ctx.runMutation(internal.training.toolEditSet, { userId: t.userId, ...i }),
+  editSet: (ctx, t, { change, ...which }) => ctx.runMutation(internal.training.toolEditSet, { userId: t.userId, ...which, ...change }),
   repeatLastSet: (ctx, t, i) => ctx.runMutation(internal.training.toolRepeatLastSet, { userId: t.userId, ...i }),
   removeSet: (ctx, t, i) => ctx.runMutation(internal.training.toolRemoveSet, { userId: t.userId, ...i }),
   startWorkout: (ctx, t, i) => ctx.runMutation(internal.training.toolStartWorkout, { userId: t.userId, ...i }),
@@ -433,6 +486,18 @@ export const delivered = internalQuery({
 });
 
 /** The turn's current reply target, for speech. */
+/** The turn a user's own message started (agent.start), if it's theirs and still running. */
+export const turnOfMessage = internalQuery({
+  args: { messageId: v.id("messages"), userId: v.id("users") },
+  returns: v.union(v.null(), v.id("turns")),
+  handler: async (ctx, { messageId, userId }) => {
+    const m = await ctx.db.get(messageId);
+    if (!m || m.userId !== userId || !m.turnId) return null;
+    const t = await ctx.db.get(m.turnId);
+    return t?.status === "running" ? t._id : null;
+  },
+});
+
 export const forDelivery = internalQuery({
   args: { turnId: v.id("turns") },
   returns: v.object({
@@ -442,10 +507,11 @@ export const forDelivery = internalQuery({
     replyTo: v.id("messages"),
     replied: v.boolean(),
     joinedIds: v.array(v.string()),
+    streamed: v.boolean(),
   }),
   handler: async (ctx, { turnId }) => {
     const t = await turnOf(ctx, turnId);
-    return { userId: t.userId, threadId: t.threadId, promptMessageId: t.promptMessageId, replyTo: t.replyTo, replied: t.replied, joinedIds: t.joinedIds ?? [] };
+    return { userId: t.userId, threadId: t.threadId, promptMessageId: t.promptMessageId, replyTo: t.replyTo, replied: t.replied, joinedIds: t.joinedIds ?? [], streamed: !!t.streamMessageId };
   },
 });
 
@@ -565,6 +631,9 @@ export const finished = internalMutation({
     const t = await ctx.db.get(context.turnId);
     if (t) {
       await ctx.db.patch(t._id, { status: result.kind === "failed" ? "failed" : "done" });
+      // A streamed reply the turn never finished still ends, so the phone stops waiting on it.
+      const streamedTo = t.streamMessageId ? await ctx.db.get(t.streamMessageId) : null;
+      if (streamedTo?.streaming && result.kind !== "failed") await ctx.db.patch(streamedTo._id, { streaming: false });
       // A mark nothing used was a false start.
       if (t.markId && (await ctx.runMutation(internal.training.dropMark, { markId: t.markId }))) {
         // Its "Starting." was wrong; take it back out of the chat.

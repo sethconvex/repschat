@@ -9,7 +9,7 @@
 // agent) fixes the system behind one and marks it fixed; later runs that see it again mark it
 // regressed. Each run's counts per 100 items is the trend.
 
-import { generateText, Output, type LanguageModel } from "ai";
+import { experimental_decide as decide, generateText, Output, type LanguageModel } from "ai";
 import { z } from "zod";
 import type { ActionCtx } from "./_generated/server";
 import type { components } from "./_generated/api";
@@ -128,5 +128,108 @@ export class Reviewer {
 
   setStatus(ctx: ActionCtx, a: { source: string; fingerprint: string; status: "open" | "fixing" | "fixed" | "regressed" | "wontfix"; note?: string }) {
     return ctx.runMutation(this.component.lib.setStatus, a);
+  }
+}
+
+/** One case to grade: what the setup was given (`state`, shown to the judge) and what it answered. */
+export type EvalCase = { id: string; state: Record<string, unknown>; output: string; ms?: number };
+
+/** Yes-or-no questions the judge answers about each case. A case passes when every one is yes. */
+export type EvalQuestions = Record<string, string>;
+
+/**
+ * Grades an agent's answers with a decision model (Jev, through the gateway) and records the run.
+ * The app decides what the cases are and produces the outputs; a rerun with the same suite and
+ * label reports the cases that passed last time and fail now.
+ */
+export class Evaluator {
+  constructor(
+    private component: Component,
+    private opts: {
+      /** A decision model (Jev): fast and cheap, answers each question as a probability. */
+      judge?: Parameters<typeof decide>[0]["model"];
+      /** Or a language model that reads the case and answers yes or no, with a reason. */
+      llmJudge?: LanguageModel;
+      judgeName: string;
+      threshold?: number;
+      concurrency?: number;
+    },
+  ) {}
+
+  private async ask(state: Record<string, unknown>, q: EvalQuestions): Promise<{ answers: Record<string, number>; reasons?: string }> {
+    if (this.opts.llmJudge) {
+      const r = await generateText({
+        model: this.opts.llmJudge,
+        output: Output.object({
+          schema: z.object(Object.fromEntries(Object.keys(q).map((k) => [k, z.object({ reason: z.string(), yes: z.boolean() })]))),
+        }),
+        system: "You grade an AI agent's answers. Answer each question about the case with a one-sentence reason, then yes or no. Judge only from what the case shows.",
+        prompt: `${JSON.stringify(state, null, 1)}\n\nQuestions:\n${Object.entries(q).map(([k, t]) => `${k}: ${t}`).join("\n")}`,
+      });
+      const out = r.output as Record<string, { reason: string; yes: boolean }>;
+      return {
+        answers: Object.fromEntries(Object.keys(q).map((k) => [k, out[k]?.yes ? 1 : 0])),
+        reasons: Object.entries(out).filter(([, a]) => !a.yes).map(([k, a]) => `${k}: ${a.reason}`).join(" ") || undefined,
+      };
+    }
+    const questions = Object.fromEntries(Object.entries(q).map(([k, instructions]) => [k, { type: "boolean" as const, instructions }]));
+    const r = await decide({ model: this.opts.judge!, state: state as any, questions });
+    return { answers: Object.fromEntries(Object.keys(q).map((k) => [k, (r.answers as any)[k].probability as number])) };
+  }
+
+  async grade(ctx: ActionCtx, a: { suite: string; label: string; cases: EvalCase[]; questions: EvalQuestions; note?: string }) {
+    const t0 = Date.now();
+    const threshold = this.opts.threshold ?? 0.5;
+    const results: Array<{ caseId: string; output: string; answers: Record<string, number>; pass: boolean; reasons?: string; ms?: number }> = [];
+    const queue = [...a.cases];
+    const worker = async () => {
+      for (let c = queue.shift(); c; c = queue.shift()) {
+        try {
+          const { answers, reasons } = await this.ask({ ...c.state, answer: c.output }, a.questions);
+          results.push({
+            caseId: c.id,
+            output: c.output,
+            answers,
+            pass: Object.values(answers).every((p) => p >= threshold),
+            ...(reasons ? { reasons } : {}),
+            ...(c.ms !== undefined ? { ms: c.ms } : {}),
+          });
+        } catch (e) {
+          console.warn(`eval: judge failed on ${c.id}: ${e instanceof Error ? e.message : e}`);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: this.opts.concurrency ?? 6 }, worker));
+    return await ctx.runMutation(this.component.lib.recordEval, {
+      suite: a.suite,
+      label: a.label,
+      judge: this.opts.judgeName,
+      ms: Date.now() - t0,
+      results,
+      ...(a.note ? { note: a.note } : {}),
+    });
+  }
+
+  /**
+   * Record a run whose cases were scored by the app itself, not a judge (a count that's right or
+   * wrong). `answers` are 0 to 1 per question, as a judge's would be; regressions work the same.
+   */
+  async record(
+    ctx: { runMutation: ActionCtx["runMutation"] },
+    a: { suite: string; label: string; results: Array<{ caseId: string; output: string; answers: Record<string, number>; ms?: number }>; note?: string },
+  ) {
+    const threshold = this.opts.threshold ?? 0.5;
+    return await ctx.runMutation(this.component.lib.recordEval, {
+      suite: a.suite,
+      label: a.label,
+      judge: this.opts.judgeName,
+      ms: 0,
+      results: a.results.map((r) => ({ ...r, pass: Object.values(r.answers).every((p) => p >= threshold) })),
+      ...(a.note ? { note: a.note } : {}),
+    });
+  }
+
+  async runs(ctx: ActionCtx | { runQuery: ActionCtx["runQuery"] }, suite: string, label?: string) {
+    return await ctx.runQuery(this.component.lib.evalRuns, { suite, ...(label ? { label } : {}) });
   }
 }

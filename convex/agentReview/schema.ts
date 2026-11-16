@@ -62,6 +62,38 @@ export default defineSchema({
     .index("by_fingerprint", ["source", "fingerprint"])
     .index("by_status", ["source", "status", "lastSeen"]),
 
+  // Evals: a fixed set of cases (past turns) answered again by some setup (a model, a prompt)
+  // and graded by a judge. Runs of the same suite and label are compared case by case, so a
+  // change that breaks a case that used to pass shows up as a regression.
+  evalRuns: defineTable({
+    suite: v.string(),
+    // What answered: "anthropic/claude-haiku-5.5", or a model plus a prompt version.
+    label: v.string(),
+    judge: v.string(),
+    cases: v.number(),
+    ms: v.number(),
+    // Mean probability for each question, over the cases.
+    scores: v.record(v.string(), v.number()),
+    // Cases that passed every question.
+    passed: v.number(),
+    // Cases that passed in the last run with this label and fail now.
+    regressions: v.array(v.string()),
+    note: v.optional(v.string()),
+  }).index("by_suite_label", ["suite", "label"]),
+
+  evalResults: defineTable({
+    runId: v.id("evalRuns"),
+    caseId: v.string(),
+    // What the setup answered, as the judge saw it.
+    output: v.string(),
+    // Probability for each question.
+    answers: v.record(v.string(), v.number()),
+    pass: v.boolean(),
+    // Why it failed, from a judge that says why.
+    reasons: v.optional(v.string()),
+    ms: v.optional(v.number()),
+  }).index("by_run", ["runId", "caseId"]),
+
   // Where a finding was seen: the app's item id (a turn) and the words that show it.
   examples: defineTable({
     findingId: v.id("findings"),

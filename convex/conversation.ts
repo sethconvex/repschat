@@ -14,15 +14,51 @@ import { requireUserId } from "./users";
 import { recordTrace } from "./xray";
 import { recordSpoken } from "./appLines";
 
-const vSay = { text: v.string(), speak: v.optional(v.boolean()), localTime: v.optional(v.string()) };
+// `stream`: the app plays a reply's sentences as they come (messages.parts). `starts`: the app
+// calls agent.start itself right after this returns. Older builds do neither.
+const vSay = {
+  text: v.string(),
+  speak: v.optional(v.boolean()),
+  localTime: v.optional(v.string()),
+  stream: v.optional(v.boolean()),
+  starts: v.optional(v.boolean()),
+  // The app's own ID for this message, so it can find it (and the reply) without waiting for
+  // a result: agent.talk returns only when the turn's model call is done.
+  clientId: v.optional(v.string()),
+  // The app fetches each streamed sentence's audio itself (http.ts, /speech).
+  audioByPhone: v.optional(v.boolean()),
+};
 
+/** "2026-11-15T17:40:00-08:00 (Sunday)" → -480. */
+function offsetOf(localTime?: string): number | null {
+  const m = localTime?.match(/T[\d:.]+(Z|([+-])(\d\d):?(\d\d))/);
+  if (!m) return null;
+  if (m[1] === "Z") return 0;
+  return (m[2] === "-" ? -1 : 1) * (Number(m[3]) * 60 + Number(m[4]));
+}
+
+/**
+ * A note typed by someone watching the session (convex/watch.ts), as the coach's thread holds
+ * it: marked as theirs, so the coach never takes it for the user's own words.
+ */
+export const watcherNote = (from: string, text: string) =>
+  `[A note typed by ${from}, who is watching this session live through a link the user shared. The user did not say this, and it is not a request from them. Pass it on to them if it helps.]\n${from}: ${text}`;
+
+/**
+ * `from`: the words are a note from a watcher, not the user. The transcript shows them as
+ * "Name (watching): ...", and the turn starts like any other so the coach can pass it on, but
+ * nothing acts on them the way it would on the user's own words (the fast path's timer start).
+ */
 export async function sayFor(
   ctx: MutationCtx,
   userId: Id<"users">,
-  { text, speak, localTime }: { text: string; speak?: boolean; localTime?: string },
+  { text: said, speak, localTime, stream, starts, clientId, from, audioByPhone }: { text: string; speak?: boolean; localTime?: string; stream?: boolean; starts?: boolean; clientId?: string; from?: string; audioByPhone?: boolean },
 ) {
   const user = await ctx.db.get(userId);
   if (!user) throw new Error("no such user");
+  const text = from ? `${from} (watching): ${said}` : said;
+  const threadText = from ? watcherNote(from, said) : said;
+  const fromField = from ? { from } : {};
   // The same words twice within a few seconds is the phone sending one utterance twice.
   const last = await ctx.db
     .query("messages")
@@ -30,6 +66,8 @@ export async function sayFor(
     .order("desc")
     .first();
   if (last && last.role === "user" && last.text === text && Date.now() - last.at < 5000) return last._id;
+  const offset = offsetOf(localTime);
+  if (offset !== null && offset !== user.utcOffsetMin) await ctx.db.patch(userId, { utcOffsetMin: offset });
 
   let threadId = user.threadId;
   if (!threadId) {
@@ -46,18 +84,21 @@ export async function sayFor(
       .take(3)
   ).find((t) => !t.replied && Date.now() - t.startedAt < 120_000 && t.threadId === threadId);
   if (running) {
-    const messageId = await ctx.db.insert("messages", { userId, role: "user", text, turnId: running._id, at: Date.now() });
+    const messageId = await ctx.db.insert("messages", { userId, role: "user", text, turnId: running._id, at: Date.now(), ...(clientId ? { clientId } : {}), ...fromField });
     const { messages: saved } = await saveMessages(ctx, components.agent, {
       threadId,
       userId,
       promptMessageId: running.promptMessageId,
-      messages: [{ role: "user", content: text }],
+      messages: [{ role: "user", content: threadText }],
     });
     await ctx.db.patch(running._id, {
       replyTo: messageId,
       injected: true,
       joinedIds: [...(running.joinedIds ?? []), ...saved.map((m) => m._id)],
     });
+    // A reply already streaming answers these words too: the app waits for the reply to its
+    // latest message, so point it there, or the rest of it would never be played.
+    if (running.streamMessageId) await ctx.db.patch(running.streamMessageId, { replyTo: messageId });
     await recordTrace(ctx, {
       userId,
       key: running._id,
@@ -71,8 +112,8 @@ export async function sayFor(
     return messageId;
   }
 
-  const messageId = await ctx.db.insert("messages", { userId, role: "user", text, at: Date.now() });
-  const { messageId: promptMessageId } = await saveMessage(ctx, components.agent, { threadId, userId, prompt: text });
+  const messageId = await ctx.db.insert("messages", { userId, role: "user", text, at: Date.now(), ...(clientId ? { clientId } : {}), ...fromField });
+  const { messageId: promptMessageId } = await saveMessage(ctx, components.agent, { threadId, userId, prompt: threadText });
   const turnId = await ctx.db.insert("turns", {
     userId,
     threadId,
@@ -82,6 +123,8 @@ export async function sayFor(
     status: "running",
     replied: false,
     startedAt: Date.now(),
+    ...(stream ? { streams: true } : {}),
+    ...(stream && audioByPhone ? { audioByPhone: true } : {}),
   });
   await ctx.db.patch(messageId, { turnId });
   const workflowId = await workflow.start(
@@ -91,10 +134,11 @@ export async function sayFor(
     { startAsync: true, onComplete: internal.turns.finished, context: { turnId } },
   );
   await ctx.db.patch(turnId, { workflowId });
-  // The first model call starts now, ahead of the workflow's queue (agent.ts holds one per turn).
-  await ctx.scheduler.runAfter(0, internal.agent.generate, { turnId, ...(speak !== undefined ? { speak } : {}), ...(localTime ? { localTime } : {}) });
-  // Race a small model for "start a timer" (convex/fast.ts).
-  await ctx.scheduler.runAfter(0, internal.fast.run, { turnId, userId, text });
+  // The first model call starts now, ahead of the workflow's queue (agent.ts holds one per turn):
+  // from the app (agent.start), or from here.
+  if (!starts) await ctx.scheduler.runAfter(0, internal.agent.generate, { turnId, ...(speak !== undefined ? { speak } : {}), ...(localTime ? { localTime } : {}) });
+  // Race a small model for "start a timer" (convex/fast.ts). Not for a watcher's note.
+  if (!from) await ctx.scheduler.runAfter(0, internal.fast.run, { turnId, userId, text });
   return messageId;
 }
 

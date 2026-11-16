@@ -1,5 +1,6 @@
 import AVFoundation
 import Combine
+import ConvexMobile
 import Foundation
 import Speech
 import UIKit
@@ -58,9 +59,10 @@ final class Listener: ObservableObject {
   /// The user started talking over the coach.
   var onCutIn: (() -> Void)?
   /// How long a pause ends an utterance. Longer when the words so far trail off ("and I did"),
-  /// since people catch their breath mid-sentence during a workout.
-  var silence: TimeInterval = 2.0
-  var trailingSilence: TimeInterval = 3.5
+  /// since people catch their breath mid-sentence during a workout. Short otherwise: words said
+  /// after the pause still reach the coach, joined to the same turn (conversation.ts, sayFor).
+  var silence: TimeInterval = 0.9
+  var trailingSilence: TimeInterval = 2.0
 
   private static let trailing: Set<String> = [
     "and", "but", "or", "so", "then", "did", "i", "my", "the", "a", "an", "of", "to", "with", "for",
@@ -86,9 +88,20 @@ final class Listener: ObservableObject {
     return speech && mic
   }
 
+  /// When the mic last started, how many restarts in a row failed at once, and how many times
+  /// it was stopped on purpose (a restart that waited checks nobody stopped it meanwhile).
+  private var startedAt = Date.distantPast
+  private var quickFailures = 0
+  private var stops = 0
+  /// Which recognition is current. A stopped one still calls back afterwards (its last result,
+  /// "Recognition request was canceled"); those must not reach the one started after it, or
+  /// the words are sent twice and the new one is stopped as a failure, again and again.
+  private var generation = 0
+
   func start() {
     guard !isListening, let recognizer, recognizer.isAvailable else { return }
     AudioSessionConfig.activate()
+    startedAt = Date()
     partial = ""
     let req = SFSpeechAudioBufferRecognitionRequest()
     req.shouldReportPartialResults = true
@@ -118,15 +131,18 @@ final class Listener: ObservableObject {
     }
     isListening = true
     AudioLog.shared.note("mic.on")
+    generation += 1
+    let gen = generation
 
     task = recognizer.recognitionTask(with: req) { [weak self] result, error in
       Task { @MainActor in
-        // After stop() the recognizer still delivers one last result; ignore it, or the same
-        // words get sent twice.
-        guard let self, self.isListening else { return }
+        // After stop() the recognizer still delivers one last result and an error; ignore them.
+        guard let self, self.isListening, gen == self.generation else { return }
         if let result {
+          self.quickFailures = 0
           let echo = self.echo()
           let mine = Self.userPart(result.bestTranscription.formattedString, echo: echo)
+          let changed = mine != self.partial
           self.partial = mine
           if mine.isEmpty {
             // Only the coach's own voice so far. Keep listening.
@@ -137,12 +153,23 @@ final class Listener: ObservableObject {
             return
           }
           if !echo.isEmpty, Self.isCutIn(mine) { self.onCutIn?() }
-          self.armSilenceTimer()
+          // The pause counts from the last new word, not the last repeat of the same ones.
+          if changed || self.silenceTimer == nil { self.armSilenceTimer() }
           if result.isFinal { self.finish() }
-        } else if error != nil {
-          // Recognition ends on its own after long quiet; restart unless we were stopped.
-          if self.isListening {
-            self.stop()
+        } else if let error {
+          // Recognition ends on its own after long quiet; restart unless we were stopped. One
+          // that fails right after starting would fail again, so those wait longer each time.
+          guard self.isListening else { return }
+          let quick = Date().timeIntervalSince(self.startedAt) < 1
+          self.quickFailures = quick ? self.quickFailures + 1 : 0
+          AudioLog.shared.note("mic.error", error.localizedDescription, detail: quick ? "failed \(self.quickFailures)x right after starting" : nil)
+          let stops = self.stops
+          self.stop(restarting: true)
+          let wait = quick ? min(0.25 * pow(2, Double(self.quickFailures - 1)), 8) : 0
+          Task { @MainActor in
+            if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+            // Someone stopped the mic meanwhile: leave it off.
+            guard self.stops == stops, !self.isListening else { return }
             self.start()
           }
         }
@@ -150,7 +177,10 @@ final class Listener: ObservableObject {
     }
   }
 
-  func stop() {
+  func stop() { stop(restarting: false) }
+
+  private func stop(restarting: Bool) {
+    if !restarting { stops += 1 }
     silenceTimer?.invalidate()
     silenceTimer = nil
     task?.cancel()
@@ -166,7 +196,11 @@ final class Listener: ObservableObject {
     level = 0
   }
 
+  /// When the recognizer last gave a new word, for the log: how long the user waited.
+  private var lastWordAt = Date()
+
   private func armSilenceTimer() {
+    lastWordAt = Date()
     silenceTimer?.invalidate()
     silenceTimer = Timer.scheduledTimer(withTimeInterval: pauseNeeded, repeats: false) { [weak self] _ in
       Task { @MainActor in self?.finish() }
@@ -179,7 +213,7 @@ final class Listener: ObservableObject {
     stop()
     partial = ""
     if !text.isEmpty {
-      AudioLog.shared.note("heard", text)
+      AudioLog.shared.note("heard", text, ms: Date().timeIntervalSince(lastWordAt) * 1000, detail: "ms = after the last new word")
       onUtterance?(text)
     }
   }
@@ -217,10 +251,12 @@ final class Listener: ObservableObject {
 
 /// Plays the coach's voice: the ElevenLabs clip when there is one, else the on-device voice.
 @MainActor
-final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
+final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate, AVAudioPlayerDelegate {
   @Published var isSpeaking = false
 
   private var player: AVPlayer?
+  /// A clip already in memory (SpeechFetcher): it starts at once, with nothing left to load.
+  private var clip: AVAudioPlayer?
   private var endObserver: NSObjectProtocol?
   private let synth = AVSpeechSynthesizer()
   private var done: (() -> Void)?
@@ -268,6 +304,33 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     }
   }
 
+  /// Say `text` with audio the app already has. Falls back to the device voice if it won't play.
+  func play(_ text: String, data: Data, completion: @escaping () -> Void) {
+    stop()
+    done = completion
+    isSpeaking = true
+    line = text
+    askedAt = AudioLog.shared.now
+    soundAt = nil
+    AudioSessionConfig.duck(true)
+    guard let p = try? AVAudioPlayer(data: data), p.play() else {
+      AudioLog.shared.note("speech.fallback", text, detail: "streamed clip failed to play")
+      speakLocally(text)
+      return
+    }
+    p.delegate = self
+    clip = p
+    began("streamed clip")
+  }
+
+  nonisolated func audioPlayerDidFinishPlaying(_ p: AVAudioPlayer, successfully flag: Bool) {
+    Task { @MainActor in
+      guard p === self.clip else { return }
+      self.clip = nil
+      self.finished()
+    }
+  }
+
   private func began(_ how: String) {
     guard soundAt == nil, isSpeaking else { return }
     let now = AudioLog.shared.now
@@ -296,6 +359,8 @@ final class Speaker: NSObject, ObservableObject, AVSpeechSynthesizerDelegate {
     statusWatch = nil
     player?.pause()
     player = nil
+    clip?.stop()
+    clip = nil
     if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
     endObserver = nil
     if synth.isSpeaking { synth.stopSpeaking(at: .immediate) }
@@ -465,6 +530,103 @@ final class CuePlayer {
   }
 }
 
+/// Fetches the audio for each sentence of a streamed reply straight from the server
+/// (convex/http.ts, /speech), so it doesn't wait for a recording to be stored and announced.
+/// For what the app just said it asks before the sentence exists, by the message's client ID:
+/// the server speaks each sentence the moment it's saved. The next sentence is asked for as soon
+/// as one comes back. Only sentences saved in the coach's conversation can be fetched.
+@MainActor
+final class SpeechFetcher {
+  enum Clip {
+    case audio(Data)
+    /// No recording (the voice is off for it, or it failed): the phone's own voice.
+    case noAudio
+    /// The reply has no sentence this far.
+    case end
+    case failed
+  }
+
+  private var tasks: [String: Task<Clip, Never>] = [:]
+  /// Where each client ID's replies ended (its first missing sentence).
+  private var ends: [String: Int] = [:]
+  private var order: [String] = []
+
+  private static func key(_ source: String, _ i: Int) -> String { "\(source)#\(i)" }
+
+  /// Start on the reply to the message just sent with this client ID.
+  func begin(clientId: String) {
+    _ = task(.client(clientId), 0)
+  }
+
+  enum Source {
+    case client(String)
+    case message(String)
+    var query: String {
+      switch self {
+      case .client(let c): return "c=\(c)"
+      case .message(let m): return "m=\(m)"
+      }
+    }
+    var id: String {
+      switch self {
+      case .client(let c): return "c:\(c)"
+      case .message(let m): return "m:\(m)"
+      }
+    }
+  }
+
+  /// Sentence `index`'s audio, fetching it if nothing has asked yet.
+  func clip(_ source: Source, _ index: Int) async -> Clip {
+    await task(source, index).value
+  }
+
+  private func task(_ source: Source, _ index: Int) -> Task<Clip, Never> {
+    let k = Self.key(source.id, index)
+    if let t = tasks[k] { return t }
+    if let end = ends[source.id], index >= end { return Task { .end } }
+    let t = Task { [weak self] () -> Clip in
+      let clip = await Self.fetch(source, index)
+      guard let self else { return clip }
+      if case .end = clip {
+        self.ends[source.id] = min(self.ends[source.id] ?? .max, index)
+      } else if case .client = source, case .failed = clip {
+        // Leave the rest to be asked for one by one.
+      } else if case .client = source {
+        // The next sentence, asked for while this one plays.
+        _ = self.task(source, index + 1)
+      }
+      return clip
+    }
+    tasks[k] = t
+    order.append(k)
+    // Keep the last few hundred.
+    if order.count > 300 { tasks[order.removeFirst()] = nil }
+    return t
+  }
+
+  private static func fetch(_ source: Source, _ index: Int) async -> Clip {
+    guard let token = await Backend.auth.accessToken(),
+      let url = URL(string: "\(convexSiteURL)/speech?\(source.query)&i=\(index)")
+    else { return .failed }
+    var req = URLRequest(url: url)
+    req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    req.timeoutInterval = 40
+    let started = AudioLog.shared.now
+    do {
+      let (data, response) = try await URLSession.shared.data(for: req)
+      let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+      let end = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "x-end") != nil
+      AudioLog.shared.note("speech.fetched", nil, ms: AudioLog.shared.now - started, detail: "part \(index): \(status), \(data.count) bytes\(end ? ", no such part" : "")")
+      if status == 204 { return end ? .end : .noAudio }
+      guard status == 200, !data.isEmpty else { return .failed }
+      return .audio(data)
+    } catch {
+      AudioLog.shared.note("speech.fetched", nil, ms: AudioLog.shared.now - started, detail: "part \(index) failed: \(error.localizedDescription)")
+      return .failed
+    }
+  }
+}
+
 /// The conversation loop: listen → send to the coach → speak the reply → listen again.
 /// What the user says is saved by a mutation (retried if the connection drops); the coach's
 /// reply arrives through the live message list, matched by `replyTo`.
@@ -483,13 +645,25 @@ final class CoachSession: ObservableObject {
   let listener = Listener()
   let speaker = Speaker()
   let cues = CuePlayer()
+  let fetcher = SpeechFetcher()
+
+  /// A streamed sentence whose audio the app fetches itself (SpeechFetcher).
+  struct Fetch {
+    let source: SpeechFetcher.Source
+    let index: Int
+    let messageId: String
+  }
 
   private var bag = Set<AnyCancellable>()
   private var messagesTask: Task<Void, Never>?
   /// The user message we're waiting on a reply to.
   private var pending: String?
+  /// The ID this app gave the message it just sent, until that message shows up in the list.
+  private var pendingClient: String?
   private var pendingTimeout: Task<Void, Never>?
   private var spoken = Set<String>()
+  /// How many sentences of each streamed reply have been handed to the speaker.
+  private var partsSaid: [String: Int] = [:]
   /// Coach messages nobody asked for (a timer's follow-up) newer than this are spoken.
   private let startedAt = Date().timeIntervalSince1970 * 1000
   /// A timer's last ten seconds: the mic is off so the countdown isn't heard as speech.
@@ -499,12 +673,18 @@ final class CoachSession: ObservableObject {
   private var echoUntil = Date.distantPast
   /// Lines waiting for the one being said to finish. Everything the coach posts is said, in
   /// order (the routine runner times its countdowns on that); cutting in drops what's queued.
-  private var queued: [(text: String, audioUrl: String?)] = []
+  private var queued: [(text: String, audioUrl: String?, fetch: Fetch?)] = []
   private var talking = false
+  /// A line is waiting for a rep to finish (BodyMotion): nothing is playing.
+  private var holding = false
+  /// Counts hush()es, so a line still held from before one doesn't play after it.
+  private var hushes = 0
 
   private func hush() {
     queued.removeAll()
     talking = false
+    holding = false
+    hushes += 1
     speaker.stop()
   }
 
@@ -512,11 +692,12 @@ final class CoachSession: ObservableObject {
     listener.onUtterance = { [weak self] text in self?.send(text) }
     listener.echo = { [weak self] in
       guard let self else { return "" }
+      if self.holding { return "" }
       return self.phase == .speaking || Date() < self.echoUntil ? self.saying : ""
     }
     // Talking over the coach cuts it off; what they said goes through as usual.
     listener.onCutIn = { [weak self] in
-      guard let self, self.phase == .speaking else { return }
+      guard let self, self.phase == .speaking, !self.holding else { return }
       AudioLog.shared.note("cutIn", self.listener.partial)
       self.hush()
       AudioSessionConfig.duck(false)
@@ -550,6 +731,7 @@ final class CoachSession: ObservableObject {
     messages = []
     handsFree = false
     pending = nil
+    pendingClient = nil
     pendingTimeout?.cancel()
     listener.stop()
     hush()
@@ -600,20 +782,33 @@ final class CoachSession: ObservableObject {
       do {
         let local = ISO8601DateFormatter.string(
           from: Date(), timeZone: .current, formatOptions: [.withInternetDateTime])
-        let id: String = try await Backend.client.mutation(
-          "conversation:say",
-          with: ["text": text, "speak": useNiceVoice, "localTime": "\(local) (\(weekday()))"])
-        pending = id
-        checkForReply()
+        // One call saves the words and runs the model (convex/agent.ts, talk). It returns only
+        // when the model is done, so the message and its reply are found by this ID instead.
+        let clientId = UUID().uuidString
+        pending = nil
+        pendingClient = clientId
+        // Ask for the reply's first sentence now: the server speaks it the moment it's saved.
+        let fetchAudio = useNiceVoice
+        if fetchAudio { fetcher.begin(clientId: clientId) }
         // Keep listening while the coach thinks: anything said now joins the same turn.
         if handsFree, phase == .thinking, !inCountdown, !listener.isListening { listener.start() }
         pendingTimeout?.cancel()
         pendingTimeout = Task { [weak self] in
           try? await Task.sleep(for: .seconds(60))
-          guard let self, !Task.isCancelled, self.pending == id else { return }
+          guard let self, !Task.isCancelled, self.pendingClient == clientId || self.pending != nil else { return }
           self.pending = nil
+          self.pendingClient = nil
           self.lastError = "The coach is taking too long."
           self.speakOwn("Sorry, I lost my train of thought. Say that again?")
+        }
+        do {
+          var args: [String: ConvexEncodable?] = ["text": text, "clientId": clientId, "speak": useNiceVoice, "localTime": "\(local) (\(weekday()))"]
+          // The app fetches each sentence's audio itself (SpeechFetcher), so the server doesn't record it first.
+          if fetchAudio { args["audio"] = "phone" }
+          try await Backend.client.runAction("agent:talk", with: args)
+        } catch where pending != nil || pendingClient != clientId {
+          // The words were saved (the message showed up): the turn goes on without this call.
+          return
         }
       } catch {
         lastError = "Couldn't reach the coach. \(error.localizedDescription)"
@@ -623,6 +818,10 @@ final class CoachSession: ObservableObject {
   }
 
   private func checkForReply() {
+    if pending == nil, let c = pendingClient, let mine = messages.last(where: { $0.role == "user" && $0.clientId == c }) {
+      pending = mine._id
+      pendingClient = nil
+    }
     // The fast path's "Starting." is a timer cue now, played right after the start tone by the
     // cue scheduler (Store.scheduleCues), so it isn't said over the tone.
     // Lines nobody asked for: a routine's "First up: …", a timer's follow-up. Queued behind
@@ -635,6 +834,28 @@ final class CoachSession: ObservableObject {
       let reply = messages.last(where: { $0.role != "user" && $0.replyTo == id && $0.ack != true }),
       !spoken.contains(reply._id)
     else { return }
+    // Streamed: each sentence in order, as soon as it's saved; its audio is fetched straight
+    // from the server (SpeechFetcher). With the phone's own voice, once it's marked ready. The
+    // reply is done when the turn is and every sentence has been handed over.
+    if let parts = reply.parts {
+      var n = partsSaid[reply._id] ?? 0
+      let clientId = messages.first(where: { $0._id == reply.replyTo })?.clientId
+      while n < parts.count, useNiceVoice || parts[n].ready {
+        if useNiceVoice {
+          let source: SpeechFetcher.Source = clientId.map { .client($0) } ?? .message(reply._id)
+          speak(parts[n].text, audioUrl: nil, fetch: Fetch(source: source, index: n, messageId: reply._id))
+        } else {
+          speak(parts[n].text, audioUrl: nil)
+        }
+        n += 1
+      }
+      partsSaid[reply._id] = n
+      guard reply.streaming != true, n == parts.count else { return }
+      spoken.insert(reply._id)
+      pending = nil
+      pendingTimeout?.cancel()
+      return
+    }
     spoken.insert(reply._id)
     pending = nil
     pendingTimeout?.cancel()
@@ -650,10 +871,10 @@ final class CoachSession: ObservableObject {
   }
 
   /// Plays a line. Only for lines already in the coach's conversation; anything else uses speakOwn.
-  private func speak(_ text: String, audioUrl: String?) {
+  private func speak(_ text: String, audioUrl: String?, fetch: Fetch? = nil) {
     if talking {
       AudioLog.shared.note("speech.queued", text, detail: "behind \"\(saying.prefix(40))\"")
-      queued.append((text, audioUrl))
+      queued.append((text, audioUrl, fetch))
       return
     }
     let cueLeft = cues.busyUntil.timeIntervalSinceNow
@@ -663,6 +884,7 @@ final class CoachSession: ObservableObject {
     if !handsFree { listener.stop() } else if !listener.isListening, !inCountdown { listener.start() }
     saying = text
     phase = .speaking
+    let hushes = self.hushes
     Task { [weak self] in
       guard let self else { return }
       await self.cues.finishPlaying()
@@ -671,25 +893,65 @@ final class CoachSession: ObservableObject {
         self.talking = false
         return
       }
-      self.startSpeaking(text, audioUrl: audioUrl)
+      // Mid-rep in front of the camera: wait for the rep to finish (or a still moment, at most
+      // BodyMotion.cap). Nothing plays meanwhile, so there's no echo to strip and talking isn't
+      // cutting in; if they say something, it goes to the coach as usual and this line still plays.
+      self.holding = true
+      if let held = await BodyMotion.shared.waitForBreak() {
+        AudioLog.shared.note("speech.held", text, ms: held.ms, detail: held.why)
+      }
+      if self.hushes == hushes { self.holding = false }
+      // Only stopping the coach on purpose (a tap, sign-out) drops it.
+      guard self.talking, self.hushes == hushes else {
+        AudioLog.shared.note("speech.dropped", text, detail: "stopped while held for a rep")
+        return
+      }
+      self.phase = .speaking
+      if let fetch {
+        await self.startSpeaking(text, fetch: fetch, hushes: hushes)
+      } else {
+        self.startSpeaking(text, audioUrl: audioUrl)
+      }
     }
   }
 
   private func startSpeaking(_ text: String, audioUrl: String?) {
-    speaker.say(text, audioUrl: audioUrl) { [weak self] in
-      guard let self else { return }
-      self.echoUntil = Date().addingTimeInterval(2.5)
-      self.talking = false
-      if !self.queued.isEmpty {
-        let next = self.queued.removeFirst()
-        self.speak(next.text, audioUrl: next.audioUrl)
-        return
-      }
-      if self.handsFree {
-        Task { await self.listen() }
-      } else {
-        self.phase = .idle
-      }
+    speaker.say(text, audioUrl: audioUrl) { [weak self] in self?.lineDone() }
+  }
+
+  /// A streamed sentence: its audio is usually here already (asked for when it was saved).
+  private func startSpeaking(_ text: String, fetch: Fetch, hushes: Int) async {
+    let clip = await fetcher.clip(fetch.source, fetch.index)
+    guard talking, self.hushes == hushes else {
+      AudioLog.shared.note("speech.dropped", text, detail: "stopped while its audio was fetched")
+      return
+    }
+    switch clip {
+    case .audio(let data):
+      speaker.play(text, data: data) { [weak self] in self?.lineDone() }
+    case .noAudio:
+      startSpeaking(text, audioUrl: nil)
+    case .end, .failed:
+      // The stored recording, if the server made one; else the phone's own voice.
+      let parts = messages.first(where: { $0._id == fetch.messageId })?.parts
+      let url = parts.flatMap { fetch.index < $0.count ? $0[fetch.index].audioUrl : nil }
+      AudioLog.shared.note("speech.fallback", text, detail: url == nil ? "fetch failed, device voice" : "fetch failed, stored recording")
+      startSpeaking(text, audioUrl: url)
+    }
+  }
+
+  private func lineDone() {
+    echoUntil = Date().addingTimeInterval(2.5)
+    talking = false
+    if !queued.isEmpty {
+      let next = queued.removeFirst()
+      speak(next.text, audioUrl: next.audioUrl, fetch: next.fetch)
+      return
+    }
+    if handsFree {
+      Task { await self.listen() }
+    } else {
+      phase = .idle
     }
   }
 

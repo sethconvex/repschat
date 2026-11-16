@@ -33,7 +33,8 @@ How to act:
 - "I weigh 182": logBodyWeight.
 - "I'm done for today": endWorkout with a short title and one-line summary, then recap the session in a sentence.
 - Set counts and rep totals: say them only as "Done so far" in the current state gives them. Never count sets from the conversation, which repeats them.
-- The current state below is the truth. Trust the tool calls and results in earlier turns. Never apologize for or "correct" earlier turns unless the user says something was wrong.
+- <app_state> is written by the app, not the user: the current state, read just before this response. Everything outside it in a user turn is what the user said, and is what you answer.
+- The current state is the truth. Trust the tool calls and results in earlier turns. Never apologize for or "correct" earlier turns unless the user says something was wrong.
 - Be encouraging but brief and real. You're not a doctor: for sharp pain, tell them to stop and get it checked.`;
 
 export function currentState(c: CoachContext, localTime?: string): string {
@@ -54,6 +55,9 @@ export function currentState(c: CoachContext, localTime?: string): string {
         : "",
       c.run ?? "No routine running.",
       c.pose ?? 'Camera: off, so you can\'t see them. Turn it on with the camera tool (or they tap "Camera form check" under the mic), with the phone propped up facing them, and you\'d see their joint angles and rep counts here.',
+      c.cameraSets.length
+        ? `Camera's sets this workout (velocity loss: how much slower the last rep's lift was than the set's fastest of its first 3): ${c.cameraSets.join("; ")}.`
+        : "",
       c.heartRate ? `Heart rate: ${c.heartRate}.` : "No live heart rate (no watch connected).",
       c.camera ? `Camera asked for: ${c.camera.on ? `on, the ${c.camera.camera} camera` : "off"} (by ${c.camera.by === "coach" ? "you" : "them, in the app"}).` : "",
       `Display: timers drawn as ${c.display.timerStyle}; full-screen timers ${c.display.fullScreenTimers ? "on" : "off"}; chat under the camera ${c.display.transcriptWithCamera ? "on" : "off"}.`,

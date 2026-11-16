@@ -126,6 +126,79 @@ function setSummary(s: Doc<"sets">) {
   if (s.rpe != null) parts.push(`RPE ${clean(s.rpe)}`);
   return parts.length ? parts.join(" · ") : "done";
 }
+/** One exercise's sets in a line: "3 × 1m 15s", "3 × 10 reps per side", "20 reps, 15 reps". */
+function setsLine(sets: Doc<"sets">[]) {
+  const sided = sets.length > 0 && sets.every((s) => s.side);
+  const left = sets.filter((s) => s.side === "left").length;
+  const perSide = sided && left * 2 === sets.length;
+  const shown = perSide ? sets.filter((s) => s.side === "left") : sets;
+  const each = shown.map((s) => setSummary({ ...s, side: perSide ? undefined : s.side }));
+  const suffix = perSide ? " per side" : "";
+  if (each.every((e) => e === "done")) return each.length === 1 ? "done" : `${each.length} sets`;
+  if (each.every((e) => e === each[0])) return each.length === 1 ? each[0] + suffix : `${each.length} × ${each[0]}${suffix}`;
+  return each.join(", ") + suffix;
+}
+/** The set to brag about: heaviest, else most reps, else longest. */
+function bestOf(sets: Doc<"sets">[]) {
+  const by = (f: (s: Doc<"sets">) => number | undefined) => sets.filter((s) => f(s) != null).sort((a, b) => f(b)! - f(a)!)[0];
+  return by((s) => s.weight) ?? by((s) => s.reps) ?? by((s) => s.durationSec);
+}
+/** A workout nobody finished, and that isn't going on now, ended with its last set. */
+function closed<W extends Doc<"workouts">>(w: W, sets: Doc<"sets">[]): W {
+  if (w.endedAt !== undefined) return w;
+  return { ...w, endedAt: sets.length ? Math.max(...sets.map((s) => s.at)) : w.startedAt };
+}
+/** Long times in whole minutes: "25m", not "25m 24s". */
+const minutes = (sec: number) => formatDuration(sec >= 600 ? Math.round(sec / 60) * 60 : sec);
+/**
+ * Time spent in a workout, in seconds: from its start to its end, leaving out any gap of more
+ * than 30 minutes between sets (a workout left open overnight, or two sessions in one).
+ */
+function spentSec(w: Doc<"workouts">, sets: Doc<"sets">[], from = w.startedAt) {
+  const marks = [from, ...sets.flatMap((s) => [s.at - (s.durationSec ?? 0) * 1000, s.at]).filter((t) => t >= from), w.endedAt ?? Date.now()].sort((x, y) => x - y);
+  let ms = 0;
+  for (let i = 1; i < marks.length; i++) {
+    const gap = marks[i] - marks[i - 1];
+    if (gap <= 30 * 60_000) ms += gap;
+  }
+  // An hour of skating logged afterwards is an hour, even in a workout opened a minute ago.
+  return Math.max(ms / 1000, sets.reduce((t, s) => t + (s.durationSec ?? 0), 0));
+}
+/**
+ * How an exercise is going: one number per session (the best estimated one-rep max for lifts,
+ * total reps for rep work, total time for holds, else the number of sets), and a score: the
+ * last two sessions against the first, where 100 is where they started.
+ */
+function trendOf(sets: Doc<"sets">[]) {
+  // Measured the way it's logged now: older sessions logged another way are left out.
+  const latest = sets[sets.length - 1];
+  const lift = latest.weight != null && latest.reps != null;
+  const reps = !lift && latest.reps != null;
+  const time = !lift && !reps && latest.durationSec != null;
+  const measure = lift ? "estimated max" : reps ? "total reps" : time ? "total time" : "sets";
+  const has = (s: Doc<"sets">) => (lift ? s.weight != null && s.reps != null : reps ? s.reps != null : time ? s.durationSec != null : true);
+  const valueOf = (ss: Doc<"sets">[]) =>
+    lift ? Math.max(...ss.map((s) => s.weight! * (1 + s.reps! / 30)))
+    : reps ? ss.reduce((t, s) => t + s.reps!, 0)
+    : time ? ss.reduce((t, s) => t + s.durationSec!, 0)
+    : ss.length;
+  const sessions = new Map<string, Doc<"sets">[]>();
+  for (const s of sets.filter(has)) sessions.set(s.workoutId, [...(sessions.get(s.workoutId) ?? []), s]);
+  const points = [...sessions.values()].map((ss) => ({ x: Math.min(...ss.map((s) => s.at)), y: Math.round(valueOf(ss)) })).sort((a, b) => a.x - b.x);
+  const first = points[0]?.y ?? 0;
+  const recent = points.slice(-2).map((p) => p.y);
+  const score = points.length > 1 && first > 0 ? Math.round((100 * recent.reduce((a, b) => a + b, 0)) / recent.length / first) : null;
+  return { points, score, measure };
+}
+/** A big number over a small label, for the day's totals. */
+const stat = (value: string, label: string): Node =>
+  vstack([text(value, { style: "title2", bold: true, mono: true }), text(label, { style: "caption", tone: "secondary" })], { gap: 2, grow: true });
+/** The user's midnight, from the UTC offset their phone last sent (convex/conversation.ts). */
+async function dayStartFor(b: B): Promise<number> {
+  const offsetMs = ((await b.ctx.db.get(b.userId))?.utcOffsetMin ?? 0) * 60_000;
+  const local = Date.now() + offsetMs;
+  return local - (local % 86_400_000) - offsetMs;
+}
 function target(it: any) {
   const parts: string[] = [];
   if (it.sets != null && it.reps != null) parts.push(`${clean(it.sets)} × ${clean(it.reps)}`);
@@ -137,7 +210,16 @@ function target(it: any) {
   if (it.restSec != null) parts.push(`rest ${formatDuration(it.restSec)}`);
   return parts.join(" · ");
 }
-const workoutName = (w: { title?: string; focus?: string }) => w.title ?? (w.focus ? w.focus[0].toUpperCase() + w.focus.slice(1) : "Workout");
+/**
+ * A workout's name: its title, else the one exercise done in it, else its focus. The focus is
+ * what the coach guessed at the start ("push"); what was actually done says more.
+ */
+const workoutName = (w: { title?: string; focus?: string }, sets: Array<{ exercise: string }> = []) => {
+  if (w.title) return w.title;
+  const done = [...new Set(sets.map((s) => s.exercise))];
+  if (done.length === 1) return done[0];
+  return w.focus ? w.focus[0].toUpperCase() + w.focus.slice(1) : "Workout";
+};
 const capitalized = (s: string) => s.replace(/\b\w/g, (c) => c.toUpperCase());
 
 /** Sets in the order done, grouped by exercise. */
@@ -408,19 +490,61 @@ const SCREENS: Record<string, (b: B, args: any) => Promise<Omit<Screen, "state">
     };
   },
 
-  /** Today's workout: the plan, the sets, quick timers. */
+  /**
+   * Everything done since the user's midnight: the workout running now (its plan and each set),
+   * then each workout finished earlier today, one line per exercise. Quick timers at the bottom.
+   */
   async today(b) {
     const n = await now(b);
     const c = n.current;
+    const dayStart = await dayStartFor(b);
+    const finished = (
+      await b.ctx.db.query("workouts").withIndex("by_user_started", (q) => q.eq("userId", b.userId).gte("startedAt", dayStart)).take(20)
+    ).filter((w) => w._id !== c.workout?._id);
+    // A workout left open overnight still counts for the sets done today.
+    const ended = (
+      await b.ctx.db.query("workouts").withIndex("by_user_started", (q) => q.eq("userId", b.userId).lt("startedAt", dayStart)).order("desc").take(3)
+    ).filter((w) => (w.endedAt ?? Date.now()) >= dayStart && w._id !== c.workout?._id);
+    const setsOf = async (w: Doc<"workouts">) =>
+      (await b.ctx.db.query("sets").withIndex("by_workout", (q) => q.eq("workoutId", w._id).gte("at", dayStart)).take(200));
+    // A workout left open overnight counts only for what was done in it today.
+    const earlier = (
+      await Promise.all([...ended, ...finished].map(async (w) => { const sets = await setsOf(w); return { w: closed(w, sets), sets }; }))
+    )
+      .filter(({ w, sets }) => sets.length || w.startedAt >= dayStart)
+      .sort((x, y) => y.w.startedAt - x.w.startedAt);
+    const allSets = [...c.sets.filter((s) => s.at >= dayStart), ...earlier.flatMap((e) => e.sets)];
+    const activeSec =
+      earlier.reduce((t, { w, sets }) => t + spentSec(w, sets, Math.max(w.startedAt, dayStart)), 0) +
+      (c.workout ? spentSec({ ...c.workout, endedAt: undefined }, c.sets.filter((s) => s.at >= dayStart), Math.max(c.workout.startedAt, dayStart)) : 0);
+
     const sections: Section[] = [];
-    if (c.workout) {
-      const w = c.workout;
+    if (allSets.length || c.workout) {
+      const exercises = new Set(allSets.map((s) => s.exercise.toLowerCase())).size;
       sections.push({
         rows: [
           row(
+            hstack(
+              [
+                stat(String(allSets.length), allSets.length === 1 ? "set" : "sets"),
+                stat(String(exercises), exercises === 1 ? "exercise" : "exercises"),
+                stat(minutes(activeSec), "working out"),
+              ],
+              { gap: 8 },
+            ),
+          ),
+        ],
+      });
+    }
+    if (c.workout) {
+      const w = c.workout;
+      sections.push({
+        title: "Now",
+        rows: [
+          row(
             leftRight(
-              vstack([text(workoutName(w), { style: "title2", bold: true }), { t: "stopwatch", startedAt: w.startedAt, label: "Started", style: "digits", tone: "secondary" }], { gap: 2 }),
-              text(`${c.sets.length} sets`, { style: "headline", tone: "accent" }),
+              vstack([text(workoutName(w, c.sets), { style: "title2", bold: true }), { t: "stopwatch", startedAt: w.startedAt, label: "Started", style: "digits", tone: "secondary" }], { gap: 2 }),
+              text(c.sets.length ? `${c.sets.length} ${c.sets.length === 1 ? "set" : "sets"}` : "No sets yet", { style: "headline", tone: c.sets.length ? "accent" : "secondary" }),
             ),
           ),
         ],
@@ -462,11 +586,25 @@ const SCREENS: Record<string, (b: B, args: any) => Promise<Omit<Screen, "state">
           row(button("Finish workout", { kind: "mutation", name: "training:finishWorkout" }, { style: "destructive", confirm: { title: "Finish this workout?", button: "Finish and save to Health" } })),
         ],
       });
-    } else {
+    }
+    earlier.forEach(({ w, sets }) => {
+      const length = minutes(spentSec(w, sets, Math.max(w.startedAt, dayStart)));
+      sections.push({
+        id: `done-${w._id}`,
+        title: `${workoutName(w, sets)} · ${length}`,
+        rows: [
+          ...(sets.length
+            ? grouped(sets).map(([name, ss]) => row(leftRight(text(name), text(setsLine(ss), { mono: true, tone: "secondary" })), { id: `${w._id}-${name}` }))
+            : [row(text("No sets", { tone: "secondary" }))]),
+          row(text("Details", { tone: "accent" }), { id: `${w._id}-open`, tap: { kind: "open", screen: "workout", args: { workoutId: w._id }, title: workoutName(w, sets) } }),
+        ],
+      });
+    });
+    if (!c.workout && !earlier.length) {
       sections.push({
         rows: [
           row(
-            vstack([text("No workout yet today", { style: "headline" }), text("Tell the coach what you're doing (\"I'm doing legs today\"), or log a set below.", { tone: "secondary" })], { gap: 8, pad: 6 }),
+            vstack([text("Nothing yet today", { style: "headline" }), text("Tell the coach what you're doing (\"I'm doing legs today\"), or log a set below.", { tone: "secondary" })], { gap: 8, pad: 6 }),
           ),
         ],
       });
@@ -505,33 +643,83 @@ const SCREENS: Record<string, (b: B, args: any) => Promise<Omit<Screen, "state">
       pad: 12,
     };
     let sections: Section[];
+    let header: Row[] = [];
     if (tab === "weight") sections = await weightSections(b);
     else {
       const workouts = (await historyFor(b.ctx, b.userId, 100)) as Array<Doc<"workouts"> & { sets: Doc<"sets">[] }>;
       if (tab === "exercises") {
-        const by = new Map<string, { n: number; last: number }>();
-        for (const s of workouts.flatMap((w) => w.sets)) {
-          const e = by.get(s.exercise) ?? { n: 0, last: 0 };
-          by.set(s.exercise, { n: e.n + 1, last: Math.max(e.last, s.at) });
+        // Each exercise: when it was last done, what that was, its trend and score.
+        const by = new Map<string, Doc<"sets">[]>();
+        for (const s of workouts.flatMap((w) => w.sets)) by.set(s.exercise, [...(by.get(s.exercise) ?? []), s]);
+        const all = [...by.entries()]
+          .map(([name, sets]) => ({ name, sets: sets.sort((x, y) => x.at - y.at), last: Math.max(...sets.map((s) => s.at)) }))
+          .map((e) => ({ ...e, trend: trendOf(e.sets) }))
+          .sort((x, y) => y.last - x.last);
+        const scored = all.filter((e) => e.trend.score !== null).map((e) => e.trend.score!).sort((x, y) => x - y);
+        if (scored.length) {
+          const overall = scored[Math.floor(scored.length / 2)];
+          header = [
+            row(
+              hstack(
+                [
+                  stat(String(overall), "overall score"),
+                  stat(String(scored.filter((x) => x > 100).length), "improving"),
+                  stat(String(scored.filter((x) => x < 100).length), "slipping"),
+                ],
+                { gap: 8 },
+              ),
+            ),
+            row(text("Each score compares your last two sessions of an exercise to your first. 100 is where you started.", { style: "caption", tone: "secondary" })),
+          ];
         }
-        const rows = [...by.entries()]
-          .sort((a, b2) => b2[1].last - a[1].last)
-          .map(([name, e]) => row(leftRight(text(name), text(`${e.n} sets`, { tone: "secondary" })), { id: name, tap: { kind: "open", screen: "exercise", args: { exercise: name }, title: name } }));
-        sections = [{ rows: rows.length ? rows : [row(text("Exercises you log show up here.", { tone: "secondary" }))] }];
-      } else {
-        const rows = workouts.map((w) => {
-          const names = [...new Set(w.sets.map((s) => s.exercise))];
-          const length = w.endedAt ? ` · ${formatDuration((w.endedAt - w.startedAt) / 1000)}` : " · in progress";
+        const rows = all.map(({ name, sets, last, trend }) => {
+          const lastWorkout = sets[sets.length - 1].workoutId;
+          const lastDay = sets.filter((s) => s.workoutId === lastWorkout);
+          const tone: Tone = trend.score === null ? "secondary" : trend.score > 100 ? "green" : trend.score < 100 ? "yellow" : "secondary";
           return row(
             vstack(
               [
-                hstack([text(workoutName(w), { style: "headline" }), spacer(), ...(w.healthKitId ? [{ t: "icon", name: "heart.fill", tone: "pink", size: 12 } as Node] : [])]),
-                { t: "text", text: "", style: "caption", tone: "secondary", ...dateText(w.startedAt) },
-                text((names.length ? names.join(", ") : "No sets") + length, { style: "subheadline", tone: "secondary", lines: 2 }),
+                leftRight(text(name, { style: "headline" }), { t: "text", text: "", style: "caption", tone: "secondary", ...dateText(last, false) } as Node),
+                hstack(
+                  [
+                    vstack(
+                      [
+                        text(`Last: ${setsLine(lastDay)}`, { style: "subheadline", tone: "secondary" }),
+                        text(trend.score === null ? "One session so far" : `Score ${trend.score} · ${trend.measure}`, { style: "subheadline", tone, bold: trend.score !== null }),
+                      ],
+                      { gap: 3, grow: true },
+                    ),
+                    ...(trend.points.length > 1
+                      ? [vstack([{ t: "chart", points: trend.points, xIsDate: true, includesZero: false, height: 36, tone, spark: true } as Node], { width: 96 })]
+                      : []),
+                  ],
+                  { gap: 10 },
+                ),
+              ],
+              { gap: 3 },
+            ),
+            { id: name, tap: { kind: "open", screen: "exercise", args: { exercise: name }, title: name } },
+          );
+        });
+        sections = [...(header.length ? [{ rows: header }] : []), { rows: rows.length ? rows : [row(text("Exercises you log show up here.", { tone: "secondary" }))] }];
+      } else {
+        const open = (await currentFor(b.ctx, b.userId)).workout?._id;
+        const rows = workouts.map((w0) => {
+          const w = w0._id === open ? w0 : { ...closed(w0, w0.sets), sets: w0.sets };
+          const length = w.endedAt ? minutes(spentSec(w, w.sets)) : "in progress";
+          const byExercise = grouped(w.sets);
+          const lines = byExercise.slice(0, 5).map(([name, ss]) => leftRight(text(name, { style: "subheadline" }), text(setsLine(ss), { style: "subheadline", tone: "secondary", mono: true })));
+          return row(
+            vstack(
+              [
+                hstack([text(workoutName(w, w.sets), { style: "headline" }), spacer(), ...(w.healthKitId ? [{ t: "icon", name: "heart.fill", tone: "pink", size: 12 } as Node] : [])]),
+                hstack([{ t: "text", text: "", style: "caption", tone: "secondary", ...dateText(w.startedAt) } as Node, text(` · ${length} · ${w.sets.length} ${w.sets.length === 1 ? "set" : "sets"}`, { style: "caption", tone: "secondary" })], { gap: 0 }),
+                ...(lines.length ? lines : [text("No sets", { style: "subheadline", tone: "secondary" })]),
+                ...(byExercise.length > 5 ? [text(`and ${byExercise.length - 5} more`, { style: "caption", tone: "secondary" })] : []),
               ],
               { gap: 4 },
             ),
-            { id: w._id, tap: { kind: "open", screen: "workout", args: { workoutId: w._id }, title: workoutName(w) } },
+            { id: w._id, tap: { kind: "open", screen: "workout", args: { workoutId: w._id }, title: workoutName(w, w.sets) } },
           );
         });
         sections = [{ rows: rows.length ? rows : [row(text("Workouts you log show up here.", { tone: "secondary" }))] }];
@@ -550,7 +738,7 @@ const SCREENS: Record<string, (b: B, args: any) => Promise<Omit<Screen, "state">
     if (w.endedAt) info.push(row({ t: "labeled", label: "Duration", value: formatDuration((w.endedAt - w.startedAt) / 1000) }));
     info.push(row({ t: "labeled", label: "Apple Health", value: w.healthKitId ? "Saved" : "Not saved yet" }));
     return {
-      title: workoutName(w),
+      title: workoutName(w, w.sets),
       root: {
         t: "list",
         sections: [
@@ -706,7 +894,7 @@ async function weightSections(b: B): Promise<Section[]> {
       hstack(
         [
           { t: "input", key: "weight", placeholder: "Today's weight", keyboard: "decimal", grow: true },
-          button("Log", { kind: "mutation", name: "training:logBodyWeight", args: { weight: { $input: "weight" }, unit } }, { style: "plain", tone: "accent" }),
+          button("Log", { kind: "mutation", name: "training:logBodyWeight", args: { weight: { fromInput: "weight" }, unit } }, { style: "plain", tone: "accent" }),
         ],
         { gap: 8 },
       ),

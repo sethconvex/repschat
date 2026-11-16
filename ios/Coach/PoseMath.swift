@@ -311,8 +311,11 @@ struct RepTracker {
   private var counters: [String: RepCounter] = Dictionary(
     uniqueKeysWithValues: RepTracker.signals.map { ($0.key, RepCounter(minRange: $0.minRange)) })
   private(set) var lastSet: FinishedSet?
+  /// The signals whose counter counted a rep on the latest update (RepAnalyzer cuts the rep out).
+  private(set) var fired: [String] = []
 
   mutating func update(_ m: PoseMeasures, at t: Double) {
+    fired = []
     // The movement stopped: that's the set, and every count starts over (the other measures
     // were swinging along with it).
     if let lead = current(at: t), lead.secondsSinceLast > Self.setGap {
@@ -322,7 +325,7 @@ struct RepTracker {
     for s in Self.signals {
       guard var c = counters[s.key] else { continue }
       if let last = c.lastRepAt, t - last > Self.setGap { c.reset() }
-      if let v = s.value(m) { c.add(v, at: t) }
+      if let v = s.value(m), c.add(v, at: t) { fired.append(s.key) }
       counters[s.key] = c
     }
   }

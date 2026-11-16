@@ -1,6 +1,8 @@
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
 import { vPoseReading } from "./poseShape";
+import { repFeatureFields, vRepFeatures, vRepSource } from "./repShape";
+import { awayTables } from "./awaySchema";
 
 export const vMeasure = v.union(v.literal("reps"), v.literal("time"), v.literal("distance"));
 
@@ -35,6 +37,8 @@ export const setFields = {
 };
 
 export default defineSchema({
+  // The weekly plan, morning check-ins, daily health numbers and watch links (convex/awaySchema.ts).
+  ...awayTables,
   // Load tests (convex/loadtest.ts): a burst of throwaway users all talking at once.
   loadRuns: defineTable({
     label: v.string(),
@@ -49,15 +53,26 @@ export default defineSchema({
     weightUnit: v.optional(v.union(v.literal("lb"), v.literal("kg"))),
     // ElevenLabs voice for the coach.
     voiceId: v.optional(v.string()),
+    // The strong model's last call for this user, which refreshed its prompt cache (agent.ts, keepWarm).
+    strongCalledAt: v.optional(v.number()),
     // The coach's agent thread (@convex-dev/agent): the model's view of the conversation.
     threadId: v.optional(v.string()),
     // Showcase: crash each turn once, right after the model answers (convex/modelCalls.ts).
     chaos: v.optional(v.boolean()),
     // A demo account from "Try it without an account": smaller budget, no email until they add one.
     demo: v.optional(v.boolean()),
+    // Minutes east of UTC, from the local time the phone sends with each thing said. "Today"
+    // starts at the user's own midnight (convex/ui.ts).
+    utcOffsetMin: v.optional(v.number()),
+    // For comparing models on test accounts: the coach's model for this user, and thinking off.
+    coachModel: v.optional(v.string()),
+    coachThinkingOff: v.optional(v.boolean()),
+    // The weekly planner and morning check-in run for this user (convex/planner.ts).
+    planner: v.optional(v.boolean()),
   })
     .index("by_email", ["email"])
-    .index("by_demo", ["demo"]),
+    .index("by_demo", ["demo"])
+    .index("by_planner", ["planner"]),
 
   // One coach turn: what the user said (plus anything said while it ran) and everything the
   // coach did about it, driven by a workflow (convex/turns.ts).
@@ -90,6 +105,14 @@ export default defineSchema({
     generating: v.optional(v.number()),
     // The reply was a sayIf case, matched on what the tools came to.
     saidCase: v.optional(v.object({ when: v.string(), text: v.string() })),
+    // The app that asked plays streamed replies (conversation.ts, `stream`).
+    streams: v.optional(v.boolean()),
+    // The app fetches each streamed sentence's audio itself, as soon as the sentence is saved
+    // (http.ts, /speech), so the server doesn't record it first (turnSpeech.ts, streamPart).
+    audioByPhone: v.optional(v.boolean()),
+    // The reply message this turn streams into, and the sentences already sent to it (heard).
+    streamMessageId: v.optional(v.id("messages")),
+    streamed: v.optional(v.array(v.string())),
     // Chaos already crashed this turn once.
     crashed: v.optional(v.boolean()),
     startedAt: v.number(),
@@ -249,6 +272,47 @@ export default defineSchema({
     .index("by_workout", ["workoutId", "at"])
     .index("by_user_exercise", ["userId", "exercise", "at"]),
 
+  // One row per rep the phone's camera counted, with what it measured (convex/reps.ts). Numbers
+  // only. `clientSetId` is the phone's id for the camera's set; `setId` is the logged set it
+  // turned out to be, filled in when the coach or the app logs it.
+  reps: defineTable({
+    userId: v.id("users"),
+    clientSetId: v.string(),
+    workoutId: v.optional(v.id("workouts")),
+    setId: v.optional(v.id("sets")),
+    exercise: v.optional(v.string()),
+    // The measure the phone counted on ("knee", "hip"; RepTracker.signals in PoseMath.swift).
+    signal: v.optional(v.string()),
+    ...repFeatureFields,
+    engine: v.string(),
+    build: v.optional(v.string()),
+    source: vRepSource,
+  })
+    .index("by_user_set", ["userId", "clientSetId", "index"])
+    .index("by_user_started", ["userId", "startedAt"])
+    .index("by_set", ["setId"])
+    .index("by_workout", ["workoutId", "startedAt"]),
+
+  // The camera's count of a logged set next to the user's, for the rep-count evals
+  // (convex/repEvals.ts). "corrected": the user changed the count; "logged": it was logged that way.
+  repLabels: defineTable({
+    userId: v.id("users"),
+    setId: v.id("sets"),
+    clientSetId: v.string(),
+    exercise: v.string(),
+    countedByCamera: v.number(),
+    countedByUser: v.number(),
+    how: v.union(v.literal("logged"), v.literal("corrected")),
+    engine: v.string(),
+    build: v.optional(v.string()),
+    // The rep rows as they were when labeled.
+    reps: v.array(vRepFeatures),
+    at: v.number(),
+  })
+    .index("by_set", ["setId"])
+    .index("by_user_at", ["userId", "at"])
+    .index("by_at", ["at"]),
+
   // Open-ended stopwatches: "I'm starting my plank" ... "done".
   activities: defineTable({
     userId: v.id("users"),
@@ -379,8 +443,19 @@ export default defineSchema({
     audioUrl: v.optional(v.string()),
     // A user message's turn (for the X-ray).
     turnId: v.optional(v.id("turns")),
+    // The app's own ID for a user message (conversation.ts, vSay).
+    clientId: v.optional(v.string()),
+    // A note typed by someone watching through a share link (convex/watch.ts): their name.
+    from: v.optional(v.string()),
     // A quick acknowledgement ("Starting a timer.") spoken before the real reply.
     ack: v.optional(v.boolean()),
+    // A reply streamed as the model writes it: one part per sentence, each played once its
+    // recording is ready (`ready`; no audioUrl then means the phone's own voice). `streaming`
+    // until the turn is done (convex/turnSpeech.ts, streamPart).
+    // `claimed`: its recording has begun (by the app's /speech request or the server), so it's
+    // made only once.
+    parts: v.optional(v.array(v.object({ text: v.string(), audioUrl: v.optional(v.string()), ready: v.boolean(), claimed: v.optional(v.boolean()) }))),
+    streaming: v.optional(v.boolean()),
     at: v.number(),
   })
     .index("by_user_at", ["userId", "at"])

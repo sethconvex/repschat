@@ -20,7 +20,7 @@ export type DateStyle = "date" | "dateTime" | "relative";
 
 /** What a button (or a tapped row) does. */
 export type Action =
-  // A public Convex mutation, with its args. `{ "$input": "key" }` in args is replaced by the
+  // A public Convex mutation, with its args. `{ fromInput: "key" }` in args is replaced by the
   // value of the input with that key on this screen (a number if it reads as one).
   | { kind: "mutation"; name: string; args?: Record<string, unknown> }
   // Say this to the coach, as if typed.
@@ -86,11 +86,12 @@ export type Node = Base &
     | { t: "button"; label?: string; icon?: string; style?: "primary" | "secondary" | "plain" | "destructive" | "chip"; tone?: Tone; action: Action; confirm?: Confirm; size?: "small" | "regular" | "large" }
     // Choose one; the choice is the screen's state `key`, so the screen is built again with it.
     | { t: "picker"; key: string; value: string; options: Array<{ value: string; label: string }> }
-    // A text box. Its value is the screen input `key`, for actions to use ({ "$input": key }).
+    // A text box. Its value is the screen input `key`, for actions to use ({ fromInput: key }; Convex values reject field names that start with "$").
     // With `stateKey`, typing also sets that state (a search box), so the screen rebuilds.
     | { t: "input"; key: string; placeholder: string; keyboard?: "text" | "number" | "decimal"; stateKey?: string; submit?: Action }
     | { t: "labeled"; label: string; value: string; date?: number; dateStyle?: DateStyle }
-    | { t: "chart"; points: Array<{ x: number; y: number }>; xIsDate?: boolean; includesZero?: boolean; height?: number; tone?: Tone; caption?: string }
+    // `spark`: a small trend line with no axes or points, for a row in a list.
+    | { t: "chart"; points: Array<{ x: number; y: number }>; xIsDate?: boolean; includesZero?: boolean; height?: number; tone?: Tone; caption?: string; spark?: boolean }
     // A native grouped list. Rows open a screen or act when tapped, and can swipe.
     | { t: "list"; sections: Section[]; searchKey?: string; searchValue?: string }
     // Folded away until tapped; the app keeps whether it's open.

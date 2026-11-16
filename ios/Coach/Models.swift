@@ -178,7 +178,19 @@ struct ChatMessage: Decodable, Identifiable, Hashable {
   let ack: Bool?
   /// Exercises the reply explains; their pictures show under it.
   let shows: [String]?
+  /// A streamed reply: its sentences as they're written, each played once `ready`
+  /// (convex/turnSpeech.ts). `streaming` until the turn is done.
+  let parts: [Part]?
+  let streaming: Bool?
+  /// The app's own ID for a message it sent (agent:talk), to find it in the live list.
+  let clientId: String?
   var id: String { _id }
+
+  struct Part: Decodable, Hashable {
+    let text: String
+    let audioUrl: String?
+    let ready: Bool
+  }
 }
 
 // MARK: - Formatting

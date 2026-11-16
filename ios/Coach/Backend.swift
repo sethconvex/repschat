@@ -76,10 +76,10 @@ actor SessionRefresher {
     let tokens: TokenBundle?
   }
 
-  func validBundle() async throws -> TokenBundle {
+  func validBundle(minLeft: TimeInterval = 60) async throws -> TokenBundle {
     guard let stored = Keychain.load() else { throw AuthError.noSession }
-    // Reuse the access token while it has a minute left.
-    if let exp = jwtExpiry(stored.accessToken), exp > Date().addingTimeInterval(60) {
+    // Reuse the access token while it has a minute left (or `minLeft`).
+    if let exp = jwtExpiry(stored.accessToken), exp > Date().addingTimeInterval(minLeft) {
       return stored
     }
     let result: RefreshResult
@@ -147,6 +147,12 @@ final class RepsAuthProvider: AuthProvider {
   }
 
   func extractIdToken(from authResult: TokenBundle) -> String { authResult.accessToken }
+
+  /// An access token for a plain HTTP request to the deployment (Voice.swift, SpeechFetcher).
+  /// One request needs only a few seconds of it, so it isn't refreshed as eagerly.
+  func accessToken() async -> String? {
+    try? await refresher.validBundle(minLeft: 15).accessToken
+  }
 }
 
 // MARK: - Backend
@@ -154,6 +160,9 @@ final class RepsAuthProvider: AuthProvider {
 let convexURL: String =
   (Bundle.main.object(forInfoDictionaryKey: "CoachConvexURL") as? String)
   ?? "https://grand-loris-783.convex.cloud"
+
+/// The deployment's HTTP actions (convex/http.ts).
+let convexSiteURL = convexURL.replacingOccurrences(of: ".convex.cloud", with: ".convex.site")
 
 /// The app's Convex clients: `client` carries the user's session, `anon` runs the sign-in mutations.
 enum Backend {
@@ -203,6 +212,11 @@ extension ConvexClient {
   /// the correct format". Every call that ignores the result goes through here instead.
   func run(_ name: String, with args: [String: ConvexEncodable?]? = nil) async throws {
     let _: Discarded = try await mutation(name, with: args)
+  }
+
+  /// Run an action whose result the caller doesn't need.
+  func runAction(_ name: String, with args: [String: ConvexEncodable?]? = nil) async throws {
+    let _: Discarded = try await action(name, with: args)
   }
 
   func run(

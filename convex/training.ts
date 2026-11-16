@@ -23,21 +23,35 @@ import { displayOf } from "./ui";
 import { postAfterLines } from "./turnSpeech";
 import { activeRun, adjust as adjustRoutine, control as routineControl, describeRun, holdPast, startRun } from "./routineRun";
 import { allExercises, describeRoutine, matchExercise } from "./library";
+import { describeRepSets, forgetSetReps, linkCameraReps, refreshLabel } from "./reps";
 
 const DAY = 24 * 60 * 60 * 1000;
 type SetFields = Omit<Doc<"sets">, "_id" | "_creationTime" | "userId" | "workoutId" | "at">;
 
 // ---------- helpers ----------
 
+/** How long a workout stays open with nothing happening in it. */
+const IDLE_MS = 45 * 60 * 1000;
+
+/**
+ * The workout going on now: the latest one, unless it was finished or nothing has happened in
+ * it for IDLE_MS (no set, and no timer, stopwatch or routine running). A workout the coach
+ * started on a misheard word, or one left open after the last set, isn't still going.
+ */
 async function openWorkout(ctx: QueryCtx, userId: Id<"users">) {
   const latest = await ctx.db
     .query("workouts")
     .withIndex("by_user_started", (q) => q.eq("userId", userId))
     .order("desc")
     .first();
-  // A workout left open for 12 hours was forgotten, not still going.
   if (!latest || latest.endedAt !== undefined) return null;
-  return Date.now() - latest.startedAt < 12 * 60 * 60 * 1000 ? latest : null;
+  const lastSet = await ctx.db.query("sets").withIndex("by_workout", (q) => q.eq("workoutId", latest._id)).order("desc").first();
+  if (Date.now() - Math.max(latest.startedAt, lastSet?.at ?? 0) < IDLE_MS) return latest;
+  if ((await runningTimers(ctx, userId)).length || (await openActivities(ctx, userId)).length) return latest;
+  for (const status of ["preparing", "running", "waiting", "paused"] as const) {
+    if (await ctx.db.query("routineRuns").withIndex("by_user_status", (q) => q.eq("userId", userId).eq("status", status)).first()) return latest;
+  }
+  return null;
 }
 
 export async function ensureWorkout(ctx: MutationCtx, userId: Id<"users">) {
@@ -93,7 +107,9 @@ export async function addSets(ctx: MutationCtx, userId: Id<"users">, fields: Set
   const now = Date.now();
   const n = Math.max(1, Math.min(Math.round(count), 20));
   for (let i = 0; i < n; i++) {
-    await ctx.db.insert("sets", { ...fields, exercise, userId, workoutId, at: now + i });
+    const setId = await ctx.db.insert("sets", { ...fields, exercise, userId, workoutId, at: now + i });
+    // The reps the camera just counted are this set's (convex/reps.ts).
+    if (n === 1) await linkCameraReps(ctx, setId);
   }
   return describeSet({ ...fields, exercise }) + (n > 1 ? `, ${n} sets` : "");
 }
@@ -332,6 +348,8 @@ export const updateSet = mutation({
     const s = await ctx.db.get(setId);
     if (!s || s.userId !== userId) throw new Error("Not found");
     await ctx.db.patch(setId, patch);
+    // A count changed by hand is the user's count, a label for the camera's (convex/reps.ts).
+    if (patch.reps !== undefined) await refreshLabel(ctx, setId, patch.reps);
   },
 });
 
@@ -342,6 +360,7 @@ export const deleteSet = mutation({
     const s = await ctx.db.get(setId);
     if (!s || s.userId !== userId) throw new Error("Not found");
     await ctx.db.delete(setId);
+    await forgetSetReps(ctx, setId);
   },
 });
 
@@ -588,7 +607,25 @@ export const saveReply = internalMutation({
     const t = await ctx.db.get(turnId);
     if (!t || t.replied) return false;
     if (replyTo && (t.replyTo !== replyTo || t.injected)) return false;
-    await ctx.db.insert("messages", { userId: t.userId, role: "coach", replyTo: t.replyTo, ...fields, at: Date.now() });
+    const streamedTo = t.streamMessageId ? await ctx.db.get(t.streamMessageId) : null;
+    if (streamedTo) {
+      // Streamed: the sentences were said as they came. Words not among them (a sayIf case,
+      // "Sorry, I lost my train of thought") are said after them.
+      const parts = [...(streamedTo.parts ?? [])];
+      const said = parts.map((p) => p.text).join(" ").replace(/\s+/g, " ");
+      if (fields.text.trim() && !said.includes(fields.text.replace(/\s+/g, " ").trim())) {
+        parts.push({ text: fields.text, ready: true, ...(fields.audioUrl ? { audioUrl: fields.audioUrl } : {}) });
+      }
+      await ctx.db.patch(streamedTo._id, {
+        text: parts.map((p) => p.text).join(" "),
+        parts,
+        streaming: false,
+        actions: fields.actions,
+        ...(fields.shows ? { shows: fields.shows } : {}),
+      });
+    } else {
+      await ctx.db.insert("messages", { userId: t.userId, role: "coach", replyTo: t.replyTo, ...fields, at: Date.now() });
+    }
     await ctx.db.patch(turnId, { replied: true, ...(fromCase ? { saidCase: { when: fromCase, text: fields.text } } : {}) });
     // The model's thread gets the case that was said, as its own words, so it knows what was heard.
     if (fromCase) {
@@ -753,6 +790,7 @@ export const toolRemoveSet = internalMutation({
     const s = await pickSet(ctx, userId, setOf, number);
     if (!s) return setOf ? `No ${number ? `set ${number} of ` : ""}${setOf} logged today.` : "Nothing to remove.";
     await ctx.db.delete(s._id);
+    await forgetSetReps(ctx, s._id);
     return `Removed ${describeSet(s)}`;
   },
 });
@@ -766,6 +804,7 @@ export const toolEditSet = internalMutation({
     if (!s) return "No such set to change.";
     const patch = { ...changes, ...(changes.exercise ? { exercise: await canonicalName(ctx, userId, changes.exercise) } : {}) };
     await ctx.db.patch(s._id, patch);
+    if (changes.reps !== undefined) await refreshLabel(ctx, s._id, changes.reps);
     return `Changed that set to ${describeSet({ ...s, ...patch })}`;
   },
 });
@@ -977,7 +1016,12 @@ export const currentUserId = internalQuery({
 export const coachContext = internalQuery({
   // `since`: when the current turn began. Sets logged after it are marked as the turn's own.
   args: { userId: v.id("users"), since: v.optional(v.number()) },
-  handler: async (ctx, { userId, since }) => {
+  handler: async (ctx, { userId, since }) => coachContextFor(ctx, userId, since),
+});
+
+/** The state the coach is shown before each model call (coachPrompt.ts, currentState). */
+export async function coachContextFor(ctx: QueryCtx, userId: Id<"users">, since?: number) {
+  {
     const user = await ctx.db.get(userId);
     const workout = await openWorkout(ctx, userId);
     const routine = workout?.routineId ? await ctx.db.get(workout.routineId) : null;
@@ -1040,6 +1084,7 @@ export const coachContext = internalQuery({
       })(),
       display: await displayOf(ctx, userId),
       goals: await describeGoals(ctx, userId, now),
+      cameraSets: await describeRepSets(ctx, userId, workout, sets),
       stopwatches: activities.map((a) => `${a.exercise}, running ${Math.round((now - a.startedAt) / 1000)}s`),
       recentDays: [...byDay].map(([day, rows]) => `${day}: ${summarizeSets(rows.reverse()).join("; ")}`),
       routines: routines.map(describeRoutine),
@@ -1049,8 +1094,8 @@ export const coachContext = internalQuery({
         : null,
       messages: messages.reverse().map((m) => ({ role: m.role, text: m.text, actions: m.actions ?? [], id: m._id })),
     };
-  },
-});
+  }
+}
 
 /** For CLI tests: the reply to a message and how long it took, in ms. */
 export const replyFor = internalQuery({

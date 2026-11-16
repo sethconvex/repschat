@@ -1,0 +1,247 @@
+// Picks the model for a turn. The first model call goes to the fast model, and at the same time
+// Jev (the gateway's decision model, ~100ms) reads what the user said, the last few lines and a
+// short form of the app state (askJev), and judges whether the turn needs careful reasoning. If it does, the fast model's request is cancelled before it has sent
+// anything back, and the same request goes to the strong model. The rest of the turn's calls use
+// whichever model was picked. Nothing the fast model started is ever saved or spoken: its stream
+// is dropped before the agent, the meter or the speech see a single part.
+//
+// A turn routes only when COACH_STRONG_MODEL is set and the user has no model of their own.
+
+import { experimental_decide as decide, type LanguageModelMiddleware } from "ai";
+import { convexGateway } from "@convex-dev/ai-sdk-provider";
+
+export const STRONG_MODEL = process.env.COACH_STRONG_MODEL;
+const JEV = process.env.COACH_JEV_MODEL ?? "typesafe/jev-1.13";
+// "strong": send the first call to the strong model too, and cancel whichever Jev doesn't pick.
+// Hard turns skip Jev's wait; every turn pays for a strong-model request it may throw away.
+const RACE_STRONG = process.env.COACH_ROUTE_RACE === "strong";
+
+export type Turn = { role: "user" | "assistant"; text: string };
+
+// The two ways the app's state has been attached to a user turn: inside <app_state> tags (now),
+// and, in older turns, everything after this line.
+const OLD_STATE = "\n[From the app, not the user. Current state:]\n";
+
+/** A user turn's own words, and the app state attached to it (empty when there is none). */
+export function splitState(text: string): { said: string; state: string } {
+  const states: string[] = [];
+  let said = text.replace(/<app_state>([\s\S]*?)<\/app_state>/g, (_m, s: string) => {
+    states.push(s.trim());
+    return "";
+  });
+  const i = said.indexOf(OLD_STATE);
+  if (i >= 0) {
+    states.push(said.slice(i + OLD_STATE.length).trim());
+    said = said.slice(0, i);
+  }
+  return { said: said.trim(), state: states.join("\n") };
+}
+
+/**
+ * The parts of the app state that change what a reply must do: the workout and its sets (the
+ * last few of each exercise), what this reply already logged, a running routine, timers, heart
+ * rate, the camera, and what the app said aloud. Settings, saved routines and older history are
+ * left out; a lookup tool reads them when a reply needs them.
+ */
+export function compactState(state: string): string[] {
+  const out: string[] = [];
+  const keep = /^(Workout in progress|Logged by your own tool calls|Routine "|Heart rate:|Stopwatches running|Countdowns running|Camera asked for|Since they spoke|Never said aloud|Goals:)/;
+  for (const raw of state.split("\n")) {
+    const line = raw.trim();
+    if (!keep.test(line) || /^Goals: none/.test(line)) continue;
+    if (line.startsWith("Workout in progress")) {
+      // Each exercise's sets, cut to the last three, so repeats and totals stay visible.
+      out.push(
+        line.replace(/\(([^()]*)\)/g, (m, sets: string) => {
+          const all = sets.split(", ");
+          return all.length > 3 ? `(… ${all.slice(-3).join(", ")})` : m;
+        }).slice(0, 900),
+      );
+    } else out.push(line.slice(0, 400));
+  }
+  return out;
+}
+
+/** What Jev reads: the last few lines of the conversation, what the user just said, and (when the setup asks) the app state. */
+export function jevInput(turns: Turn[], withState: boolean) {
+  const lines: string[] = [];
+  let state = "";
+  for (const t of turns) {
+    if (t.role === "user") {
+      const s = splitState(t.text);
+      if (s.state) state = s.state;
+      // Tool results ride at the start of the next user turn; they are the app's, not the user's.
+      const own = s.said.split("\n").filter((l) => !l.startsWith("← ")).join(" ").trim();
+      if (own) lines.push(`user: ${own.slice(0, 400)}`);
+    } else {
+      // The spoken words and tool calls come last; earlier text is the model's thinking.
+      const text = t.text.replace(/\s+/g, " ").trim();
+      if (text) lines.push(`coach: ${text.length > 300 ? `…${text.slice(-300)}` : text}`);
+    }
+  }
+  const last = turns.at(-1);
+  const userJustSaid = last?.role === "user" ? (lines.pop() ?? "").replace(/^user: /, "") : "";
+  return { recent: lines.slice(-6), userJustSaid, ...(withState ? { appState: compactState(state) } : {}) };
+}
+
+/** The model's prompt as Jev reads it, rendered like the X-ray's request (convex/xray.ts). */
+function turnsOf(prompt: any[]): Turn[] {
+  const turns: Turn[] = [];
+  for (const m of prompt) {
+    if (m.role === "system") continue;
+    const role = m.role === "assistant" ? "assistant" : "user";
+    const text = (Array.isArray(m.content) ? m.content : [{ type: "text", text: String(m.content ?? "") }])
+      .map((p: any) => {
+        switch (p.type) {
+          case "text":
+            return String(p.text);
+          case "reasoning":
+            return `(thinking) ${p.text ?? ""}`;
+          case "tool-call":
+            return `→ ${p.toolName}(${typeof p.input === "string" ? p.input : JSON.stringify(p.input ?? {})})`;
+          case "tool-result": {
+            const o = p.output;
+            return `← ${o?.type === "text" || o?.type === "error-text" ? o.value : JSON.stringify(o?.value ?? o ?? "")}`;
+          }
+          default:
+            return "";
+        }
+      })
+      .filter(Boolean)
+      .join("\n");
+    // The provider joins consecutive turns of one side (tool results, the user's words, the state).
+    const prev = turns.at(-1);
+    if (prev && prev.role === role) prev.text += `\n${text}`;
+    else turns.push({ role, text });
+  }
+  return turns;
+}
+
+type Question = { type: "boolean"; instructions: string; criteria?: { true: string; false: string } };
+/** What Jev is asked: whether it reads the app state, and its questions (any one that says yes sends the turn on). */
+type Setup = { withState: boolean; questions: Record<string, Question> };
+
+export const SETUPS: Record<string, Setup> = {
+  // The first version: a question about difficulty, asked of the conversation alone.
+  baseline: {
+    withState: false,
+    questions: {
+      hard: {
+        type: "boolean",
+        instructions:
+          "A voice workout coach answers this. A fast model handles logging sets, timers, simple edits and 'what's next'. Does answering well need careful reasoning: planning a workout, weighing injuries or history, comparing data over time, or changing several things at once?",
+      },
+    },
+  },
+  // With the app state, Jev can see when a plain-sounding request doesn't fit the session, and
+  // the criteria name the plain turns too, so greetings and cut-off speech stay on the fast model.
+  reason: {
+    withState: true,
+    questions: {
+      reason: {
+        type: "boolean",
+        instructions: "A voice workout coach answers what the user just said. A fast model handles plain turns well. Does answering well need careful reasoning?",
+        criteria: {
+          true: "Planning or changing a workout, weighing an injury, pain or history, comparing data over time, a set that doesn't fit the session's focus or plan, judging a live reading such as heart rate against a target, or several changes at once.",
+          false: "Logging a set that fits the session, a timer, what's next on the plan, a greeting or small talk, an off-topic question, or speech that was cut off.",
+        },
+      },
+    },
+  },
+};
+
+export const SETUP = process.env.COACH_JEV_SETUP ?? "reason";
+// Jev's probability that the turn needs the strong model, at or above which it answers. Chosen on
+// half the eval cases (evals:routedScore) to send about a quarter of turns to the strong model.
+export const THRESHOLD = Number(process.env.COACH_JEV_THRESHOLD ?? 0.65);
+
+export type Verdict = { p: number; answers: Record<string, number>; ms: number };
+
+/** Asks Jev whether this turn needs the strong model. The live router and the eval both call this. */
+export async function askJev(turns: Turn[], opts: { setup?: string; abortSignal?: AbortSignal } = {}): Promise<Verdict> {
+  const setup = SETUPS[opts.setup ?? SETUP] ?? SETUPS.reason;
+  const t0 = Date.now();
+  const r = await decide({
+    model: convexGateway.evaluationModel(JEV),
+    state: jevInput(turns, setup.withState),
+    questions: setup.questions,
+    maxRetries: 0,
+    ...(opts.abortSignal ? { abortSignal: opts.abortSignal } : {}),
+  });
+  const answers = Object.fromEntries(Object.entries(r.answers).map(([k, a]) => [k, (a as { probability: number }).probability]));
+  return { p: Math.max(...Object.values(answers)), answers, ms: Date.now() - t0 };
+}
+
+export type Route = {
+  fast: string;
+  strong: string;
+  /** Set once Jev has answered: the model that answers this turn. */
+  chosen?: string;
+  /** Jev's probability that the turn needs the strong model, and how long it took, for the X-ray. */
+  p?: number;
+  jevMs?: number;
+  error?: string;
+  /** Whether the strong model's request started alongside the fast one's. */
+  raced?: boolean;
+};
+
+/** Strong models may not accept the fast one's options (Sonnet can't turn thinking off). */
+function forStrong(params: any) {
+  const anthropic = { ...(params.providerOptions?.anthropic ?? {}) };
+  delete anthropic.thinking;
+  return { ...params, providerOptions: { ...params.providerOptions, anthropic } };
+}
+
+export function routed(route: Route): LanguageModelMiddleware {
+  const fast = convexGateway.messages(route.fast);
+  const strong = convexGateway.messages(route.strong);
+  return {
+    specificationVersion: "v3",
+    wrapGenerate: async ({ doGenerate, params }) => {
+      // Only streamed turns race; a plain call keeps the fast model unless one was already picked.
+      if (route.chosen === route.strong) return (await strong.doGenerate(forStrong(params) as any)) as any;
+      return await doGenerate();
+    },
+    wrapStream: async ({ doStream, params }) => {
+      if (route.chosen === route.strong) return (await strong.doStream(forStrong(params) as any)) as any;
+      if (route.chosen) return await doStream();
+      const cancel = new AbortController();
+      const signal = params.abortSignal ? AbortSignal.any([params.abortSignal, cancel.signal]) : cancel.signal;
+      const fastCall = Promise.resolve(fast.doStream({ ...params, abortSignal: signal } as any));
+      // An error here is the cancel, or one the fast path will surface if it's kept.
+      fastCall.catch(() => {});
+      const cancelStrong = new AbortController();
+      const strongCall = RACE_STRONG
+        ? Promise.resolve(
+            strong.doStream(
+              forStrong({ ...params, abortSignal: params.abortSignal ? AbortSignal.any([params.abortSignal, cancelStrong.signal]) : cancelStrong.signal }) as any,
+            ),
+          )
+        : null;
+      strongCall?.catch(() => {});
+      route.raced = RACE_STRONG;
+      const t0 = Date.now();
+      let hard = false;
+      try {
+        const v = await askJev(turnsOf(params.prompt as any[]), { abortSignal: AbortSignal.timeout(1500) });
+        route.p = v.p;
+        hard = route.p >= THRESHOLD;
+      } catch (e) {
+        // No verdict: keep the fast model rather than wait.
+        route.error = e instanceof Error ? e.message : String(e);
+      }
+      route.jevMs = Date.now() - t0;
+      route.chosen = hard ? route.strong : route.fast;
+      const drop = (call: Promise<any>, c: AbortController) => {
+        c.abort();
+        call.then((r: any) => r.stream.cancel()).catch(() => {});
+      };
+      if (!hard) {
+        if (strongCall) drop(strongCall, cancelStrong);
+        return (await fastCall) as any;
+      }
+      drop(fastCall, cancel);
+      return (await (strongCall ?? strong.doStream(forStrong(params) as any))) as any;
+    },
+  };
+}

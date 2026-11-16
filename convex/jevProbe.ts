@@ -1,0 +1,41 @@
+// How fast and how sensible Jev (the gateway's decision model) is at telling a quick coach turn
+// from one that needs a stronger model. Run: npx convex run jevProbe:run
+import { experimental_decide as decide } from "ai";
+import { convexGateway } from "@convex-dev/ai-sdk-provider";
+import { internalAction } from "./_generated/server";
+
+const CASES = [
+  "fifteen",
+  "log twelve push-ups",
+  "start a ninety second timer",
+  "what's next",
+  "actually make that ten not twelve",
+  "plan me an upper body day, I did a lot of pushing yesterday and my left shoulder is sore",
+  "why is my bench stalling, I've been at 185 for three weeks",
+  "I just",
+  "swap the deadlifts for something easier on my lower back and push the rest of the routine to tomorrow",
+  "how many push-ups did I do this week compared to last week",
+];
+
+export const run = internalAction({
+  args: {},
+  handler: async () => {
+    const out: string[] = [];
+    for (const said of CASES) {
+      const t0 = Date.now();
+      const r = await decide({
+        model: convexGateway.evaluationModel("typesafe/jev-1.13"),
+        state: { recentTranscript: ["coach: Set three, go when ready."], userJustSaid: said },
+        questions: {
+          hard: {
+            type: "boolean",
+            instructions:
+              "A voice workout coach answers this. A fast model handles logging sets, timers, simple edits and 'what's next'. Does answering well need careful reasoning: planning a workout, weighing injuries or history, comparing data over time, or changing several things at once?",
+          },
+        },
+      });
+      out.push(`${Date.now() - t0}ms  p=${r.answers.hard.probability.toFixed(2)}  "${said}"`);
+    }
+    return out;
+  },
+});

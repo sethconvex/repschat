@@ -3,6 +3,7 @@
 import { convexGateway } from "@convex-dev/ai-sdk-provider";
 import { experimental_generateSpeech as generateSpeech, experimental_transcribe as transcribe, generateText } from "ai";
 import { v } from "convex/values";
+import { getServiceToken } from "convex/server";
 import { internal } from "./_generated/api";
 import { action, internalAction, type ActionCtx } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
@@ -16,7 +17,7 @@ const DEFAULT_VOICE = VOICES[0].id;
  * store the clip, and return its URL. Null on failure: the app uses the iPhone voice instead.
  */
 export async function speakText(ctx: ActionCtx, text: string, voiceId: string | null, userId: Id<"users">): Promise<string | null> {
-  const model = process.env.COACH_TTS_MODEL ?? "elevenlabs/eleven-flash-v2.5";
+  const model = TTS_MODEL();
   // A line without a recording is read by the phone's own voice, so a failed call is tried
   // again: they fail in bursts (a routine records all its lines at once). Over the user's spend
   // cap it isn't: that won't change in a second.
@@ -38,6 +39,40 @@ export async function speakText(ctx: ActionCtx, text: string, voiceId: string | 
   }
 }
 
+export const TTS_MODEL = () => process.env.COACH_TTS_MODEL ?? "elevenlabs/eleven-flash-v2.5";
+
+/**
+ * The gateway's speech response for `text`, unread, so its bytes can be passed on as they come
+ * (http.ts, /speech). Charged to the user like speakText. Throws on a failed call.
+ */
+export async function speechResponse(ctx: ActionCtx, text: string, voiceId: string | null, userId: Id<"users">): Promise<Response> {
+  const model = TTS_MODEL();
+  const host = process.env.CONVEX_INTERNAL_AI_GATEWAY_HOST || "https://ai-gateway.convex.dev";
+  // Sent while the budget reserves it, not after: the reservation is a round trip. Over the cap
+  // that's one sentence's speech at most, thrown away.
+  const call = (async () => {
+    const res = await fetch(`${host}/v1/audio/speech`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${await getServiceToken("ai-gateway")}`, "content-type": "application/json" },
+      body: JSON.stringify({ model, input: text, voice: voiceId ?? DEFAULT_VOICE, response_format: "mp3" }),
+    });
+    if (!res.ok || !res.body) throw new Error(`speech ${res.status}: ${(await res.text()).slice(0, 200)}`);
+    return res;
+  })();
+  call.catch(() => {});
+  let reserved!: () => void;
+  const ok = new Promise<void>((r) => (reserved = r));
+  // Settled at the fixed estimate, so it doesn't wait for the audio.
+  const metering = meterCost(ctx, { userId, model, action: "speech", what: text, costNanos: text.length * SPEECH_NANOS_PER_CHAR }, async () => {
+    reserved();
+    return await call;
+  });
+  metering.catch((e) => console.error("speech metering failed", e));
+  // Over the cap: meterCost throws before running; the response is dropped.
+  await Promise.race([ok, metering]);
+  return await call;
+}
+
 /**
  * Speak a finished turn's reply and post it to the transcript. Called by the final generation
  * (fast path) and by the turn's `deliver` step if that didn't happen. `saveReply` keeps only
@@ -52,11 +87,12 @@ export async function speakReply(ctx: ActionCtx, a: { turnId: Id<"turns">; speak
   const t1 = Date.now();
   // Recorded ahead while the writes ran (convex/turnSpeech.ts)? Wait for it rather than record twice.
   let ahead = await ctx.runQuery(internal.turnSpeech.forReply, { turnId: a.turnId, text: spoken });
-  while (ahead?.status === "recording" && Date.now() - t1 < 8000) {
+  while (!t.streamed && ahead?.status === "recording" && Date.now() - t1 < 8000) {
     await new Promise((r) => setTimeout(r, 100));
     ahead = await ctx.runQuery(internal.turnSpeech.forReply, { turnId: a.turnId, text: spoken });
   }
-  const audioUrl = a.speak === false ? null : (ahead?.audioUrl ?? (await speakText(ctx, spoken, voice, t.userId)));
+  // A streamed reply was recorded a sentence at a time as it was written.
+  const audioUrl = a.speak === false || t.streamed ? null : (ahead?.audioUrl ?? (await speakText(ctx, spoken, voice, t.userId)));
   const ttsMs = Date.now() - t1;
   const saved = await ctx.runMutation(internal.training.saveReply, {
     turnId: a.turnId,
@@ -74,7 +110,9 @@ export async function speakReply(ctx: ActionCtx, a: { turnId: Id<"turns">; speak
     kind: "speech",
     label: !saved
       ? "Speech discarded: you said more while it was being made"
-      : audioUrl
+      : t.streamed
+        ? "Reply finished (said as it streamed)"
+        : audioUrl
         ? "Speech (ElevenLabs via AI Gateway)"
         : a.speak === false
           ? "Speech skipped"

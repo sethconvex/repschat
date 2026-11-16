@@ -15,17 +15,34 @@ import { ConvexError, v } from "convex/values";
 import { z } from "zod";
 import { components, internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
-import { internalAction, type ActionCtx } from "./_generated/server";
-import { speakReply } from "./coach";
+import { action, internalAction, internalMutation, type ActionCtx } from "./_generated/server";
+import { getAuthUserId } from "@convex-dev/auth/server";
+import { speakReply, speakText } from "./coach";
 import { currentState, INSTRUCTIONS } from "./coachPrompt";
 import { readRequest } from "./xray";
 import { isBudgetLimit, metered } from "./budget";
 import { keyedCalls, type CallLog } from "./modelCalls";
+import { routed, STRONG_MODEL, type Route } from "./router";
 
 // Sonnet 5.5 at low effort answers in ~1.5s on the coach prompt; Opus 5.5 always reasons and
 // takes ~4.5s, too slow between sets. Override with COACH_MODEL / COACH_EFFORT.
-const MODEL = process.env.COACH_MODEL ?? "anthropic/claude-sonnet-5.5";
+// COACH_THINKING=off: a model that thinks first goes from its thoughts straight to its tool
+// calls, saying nothing, so every write cost a second call for the words (Sonnet 5.5 can't
+// turn it off on the gateway; Haiku 5.5 can).
+export const DEFAULT_MODEL = process.env.COACH_MODEL ?? "anthropic/claude-sonnet-5.5";
 const EFFORT = process.env.COACH_EFFORT ?? "low";
+const DEFAULT_THINKING_OFF = process.env.COACH_THINKING === "off";
+
+/**
+ * Where a spoken sentence ends in `text`, or -1. A sentence is at least 12 characters, so
+ * "OK." or "Mr." doesn't become a clip of its own.
+ */
+function sentenceEnd(text: string): number {
+  const re = /[.!?]["”')\]]*\s+/g;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text))) if (m.index >= 11) return m.index + m[0].length;
+  return -1;
+}
 
 const userOf = (ctx: { userId?: string }) => {
   if (!ctx.userId) throw new Error("coach tool called without a user");
@@ -140,7 +157,12 @@ const writeTools = {
   }),
   editSet: createTool({
     description: "Change or add details on a logged set, including one a timer or stopwatch logged: reps done in a timed set, a corrected weight, a different exercise.",
-    inputSchema: z.object({ ...whichSet, exercise: z.string().optional().describe("Only to change which exercise it was"), ...setFields }),
+    inputSchema: z.object({
+      ...whichSet,
+      change: z
+        .object({ exercise: z.string().optional().describe("A different exercise"), ...setFields })
+        .describe("Only what the user changed or added. Every detail left out stays as logged."),
+    }),
     outputSchema: done,
   }),
   removeSet: createTool({
@@ -289,7 +311,7 @@ export const WAIT_TOOLS = new Set<string>(Object.keys(waitTools));
 export const STEP_TOOLS = new Set<string>([...WRITE_TOOLS, ...WAIT_TOOLS]);
 
 /** Read-only tools: run inside the generation. */
-const readTools = {
+export const readTools = {
   howTo: createTool({
     description: "Show the user a picture of an exercise on their screen, and look up how to do it and its form cues.",
     inputSchema: z.object({ exercise: z.string() }),
@@ -326,6 +348,11 @@ const agentOptions = {
   callSettings: { maxOutputTokens: 1024 },
 };
 
+/** The coach's tools as a replay offers them: the same names and inputs, never run (convex/evals.ts). */
+export const replayTools = Object.fromEntries(
+  Object.entries(agentOptions.tools).map(([name, t]: [string, any]) => [name, { description: t.description, inputSchema: t.inputSchema }]),
+);
+
 /**
  * One generation for a turn. Non-streaming: the turn workflow re-reads the thread afterwards,
  * so everything the model did must be saved before this returns. Every model call is keyed
@@ -346,8 +373,42 @@ function refusingOverBudget(m: LanguageModelMiddleware): LanguageModelMiddleware
         throw e;
       }
     },
+    wrapStream: async (o) => {
+      try {
+        return await m.wrapStream!(o);
+      } catch (e) {
+        if (isBudgetLimit(e)) throw new ModelCallRefusedError("Over the AI budget", { data: (e as ConvexError<any>).data, cause: e });
+        throw e;
+      }
+    },
   };
 }
+
+/**
+ * Marks the end of the thread's history for Anthropic's prompt cache, alongside the mark on the
+ * system prompt (which covers the tools before it). The app state is sent last and changes every
+ * call, so the mark goes on the message before it: the next call, and the next step of this
+ * one, read everything up to there from the cache and send only what's new. The history window
+ * keeps its start for several turns so that prefix stays the same (turns.ts, historySize).
+ * Without an app state (the planner), the mark goes on the last message, so each step of a
+ * tool loop reads the one before it from the cache.
+ */
+export const cachedHistory: LanguageModelMiddleware = {
+  specificationVersion: "v3",
+  transformParams: async ({ params }) => {
+    const prompt = params.prompt as any[];
+    const isState = (m: any) => m.role === "user" && Array.isArray(m.content) && m.content.some((p: any) => p.type === "text" && p.text.startsWith("<app_state>"));
+    const stateAt = prompt.findLastIndex(isState);
+    let i = (stateAt === -1 ? prompt.length : stateAt) - 1;
+    // Not an assistant message: one can end in a thinking block, which can't be marked.
+    while (i >= 0 && prompt[i].role !== "user" && prompt[i].role !== "tool") i--;
+    if (i < 0) return params;
+    const m = prompt[i];
+    const marked = [...prompt];
+    marked[i] = { ...m, providerOptions: { ...m.providerOptions, anthropic: { ...m.providerOptions?.anthropic, cacheControl: { type: "ephemeral" } } } };
+    return { ...params, prompt: marked } as typeof params;
+  },
+};
 
 /** The provider's usage as the X-ray shows it: totals, plus the cache split. */
 function tokenCounts(u: any) {
@@ -392,25 +453,75 @@ const markNote = (agoMs: number) =>
 export const generate = internalAction({
   args: { turnId: v.id("turns"), speak: v.optional(v.boolean()), localTime: v.optional(v.string()) },
   returns: v.null(),
-  handler: async (ctx, { turnId, speak, localTime }): Promise<null> => {
-    const actionAt = Date.now();
-    // beginGeneration claims the turn's model call. If another generate holds it, wait for that
-    // one, then the workflow reads the thread again and goes on from what it did.
-    const t: Began | { busy: true } | null = await ctx.runMutation(internal.turns.beginGeneration, { turnId });
-    if (!t) return null;
-    if ("busy" in t) {
-      while (Date.now() - actionAt < 60_000 && (await ctx.runQuery(internal.turns.generatingNow, { turnId }))) {
-        await new Promise((r) => setTimeout(r, 100));
-      }
-      return null;
-    }
-    try {
-      return await generateOnce(ctx, { turnId, speak, localTime, actionAt, t });
-    } finally {
-      await ctx.runMutation(internal.turns.releaseGeneration, { turnId });
-    }
+  handler: async (ctx, args): Promise<null> => runGeneration(ctx, args),
+});
+
+/**
+ * The phone starts its turn's first model call itself, right after `say` returns, instead of
+ * waiting for the scheduler to run `generate` (150 to 250ms). The workflow still runs its own
+ * generate step, which finds this one holding the turn and goes on from what it did.
+ */
+export const start = action({
+  args: { messageId: v.id("messages"), speak: v.optional(v.boolean()), localTime: v.optional(v.string()) },
+  returns: v.null(),
+  handler: async (ctx, { messageId, ...args }): Promise<null> => {
+    // Typed for a different convex version than this one, so the action ctx is passed as any.
+    const userId = (await getAuthUserId(ctx as any)) as Id<"users"> | null;
+    if (!userId) throw new Error("Not signed in");
+    const turnId = await ctx.runQuery(internal.turns.turnOfMessage, { messageId, userId });
+    if (!turnId) return null;
+    return await runGeneration(ctx, { turnId, ...args });
   },
 });
+
+/**
+ * What the app calls when the user says something: saves it (conversation.say) and makes the
+ * turn's first model call, in one round trip. The app finds its message by `clientId` and the
+ * reply by that message, so it doesn't wait for this to return.
+ */
+export const talk = action({
+  // `audio: "phone"`: the app fetches each streamed sentence's audio itself (http.ts, /speech).
+  args: { text: v.string(), clientId: v.string(), speak: v.optional(v.boolean()), localTime: v.optional(v.string()), audio: v.optional(v.literal("phone")) },
+  // Not null: the app's "result not needed" decoder takes any JSON value but fails on null.
+  returns: v.boolean(),
+  handler: async (ctx, { text, clientId, speak, localTime, audio }): Promise<boolean> => {
+    // Typed for a different convex version than this one, so the action ctx is passed as any.
+    const userId = (await getAuthUserId(ctx as any)) as Id<"users"> | null;
+    if (!userId) throw new Error("Not signed in");
+    const messageId = await ctx.runMutation(internal.conversation.sayAs, {
+      userId,
+      text,
+      clientId,
+      stream: true,
+      starts: true,
+      ...(audio === "phone" ? { audioByPhone: true } : {}),
+      ...(speak !== undefined ? { speak } : {}),
+      ...(localTime ? { localTime } : {}),
+    });
+    const turnId = await ctx.runQuery(internal.turns.turnOfMessage, { messageId, userId });
+    if (turnId) await runGeneration(ctx, { turnId, speak, localTime });
+    return true;
+  },
+});
+
+async function runGeneration(ctx: ActionCtx, { turnId, speak, localTime }: { turnId: Id<"turns">; speak?: boolean; localTime?: string }): Promise<null> {
+  const actionAt = Date.now();
+  // beginGeneration claims the turn's model call. If another generate holds it, wait for that
+  // one, then the workflow reads the thread again and goes on from what it did.
+  const t: Began | { busy: true } | null = await ctx.runMutation(internal.turns.beginGeneration, { turnId });
+  if (!t) return null;
+  if ("busy" in t) {
+    while (Date.now() - actionAt < 60_000 && (await ctx.runQuery(internal.turns.generatingNow, { turnId }))) {
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    return null;
+  }
+  try {
+    return await generateOnce(ctx, { turnId, speak, localTime, actionAt, t });
+  } finally {
+    await ctx.runMutation(internal.turns.releaseGeneration, { turnId });
+  }
+}
 
 /** What beginGeneration returns when it claimed the call. */
 type Began = {
@@ -422,6 +533,10 @@ type Began = {
   spoken: string[];
   startedAt: number;
   unsaid: string[];
+  model?: { id: string; thinkingOff: boolean };
+  streams: boolean;
+  context: any;
+  history: number;
 };
 
 async function generateOnce(
@@ -432,16 +547,27 @@ async function generateOnce(
     const begunAt = Date.now();
     let timed = false;
     const { userId, threadId, promptMessageId } = t;
+    const MODEL = t.model?.id ?? DEFAULT_MODEL;
+    const thinking = (t.model ? t.model.thinkingOff : DEFAULT_THINKING_OFF) ? { thinking: { type: "disabled" as const } } : {};
+    // Settlements of streamed calls' costs, and the sentences' recordings: waited on before returning.
+    const pending: Promise<unknown>[] = [];
     // A turn that waited (on the phone, say) starts again here, and the state is read afresh: it
     // then holds what this turn already logged, which must not read as something done earlier.
     const log: CallLog = [];
+    // Fast model first, Jev picks the strong one for hard turns (convex/router.ts).
+    const route: Route | null = !t.model && STRONG_MODEL && STRONG_MODEL !== MODEL ? { fast: MODEL, strong: STRONG_MODEL } : null;
+    const modelNow = () => route?.chosen ?? MODEL;
     const agent = new Agent(components.agent, {
       ...agentOptions,
+      // A window that starts at the same message for several turns, so it stays cached (turns.ts, historySize).
+      contextOptions: { ...agentOptions.contextOptions, recentMessages: t.history },
       languageModel: convexGateway.messages(MODEL),
       // Built for each step. Saved answers first: a reused answer is never metered (or charged) again.
       languageModelMiddleware: (_ctx, call) => [
+        cachedHistory,
         keyedCalls(ctx, { prefix: `${promptMessageId}:g${t.generation}`, stepNumber: call.stepNumber, model: MODEL, turnId, userId, log }),
-        refusingOverBudget(metered(ctx, { userId, model: MODEL, action: "coach turn" })),
+        refusingOverBudget(metered(ctx, { userId, model: modelNow(), action: "coach turn", pending })),
+        ...(route ? [routed(route)] : []),
       ],
       // X-ray: each model step with exactly what was sent and what came back, once it's saved.
       rawRequestResponseHandler: async (_ctx, step) => {
@@ -453,10 +579,11 @@ async function generateOnce(
           userId,
           key: turnId,
           kind: "model",
-          label: `Model → ${calls.length ? calls.join(", ") : "reply"}${reused ? " (saved answer reused, no new call)" : ""}`,
+          label: `Model → ${calls.length ? calls.join(", ") : "reply"}${reused ? " (saved answer reused, no new call)" : ""}${route && i === 0 && route.jevMs !== undefined ? ` · Jev ${route.p?.toFixed(2) ?? "no answer"} in ${route.jevMs}ms → ${modelNow().split("/").pop()}` : ""}`,
           ms: step.durationMs ?? 0,
           detail: JSON.stringify({
-            model: MODEL,
+            model: modelNow(),
+            ...(route && i === 0 ? { route: { jevProbabilityHard: route.p, jevMs: route.jevMs, error: route.error, raced: route.raced } } : {}),
             effort: EFFORT,
             key: log[i]?.key,
             reused,
@@ -469,13 +596,22 @@ async function generateOnce(
         });
       },
     });
+    // Each sentence is said as soon as it's written (convex/turnSpeech.ts, streamPart). The
+    // workflow reads the thread when this returns, so it waits for every step to be saved.
+    let prefetched = t.context;
+    let stepsSaved = 0;
+    let firstWordsAt: number | null = null;
+    const voice = speak === false ? null : await ctx.runQuery(internal.users.voiceOf, { userId });
     try {
-      await agent.generateText(
+      const result = await agent.streamText(
         ctx,
         { userId, threadId },
         {
+          onStepFinish: () => {
+            stepsSaved++;
+          },
           promptMessageId,
-          providerOptions: { anthropic: { effort: EFFORT } },
+          providerOptions: { anthropic: { effort: EFFORT, ...thinking } },
           // Keep the exact request for the X-ray.
           include: { requestBody: true },
           // The same on every call, and marked for Anthropic's prompt cache (tools and this prompt).
@@ -484,7 +620,9 @@ async function generateOnce(
           // it always shows what they did. The prompt above stays the same and can be cached.
           contextMessage: async () => {
             const c0 = Date.now();
-            const c = await ctx.runQuery(internal.training.coachContext, { userId, since: t.startedAt });
+            // The first call's state came with beginGeneration; later steps read it again.
+            const c = prefetched ?? (await ctx.runQuery(internal.training.coachContext, { userId, since: t.startedAt }));
+            prefetched = null;
             // Where the time before the first model call went.
             if (!timed && t.generation === 0) {
               timed = true;
@@ -498,27 +636,163 @@ async function generateOnce(
                 detail: JSON.stringify({ queue: actionAt - t.startedAt, begin: begunAt - actionAt, thread: c0 - begunAt, state: done - c0 }),
               });
             }
-            return [
-              "[From the app, not the user. Current state:]",
+            // Sent as a user-role message, and the provider joins it to the user's own words when
+            // it follows them, so the tags are what marks where the app's part begins and ends.
+            const body = [
               currentState(c, localTime),
               t.markedAt === null ? "" : markNote(Date.now() - t.markedAt),
               t.spoken.length ? `Since they spoke, the app has said aloud: "${t.spoken.join(" ")}"` : "",
               t.unsaid.length ? `Never said aloud, so they haven't heard it: your earlier words in this reply ("${t.unsaid.join(" ")}"). Say what they need to hear now.` : "",
             ].filter(Boolean).join("\n");
+            return `<app_state>\n${body}\n</app_state>`;
           },
         },
       );
+      // Sentences go out in order, each as soon as it ends; the rest when the words stop (a tool
+      // call follows, or the step ends).
+      let said: Promise<void> = Promise.resolve();
+      let buffer = "";
+      const flush = (all: boolean) => {
+        if (!t.streams) return;
+        for (;;) {
+          const end = all ? buffer.length : sentenceEnd(buffer);
+          if (end <= 0) break;
+          const text = buffer.slice(0, end).trim();
+          buffer = buffer.slice(end);
+          if (!text) continue;
+          const next = said.then(() => ctx.runMutation(internal.turnSpeech.streamPart, { turnId, text, speak: speak !== false }));
+          said = next.then(() => {});
+          // Recordings run side by side; the parts' order is set by streamPart above.
+          pending.push(
+            next.then(async (where) => {
+              // The app fetches it itself (http.ts, /speech), or turnSpeech.recordPart does.
+              if (!where || speak === false || where.byPhone) return;
+              const { byPhone: _, ...at } = where;
+              const audioUrl = await speakText(ctx, text, voice, userId);
+              await ctx.runMutation(internal.turnSpeech.partRecorded, { ...at, ...(audioUrl ? { audioUrl } : {}) });
+              if (firstWordsAt === null) {
+                firstWordsAt = Date.now();
+                await ctx.runMutation(internal.xray.record, {
+                  userId,
+                  key: turnId,
+                  kind: "speech",
+                  label: "First sentence recorded (streamed)",
+                  ms: firstWordsAt - t.startedAt,
+                  detail: JSON.stringify({ text, audioUrl, how: "Said while the model was still writing the rest." }),
+                });
+              }
+            }),
+          );
+          if (all) break;
+        }
+      };
+      for await (const part of result.fullStream as AsyncIterable<any>) {
+        if (part.type === "text-delta") {
+          buffer += part.text ?? part.delta ?? "";
+          flush(false);
+        } else if (part.type === "tool-call" || part.type === "finish-step") flush(true);
+        else if (part.type === "error") throw part.error;
+      }
+      flush(true);
+      await said;
+      const steps = await result.steps;
+      for (let i = 0; stepsSaved < steps.length && i < 200; i++) await new Promise((r) => setTimeout(r, 10));
     } catch (e) {
       // Over budget: the refused step saved nothing, so the turn gets a plain answer and doesn't retry.
+      await Promise.allSettled(pending);
       if (!ModelCallRefusedError.isInstance(e)) throw e;
       await ctx.runMutation(internal.turns.limited, { turnId, text: LIMIT_REPLY });
       return null;
     }
+    if (KEEP_WARM && route?.chosen === route?.strong && route) await scheduleWarm(ctx, userId, threadId);
     // A final answer (no tools to run): speak it now instead of waiting for another step.
     const s = await ctx.runQuery(internal.turns.state, { turnId });
     if (s.kind === "done") await speakReply(ctx, { turnId, speak });
     // Words with tool calls: record them while the writes run (convex/turnSpeech.ts).
     else if (s.kind === "needsTools" && s.pending.some((c) => c.spoke)) await ctx.runMutation(internal.turnSpeech.prepare, { turnId, speak });
+    await Promise.allSettled(pending);
     return null;
   }
 }
+
+// ---------- keeping the strong model's cache warm ----------
+//
+// Jev sends only some turns to the strong model, so its prompt cache (5 minutes) is often gone
+// by its next turn, and that turn sends the whole prompt uncached: about a second slower and
+// 25 times the price of reading it from the cache. With COACH_KEEP_WARM=on, while the user is
+// working out (a turn in the last 10 minutes), a one-token call reads the cache shortly before
+// it would expire. The call sends exactly what a turn would (same prompt, tools, history and
+// options, agent.ts), so it reads, and so refreshes, the same cache.
+const KEEP_WARM = process.env.COACH_KEEP_WARM === "on";
+const WARM_EVERY_MS = 270_000;
+const ACTIVE_MS = 600_000;
+
+async function scheduleWarm(ctx: ActionCtx, userId: Id<"users">, threadId: string) {
+  const at = Date.now();
+  await ctx.runMutation(internal.agent.strongCalled, { userId, at });
+  await ctx.scheduler.runAfter(WARM_EVERY_MS, internal.agent.keepWarm, { userId, threadId, at });
+}
+
+export const strongCalled = internalMutation({
+  args: { userId: v.id("users"), at: v.number() },
+  returns: v.union(v.null(), v.object({ lastTurnAt: v.number(), calledAt: v.number() })),
+  handler: async (ctx, { userId, at }) => {
+    const u = await ctx.db.get(userId);
+    if (!u) return null;
+    if (at > (u.strongCalledAt ?? 0)) await ctx.db.patch(userId, { strongCalledAt: at });
+    // When they last said something.
+    const recent = await ctx.db.query("messages").withIndex("by_user_at", (q) => q.eq("userId", userId)).order("desc").take(20);
+    return { lastTurnAt: recent.find((m) => m.role === "user")?.at ?? 0, calledAt: Math.max(at, u.strongCalledAt ?? 0) };
+  },
+});
+
+export const keepWarm = internalAction({
+  args: { userId: v.id("users"), threadId: v.string(), at: v.number() },
+  returns: v.null(),
+  handler: async (ctx, { userId, threadId, at }) => {
+    if (!KEEP_WARM || !STRONG_MODEL) return null;
+    // Reads the state without changing it (an older `at` never moves strongCalledAt back).
+    const s = await ctx.runMutation(internal.agent.strongCalled, { userId, at });
+    // A later strong call refreshed the cache and planned its own warm-up; or the workout is over.
+    if (!s || s.calledAt > at || Date.now() - s.lastTurnAt > ACTIVE_MS) return null;
+    const history = await ctx.runMutation(internal.turns.historyNow, { threadId });
+    const started = Date.now();
+    let usage: any;
+    try {
+      const agent = new Agent(components.agent, {
+        ...agentOptions,
+        contextOptions: { ...agentOptions.contextOptions, recentMessages: history },
+        languageModel: convexGateway.messages(STRONG_MODEL),
+        languageModelMiddleware: [cachedHistory, metered(ctx, { userId, model: STRONG_MODEL, action: "keep cache warm" })],
+        callSettings: { maxOutputTokens: 1 },
+      });
+      const r = await agent.generateText(
+        ctx,
+        { userId, threadId },
+        {
+          // The strong model's options in a turn (router.ts, forStrong drops thinking).
+          providerOptions: { anthropic: { effort: EFFORT } },
+          instructions: { role: "system", content: INSTRUCTIONS, providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } } },
+          contextMessage: "<app_state>\nKeeping the cache warm; no reply is used.\n</app_state>",
+          stopWhen: isStepCount(1),
+          // Never run a tool: the same definitions, without execute.
+          tools: replayTools as any,
+        },
+        { storageOptions: { saveMessages: "none" } },
+      );
+      usage = { ...tokenCounts(r.usage), sdk: r.usage, meta: (r as any).providerMetadata };
+    } catch (e) {
+      console.warn("keepWarm failed", e);
+    }
+    await ctx.runMutation(internal.xray.record, {
+      userId,
+      key: `warm:${userId}`,
+      kind: "model",
+      label: `Model → keep ${STRONG_MODEL.split("/").pop()} cache warm`,
+      ms: Date.now() - started,
+      detail: JSON.stringify({ model: STRONG_MODEL, usage, history }),
+    });
+    await scheduleWarm(ctx, userId, threadId);
+    return null;
+  },
+});

@@ -31,6 +31,20 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
         number,
         Name
       >;
+      evalResults: FunctionReference<
+        "query",
+        "internal",
+        { runId: string },
+        Array<any>,
+        Name
+      >;
+      evalRuns: FunctionReference<
+        "query",
+        "internal",
+        { label?: string; limit?: number; suite: string },
+        Array<any>,
+        Name
+      >;
       findings: FunctionReference<
         "query",
         "internal",
@@ -79,6 +93,32 @@ export type ComponentApi<Name extends string | undefined = string | undefined> =
           to: number;
         },
         { newFindings: number; regressions: number; runId: string },
+        Name
+      >;
+      recordEval: FunctionReference<
+        "mutation",
+        "internal",
+        {
+          judge: string;
+          label: string;
+          ms: number;
+          note?: string;
+          results: Array<{
+            answers: Record<string, number>;
+            caseId: string;
+            ms?: number;
+            output: string;
+            pass: boolean;
+            reasons?: string;
+          }>;
+          suite: string;
+        },
+        {
+          passed: number;
+          regressions: Array<string>;
+          runId: string;
+          scores: Record<string, number>;
+        },
         Name
       >;
       runs: FunctionReference<

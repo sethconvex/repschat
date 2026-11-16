@@ -1,7 +1,11 @@
 import { httpRouter } from "convex/server";
 import { registerStaticRoutes } from "@convex-dev/static-hosting";
-import { components } from "./_generated/api";
-import { httpAction } from "./_generated/server";
+import { getAuthUserId } from "@convex-dev/auth/server";
+import { components, internal } from "./_generated/api";
+import type { Id } from "./_generated/dataModel";
+import { httpAction, type ActionCtx } from "./_generated/server";
+import { speakText, speechResponse } from "./coach";
+import { isBudgetLimit } from "./budget";
 import { resend } from "./email";
 
 const http = httpRouter();
@@ -37,6 +41,109 @@ http.route({
       { headers: { "access-control-allow-origin": "*", "cache-control": "no-store" } },
     ),
   ),
+});
+
+// One sentence of a streamed reply, spoken (convex/turnSpeech.ts). With the app's Convex auth
+// token, either:
+//   GET /speech?c=<clientId>&i=<n>  sentence n of the reply to what the app just sent. The app
+//     asks before the sentence exists; this waits for it to be saved, then speaks it at once,
+//     so its audio doesn't wait for the app to hear about the sentence first.
+//   GET /speech?m=<messageId>&i=<n>  sentence n of a reply the app can see.
+// The audio comes straight back as ElevenLabs sends it. Only a sentence already saved in the
+// signed-in user's own reply can be spoken, and each is made once: a second request gets the
+// stored recording. So this is never a way to speak arbitrary text. 204 with x-end: there is no
+// sentence n (the reply was shorter); 204 without: no audio, read it in the phone's own voice.
+http.route({
+  path: "/speech",
+  method: "GET",
+  handler: httpAction(async (ctx, req) => {
+    const asked = Date.now();
+    const userId = (await getAuthUserId(ctx as any)) as Id<"users"> | null;
+    if (!userId) return new Response("Not signed in", { status: 401 });
+    const url = new URL(req.url);
+    const clientId = url.searchParams.get("c") ?? undefined;
+    const m = url.searchParams.get("m") ?? undefined;
+    const index = Number(url.searchParams.get("i"));
+    if ((!clientId && !m) || !Number.isInteger(index) || index < 0 || index > 100) return new Response("Bad request", { status: 400 });
+    const timing: string[] = [`auth;dur=${Date.now() - asked}`];
+    const mark = (name: string) => timing.push(`${name};dur=${Date.now() - asked}`);
+    const headers = (messageId: string) => ({ "x-message": messageId, "x-part": String(index), "cache-control": "no-store" });
+    // Wait for the sentence to be saved.
+    let messageId: string | undefined = m;
+    if (clientId) {
+      for (let tries = 0; ; tries++) {
+        const p = await ctx.runQuery(internal.turnSpeech.partFor, { userId, clientId, index, waitedMs: Date.now() - asked });
+        if (p.kind === "saved") {
+          messageId = p.messageId;
+          break;
+        }
+        if (p.kind === "none" || Date.now() - asked > 30_000) return new Response(null, { status: 204, headers: { "x-end": "1" } });
+        await new Promise((r) => setTimeout(r, tries < 40 ? 50 : 150));
+      }
+      mark("saved");
+    }
+    const c = await ctx.runMutation(internal.turnSpeech.claimPart, { messageId: messageId!, index, userId });
+    if (!c) return new Response("No such sentence", { status: 404 });
+    mark("claim");
+    const mid = messageId as Id<"messages">;
+    // No audio (the recording failed, or the user turned the voice off): the app's own voice.
+    const stored = (audioUrl?: string) =>
+      audioUrl ? new Response(null, { status: 302, headers: { ...headers(mid), location: audioUrl } }) : new Response(null, { status: 204, headers: headers(mid) });
+    if (c.kind === "ready") return stored(c.audioUrl);
+    if (c.kind === "wait") {
+      // The server is recording it (the app asked late): hand over that recording.
+      while (Date.now() - asked < 30_000) {
+        const p = await ctx.runQuery(internal.turnSpeech.partAudio, { messageId: mid, index });
+        if (!p) break;
+        if (p.ready) return stored(p.audioUrl);
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      return stored();
+    }
+    let res: Response;
+    try {
+      res = await speechResponse(ctx as unknown as ActionCtx, c.text, c.voice, userId);
+    } catch (e) {
+      // Over the spend cap: the phone's voice. Otherwise speakText tries again.
+      console.error("Streamed speech failed, recording instead", e);
+      const audioUrl = isBudgetLimit(e) ? null : await speakText(ctx as unknown as ActionCtx, c.text, c.voice, userId);
+      await ctx.runMutation(internal.turnSpeech.partRecorded, { messageId: mid, index, ...(audioUrl ? { audioUrl } : {}) });
+      return stored(audioUrl ?? undefined);
+    }
+    mark("tts");
+    const ttsMs = Date.now() - asked;
+    const reader = res.body!.getReader();
+    const chunks: Uint8Array[] = [];
+    let sentAt: number | null = null;
+    const body = new ReadableStream<Uint8Array>({
+      async pull(out) {
+        const { done, value } = await reader.read();
+        if (value) {
+          sentAt ??= Date.now();
+          chunks.push(value);
+          out.enqueue(value);
+        }
+        if (!done) return;
+        // Keep it as the sentence's recording, for other devices and replays.
+        const all = new Uint8Array(chunks.reduce((n, x) => n + x.length, 0));
+        let at = 0;
+        for (const x of chunks) (all.set(x, at), (at += x.length));
+        await ctx.scheduler.runAfter(0, internal.turnSpeech.keepPart, {
+          messageId: mid,
+          index,
+          audio: all.buffer,
+          userId,
+          ttsMs,
+          ...(c.turnId ? { turnId: c.turnId } : {}),
+          ...(c.t0 !== undefined && sentAt !== null ? { sentMs: sentAt - c.t0 } : {}),
+        });
+        out.close();
+      },
+    });
+    return new Response(body, {
+      headers: { ...headers(mid), "content-type": res.headers.get("content-type") ?? "audio/mpeg", "server-timing": timing.join(", ") },
+    });
+  }),
 });
 
 // The web pages that emailed links open (they hand the code to the app).

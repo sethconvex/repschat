@@ -190,3 +190,56 @@ export const fakeHeartRate = internalMutation({
     return null;
   },
 });
+
+/** For tests and backfills: a user's UTC offset in minutes (normally saved from what the phone sends). */
+export const setUtcOffset = internalMutation({
+  args: { userId: v.id("users"), minutes: v.number() },
+  handler: async (ctx, { userId, minutes }) => ctx.db.patch(userId, { utcOffsetMin: minutes }),
+});
+
+/** For model comparisons on test accounts: the coach's model for one user (omit to reset). */
+export const setCoachModel = internalMutation({
+  args: { userId: v.id("users"), model: v.optional(v.string()), thinkingOff: v.optional(v.boolean()) },
+  handler: async (ctx, { userId, model, thinkingOff }) => ctx.db.patch(userId, { coachModel: model, coachThinkingOff: thinkingOff }),
+});
+
+/** Latency work: each recent turn's model calls (model, ms, cache read/write/uncached tokens) and speech steps, from the X-ray. */
+export const turnTimes = internalQuery({
+  args: { userId: v.id("users"), n: v.optional(v.number()) },
+  handler: async (ctx, { userId, n }) => {
+    const turns = (await ctx.db.query("turns").withIndex("by_user_status", (q) => q.eq("userId", userId)).order("desc").take(400))
+      .sort((a, b) => b.startedAt - a.startedAt)
+      .slice(0, n ?? 5);
+    const out: string[] = [];
+    for (const t of turns.reverse()) {
+      const first = await ctx.db.get(t.firstMessageId);
+      const t0 = first?.at ?? t.startedAt;
+      out.push(`— "${first?.text.slice(0, 50)}" ${new Date(t0).toISOString().slice(11, 19)}`);
+      const traces = await ctx.db.query("traces").withIndex("by_key", (q) => q.eq("key", t._id)).take(60);
+      for (const x of traces) {
+        let extra = "";
+        if (x.kind === "model") {
+          try {
+            const d = JSON.parse(x.detail);
+            const u = d.usage?.inputTokenDetails;
+            extra = ` ${String(d.model).split("/").pop()} in=${d.usage?.inputTokens} read=${u?.cacheReadTokens} write=${u?.cacheWriteTokens} uncached=${u?.noCacheTokens} out=${d.usage?.outputTokens}`;
+          } catch {}
+        }
+        out.push(`  +${x.at - t0} ${x.label.slice(0, 80)}${x.ms !== undefined ? ` [${x.ms}ms]` : ""}${extra}`);
+      }
+      const replies = await ctx.db.query("messages").withIndex("by_replyTo", (q) => q.eq("replyTo", t.replyTo)).take(5);
+      for (const r of replies) out.push(`  +${r.at - t0} REPLY msg: ${r.text.slice(0, 60)}`);
+    }
+    return out;
+  },
+});
+
+/** Latency work: the latest model step's request for a user, as the X-ray saved it. */
+export const lastModelRequest = internalQuery({
+  args: { userId: v.id("users"), skip: v.optional(v.number()) },
+  handler: async (ctx, { userId, skip }) => {
+    const rows = await ctx.db.query("traces").withIndex("by_user", (q) => q.eq("userId", userId)).order("desc").take(200);
+    const m = rows.filter((r) => r.kind === "model" && r.label.startsWith("Model"))[skip ?? 0];
+    return m ? m.detail : null;
+  },
+});

@@ -141,3 +141,71 @@ export const runs = query({
   handler: async (ctx, { source, limit }) =>
     await ctx.db.query("runs").withIndex("by_source", (q) => q.eq("source", source)).order("desc").take(limit ?? 20),
 });
+
+/** Save a graded eval run and say which cases regressed since the last run with its label. */
+export const recordEval = mutation({
+  args: {
+    suite: v.string(),
+    label: v.string(),
+    judge: v.string(),
+    ms: v.number(),
+    note: v.optional(v.string()),
+    results: v.array(
+      v.object({ caseId: v.string(), output: v.string(), answers: v.record(v.string(), v.number()), pass: v.boolean(), reasons: v.optional(v.string()), ms: v.optional(v.number()) }),
+    ),
+  },
+  returns: v.object({ runId: v.id("evalRuns"), passed: v.number(), scores: v.record(v.string(), v.number()), regressions: v.array(v.string()) }),
+  handler: async (ctx, a) => {
+    // Grades from different judges don't compare: the last run with this label and judge.
+    const last = (
+      await ctx.db
+        .query("evalRuns")
+        .withIndex("by_suite_label", (q) => q.eq("suite", a.suite).eq("label", a.label))
+        .order("desc")
+        .take(20)
+    ).find((r) => r.judge === a.judge);
+    const passedBefore = new Set<string>();
+    if (last) {
+      for (const r of await ctx.db.query("evalResults").withIndex("by_run", (q) => q.eq("runId", last._id)).collect()) {
+        if (r.pass) passedBefore.add(r.caseId);
+      }
+    }
+    const regressions = a.results.filter((r) => !r.pass && passedBefore.has(r.caseId)).map((r) => r.caseId);
+    const scores: Record<string, number> = {};
+    for (const r of a.results) for (const [q, p] of Object.entries(r.answers)) scores[q] = (scores[q] ?? 0) + p / a.results.length;
+    const passed = a.results.filter((r) => r.pass).length;
+    const runId = await ctx.db.insert("evalRuns", {
+      suite: a.suite,
+      label: a.label,
+      judge: a.judge,
+      cases: a.results.length,
+      ms: a.ms,
+      scores,
+      passed,
+      regressions,
+      ...(a.note ? { note: a.note } : {}),
+    });
+    for (const r of a.results) await ctx.db.insert("evalResults", { runId, ...r });
+    return { runId, passed, scores, regressions };
+  },
+});
+
+/** Eval runs of a suite, newest first, optionally for one label. */
+export const evalRuns = query({
+  args: { suite: v.string(), label: v.optional(v.string()), limit: v.optional(v.number()) },
+  returns: v.array(v.any()),
+  handler: async (ctx, { suite, label, limit }) => {
+    const q = label
+      ? ctx.db.query("evalRuns").withIndex("by_suite_label", (q) => q.eq("suite", suite).eq("label", label))
+      : ctx.db.query("evalRuns").withIndex("by_suite_label", (q) => q.eq("suite", suite));
+    const rows = await q.order("desc").take(limit ?? 20);
+    return rows.sort((a, b) => b._creationTime - a._creationTime);
+  },
+});
+
+/** One run's graded cases. */
+export const evalResults = query({
+  args: { runId: v.id("evalRuns") },
+  returns: v.array(v.any()),
+  handler: async (ctx, { runId }) => await ctx.db.query("evalResults").withIndex("by_run", (q) => q.eq("runId", runId)).collect(),
+});

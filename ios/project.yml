@@ -19,6 +19,10 @@ packages:
     # optimistic updates + an offline query cache. Same pin as Makeabook.
     url: https://github.com/sethconvex/convex-swift
     revision: fb074606da35fef3e30d9cac970d102850bb0364
+  # Google's MediaPipe Tasks Vision (Apache-2.0) for the MediaPipe pose engine: a local package
+  # that points at Google's own prebuilt xcframeworks (see its Package.swift for why).
+  MediaPipeTasks:
+    path: Vendor/MediaPipeTasks
 targets:
   Coach:
     type: application
@@ -28,8 +32,14 @@ targets:
     sources:
       - Coach
       - Shared
+      # Pose engine models (BodyPose's engine menu): MediaPipe's from storage.googleapis.com,
+      # YOLO26n pose exported to Core ML from Ultralytics' release, RTMPose-m (OpenMMLab,
+      # Apache-2.0) converted from download.openmmlab.com's ONNX (see RTMPose.swift).
+      - PoseModels
     dependencies:
       - package: ConvexMobile
+      - package: MediaPipeTasks
+        product: MediaPipeTasksVision
       - sdk: HealthKit.framework
       - target: CoachWidgets
       - target: CoachWatch
@@ -49,6 +59,11 @@ targets:
         INFOPLIST_KEY_NSHealthUpdateUsageDescription: Coach saves your workouts and body weight to Apple Health.
         INFOPLIST_KEY_UILaunchScreen_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+      configs:
+        # Ultralytics YOLO is AGPL-3.0: kept out of Release (App Store) builds until there's a
+        # license decision. Its engine is #if DEBUG too.
+        Release:
+          EXCLUDED_SOURCE_FILE_NAMES: yolo26n-pose.mlpackage YOLOPose.swift
     info:
       path: Coach/Info.plist
       properties:

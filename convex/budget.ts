@@ -93,8 +93,42 @@ export async function meterCost<T>(
 }
 
 /** Meter every call through this model for `userId`, named `action` in the spend log. */
-export function metered(ctx: ActionCtx, opts: { userId: Id<"users">; model: string; action: string }): LanguageModelMiddleware {
+export function metered(ctx: ActionCtx, opts: { userId: Id<"users">; model: string; action: string; pending?: Promise<unknown>[] }): LanguageModelMiddleware {
   return {
+    // A streamed call is settled when its stream ends. `pending` gets the settlement, for the
+    // action to wait on before it returns.
+    wrapStream: async ({ doStream, params }) => {
+      let handOut!: (r: Awaited<ReturnType<typeof doStream>>) => void;
+      let fail!: (e: unknown) => void;
+      const out = new Promise<Awaited<ReturnType<typeof doStream>>>((res, rej) => ((handOut = res), (fail = rej)));
+      const settled = meter(
+        ctx,
+        { userId: opts.userId, model: opts.model, action: opts.action, messages: asMessages(params.prompt as any) as any },
+        async () => {
+          const r = await doStream();
+          let text = "";
+          let usage: any, meta: any;
+          let ended!: () => void;
+          const end = new Promise<void>((res) => (ended = res));
+          const tapped = r.stream.pipeThrough(
+            new TransformStream({
+              transform(chunk: any, c) {
+                if (chunk.type === "text-delta") text += chunk.delta ?? "";
+                if (chunk.type === "finish") ((usage = chunk.usage), (meta = chunk.providerMetadata));
+                c.enqueue(chunk);
+              },
+              flush: () => ended(),
+            }),
+          );
+          handOut({ ...r, stream: tapped });
+          await end;
+          const cost = meta?.convexGateway?.cost ?? meta?.anthropic?.usage?.cost;
+          return { text, usage, ...(typeof cost === "number" ? { costNanos: Math.round(cost * DOLLAR) } : {}) };
+        },
+      ).catch((e) => fail(e));
+      opts.pending?.push(settled);
+      return await out;
+    },
     wrapGenerate: async ({ doGenerate, params }) => {
       let result: Awaited<ReturnType<typeof doGenerate>> | undefined;
       await meter(

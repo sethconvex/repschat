@@ -222,9 +222,9 @@ struct ActionRunner {
     }
   }
 
-  /// `{ "$input": key }` becomes what's typed in that input: a number when it reads as one.
+  /// `{ "fromInput": key }` becomes what's typed in that input: a number when it reads as one.
   private func resolve(_ v: JSONValue) -> JSONValue {
-    if let key = v["$input"]?.string {
+    if let key = v["fromInput"]?.string {
       let typed = (model.inputs[key] ?? "").trimmingCharacters(in: .whitespaces)
       if let n = Double(typed) { return .number(n) }
       return .string(typed)
@@ -650,16 +650,19 @@ private struct ChartNode: View {
     }
     let c = tone(node["tone"]?.string)
     let dates = node["xIsDate"]?.bool == true
+    let spark = node["spark"]?.bool == true
     VStack(alignment: .leading, spacing: 6) {
       Chart(Array(pts.enumerated()), id: \.offset) { _, p in
         if dates {
           LineMark(x: .value("Date", Date(timeIntervalSince1970: p.0 / 1000)), y: .value("Value", p.1)).foregroundStyle(c)
-          PointMark(x: .value("Date", Date(timeIntervalSince1970: p.0 / 1000)), y: .value("Value", p.1)).foregroundStyle(c)
+          if !spark { PointMark(x: .value("Date", Date(timeIntervalSince1970: p.0 / 1000)), y: .value("Value", p.1)).foregroundStyle(c) }
         } else {
           LineMark(x: .value("X", p.0), y: .value("Value", p.1)).foregroundStyle(c)
         }
       }
       .chartYScale(domain: .automatic(includesZero: node["includesZero"]?.bool ?? true))
+      .chartXAxis(spark ? .hidden : .automatic)
+      .chartYAxis(spark ? .hidden : .automatic)
       .frame(height: CGFloat(node["height"]?.double ?? 200))
       if let cap = node["caption"]?.string { Text(cap).font(.caption).foregroundStyle(.secondary) }
     }

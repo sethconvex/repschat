@@ -156,5 +156,8 @@ do {
   check("median ignores one bad frame", PoseMath.median(frames)?.lean == 20)
 }
 
+repChecks()
+await motionChecks()
+
 print(failures == 0 ? "All pose checks passed." : "\(failures) pose checks failed.")
 exit(failures == 0 ? 0 : 1)
