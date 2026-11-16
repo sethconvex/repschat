@@ -47,6 +47,14 @@ struct WNode: View {
       }
       .tint(node["style"]?.string == "primary" ? .orange : .gray)
     case "slot": WSlot(name: node["name"]?.string ?? "")
+    case "picture":
+      // Only a saved picture has an address; the phone asks for one when it shows the same screen.
+      if let s = node["url"]?.string, let url = URL(string: s) {
+        let size = CGFloat(node["size"]?.double ?? 64)
+        AsyncImage(url: url) { $0.resizable().scaledToFit() } placeholder: { Color.clear }
+          .frame(width: size, height: size)
+          .clipShape(RoundedRectangle(cornerRadius: 8))
+      }
     default:
       if let f = node["fallback"] { WNode(node: f) } else { EmptyView() }
     }

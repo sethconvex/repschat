@@ -447,7 +447,10 @@ async function composeFollowUp(
   f: { userId: Id<"users">; label: string; exercise: string | null; logged: string | null; durationSec: number },
   ahead: boolean,
 ) {
-  const c = await ctx.runQuery(internal.training.coachContext, { userId: f.userId });
+  const [c, lines] = await Promise.all([
+    ctx.runQuery(internal.training.coachContext, { userId: f.userId }),
+    ctx.runQuery(internal.conversation.recentLines, { userId: f.userId }),
+  ]);
   const logged = f.logged ?? (f.exercise ? `${f.exercise} ${f.durationSec}s` : null);
   const what = ahead
     ? `The user's ${f.label} countdown is about to end.${logged ? ` When it does, it logs ${logged}.` : ""} Write what you'll say the moment it ends (the state below is from just before).`
@@ -464,7 +467,11 @@ async function composeFollowUp(
       providerOptions: { anthropic: { effort: "low" } },
       include: { requestBody: true },
       instructions:
-        "You are Coach, a voice exercise coach. Say ONE short spoken sentence, no symbols or digits. After a hold: brief credit with the time, then offer rest or the next thing. After rest: name the next set to do.\n\nCurrent state:\n" +
+        // The conversation too: with only the state, a breathing countdown at bedtime ended with
+        // "get set for your next high plank".
+        "You are Coach, a voice exercise coach. Say ONE short spoken sentence, no symbols or digits, that fits the conversation below. After a hold: brief credit with the time, then offer rest or the next thing. After a rest between sets: name the next set, if the conversation has one. When they aren't training (winding down, stretching, going to sleep), just say gently that the time's up.\n\nThe conversation so far:\n" +
+        lines.join("\n") +
+        "\n\nCurrent state:\n" +
         currentState(c),
       prompt: what,
     });
@@ -526,12 +533,11 @@ async function playPrepared(ctx: MutationCtx, timerId: Id<"timers">) {
   const p = t?.prepared;
   if (!t || !p || p.endsAt !== t.endsAt) return;
   if (await activeRun(ctx, t.userId)) return; // the routine says what's next
-  const said = await ctx.db
+  const since = await ctx.db
     .query("messages")
     .withIndex("by_user_at", (q) => q.eq("userId", t.userId).gt("at", p.at))
-    .filter((q) => q.eq(q.field("role"), "user"))
-    .first();
-  if (said) return;
+    .take(50);
+  if (since.some((m) => m.role === "user")) return;
   const follow = (await timerEventsOf(ctx, timerId)).find((x) => x.kind === "followUp" && x.status === "scheduled");
   if (!follow) return;
   const messageId = await postUnprompted(ctx, t.userId, { text: p.text, ...(p.audioUrl ? { audioUrl: p.audioUrl } : {}) });
@@ -554,12 +560,11 @@ export const usablePrepared = internalQuery({
     const t = e && (await ctx.db.get(e.timerId));
     const p = t?.prepared;
     if (!t || !p || t.status !== "done" || p.endsAt !== t.endsAt) return null;
-    const said = await ctx.db
+    const since = await ctx.db
       .query("messages")
       .withIndex("by_user_at", (q) => q.eq("userId", t.userId).gt("at", p.at))
-      .filter((q) => q.eq(q.field("role"), "user"))
-      .first();
-    return said ? null : p;
+      .take(50);
+    return since.some((m) => m.role === "user") ? null : p;
   },
 });
 

@@ -41,6 +41,31 @@ final class HealthSync: ObservableObject {
           for r in rows { await self.save(bodyWeight: r) }
         }
       })
+    tasks.append(
+      Task { [weak self] in
+        struct Removed: Decodable { let _id: String; let healthKitId: String }
+        for await rows in Backend.client.live("training:removedBodyWeights", as: [Removed].self) {
+          guard let self, let rows else { continue }
+          for r in rows { await self.delete(bodyWeight: r._id, sample: r.healthKitId) }
+        }
+      })
+  }
+
+  /// A weight the coach removed as wrong (convex/training.ts, toolRemoveBodyWeight): delete its
+  /// Health sample too. Only samples this app wrote can be deleted; one it can't find is gone already.
+  private func delete(bodyWeight id: String, sample: String) async {
+    guard !inFlight.contains(id), let uuid = UUID(uuidString: sample) else { return }
+    inFlight.insert(id)
+    defer { inFlight.remove(id) }
+    do {
+      let found = try await HKSampleQueryDescriptor(
+        predicates: [.quantitySample(type: bodyMass, predicate: HKQuery.predicateForObject(with: uuid))], sortDescriptors: [], limit: 1
+      ).result(for: store)
+      if let s = found.first { try await store.delete(s) }
+      try await Backend.client.run("training:markBodyWeightGone", with: ["bodyWeightId": id])
+    } catch {
+      lastError = "Couldn't remove a body weight from Health: \(error.localizedDescription)"
+    }
   }
 
   func stop() {
@@ -158,6 +183,8 @@ final class HealthSync: ObservableObject {
             answered.insert(r._id)
             if r.kind == "readHeartRate" {
               await self.handleHeartRate(id: r._id, expiresAt: Date(timeIntervalSince1970: r.expiresAt / 1000))
+            } else if r.kind == "lookAtCamera" {
+              // CameraLook answers these.
             } else {
               self.respond(r._id, "This phone can't do \(r.kind).")
             }

@@ -97,16 +97,19 @@ do {
 
 do {
   // Cat-cow on all fours, side on: head lifts (cow) and drops (cat) against the back.
-  func allFours(head: Double) -> PoseMeasures {
-    let r = head * .pi / 180
+  // `nose`: where the nose points, which is `head` unless they look somewhere else.
+  func allFours(head: Double, nose: Double? = nil) -> PoseMeasures {
+    let r = head * .pi / 180, n = (nose ?? head) * .pi / 180
     let neck = v(50, 50)
     return PoseMath.measure(PoseFrame(joints: [
       .leftHip: v(0, 50), .leftKnee: v(0, 0), .leftShoulder: v(48, 50), .leftWrist: v(48, 0),
-      .neck: neck, .nose: neck + v(cos(r), sin(r)) * 15,
+      .neck: neck, .leftEar: neck + v(cos(r), sin(r)) * 12, .nose: neck + v(cos(n), sin(n)) * 15,
     ], up: up))
   }
   check("cow: head lifted", near(allFours(head: 30).headLift, 30))
   check("cat: head dropped", near(allFours(head: -35).headLift, -35))
+  // Side on, head lifted, looking down toward the phone on the floor: the nose drops, the ear doesn't.
+  check("looking at the phone: still lifted", near(allFours(head: 20, nose: -30).headLift, 20), "\(allFours(head: 20, nose: -30).headLift ?? -999)")
 
   var t = RepTracker()
   var time = 0.0

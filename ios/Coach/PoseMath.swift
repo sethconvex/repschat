@@ -29,6 +29,8 @@ struct Vec2: Equatable {
 /// The joints the measures use, named from the person's own side (their left, not the picture's).
 enum Joint: String, CaseIterable {
   case nose, neck, root
+  /// Where the head is held: unlike the nose, an ear doesn't swing toward the camera when they look at it.
+  case leftEar, rightEar
   case leftShoulder, rightShoulder, leftElbow, rightElbow, leftWrist, rightWrist
   case leftHip, rightHip, leftKnee, rightKnee, leftAnkle, rightAnkle
 
@@ -163,8 +165,11 @@ enum PoseMath {
       m.hipsToHeelsCm = (h - a).length * cm
     }
 
-    if let neck = j[.neck], let nose = j[.nose], let h = hips {
-      let back = neck - h, head = nose - neck
+    // From the ear, not the nose: looking at the propped-up phone swings the nose down and
+    // toward it, so a lifted head read as dropped. The ear moves only with how the head is held.
+    let ear = mid(f, .leftEar, .rightEar)
+    if let neck = j[.neck] ?? shoulders, let ear, let h = hips {
+      let back = neck - h, head = ear - neck
       if let tilt = between(back, up), tilt > 45, tilt < 135, let a = between(back, head) {
         m.headLift = head.dot(upwardNormal(back, up)) >= 0 ? a : -a
       }
@@ -180,7 +185,7 @@ enum PoseMath {
     m.rightArm = angle(j[.rightHip], j[.rightShoulder], j[.rightWrist] ?? j[.rightElbow])
 
     let parts: [(String, [Joint])] = [
-      ("head", [.nose]), ("shoulders", [.leftShoulder, .rightShoulder]), ("hands", [.leftWrist, .rightWrist]),
+      ("head", [.nose, .leftEar, .rightEar]), ("shoulders", [.leftShoulder, .rightShoulder]), ("hands", [.leftWrist, .rightWrist]),
       ("hips", [.leftHip, .rightHip]), ("knees", [.leftKnee, .rightKnee]), ("ankles", [.leftAnkle, .rightAnkle]),
     ]
     m.missing = parts.filter { _, js in js.allSatisfy { j[$0] == nil } }.map(\.0)

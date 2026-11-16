@@ -65,7 +65,8 @@ export type Node = Base &
     | { t: "text"; text: string; date?: number; dateStyle?: DateStyle; style?: TextStyle; tone?: Tone; bold?: boolean; mono?: boolean; italic?: boolean; strike?: boolean; lines?: number; align?: "start" | "center" | "end" }
     | { t: "icon"; name: string; tone?: Tone; size?: number }
     // An exercise's picture. `thumb` is a square crop, `size` points wide.
-    | { t: "picture"; exercise: string; size?: number; thumb?: boolean }
+    // `url`: a saved picture, for the watch, which can't ask the server for one.
+    | { t: "picture"; exercise: string; size?: number; thumb?: boolean; url?: string }
     | { t: "progress"; value: number; tone?: Tone }
     | { t: "badge"; text: string; tone?: Tone }
     // A countdown, drawn on the phone against the server clock. Before `startsAt` it counts the

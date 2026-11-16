@@ -49,6 +49,7 @@ struct RootView: View {
             training.session = session
             training.start()
             session.start()
+            CameraLook.shared.start()
             WatchLink.shared.start(session: session)
             // Screenshot mode on the simulator asks for no permissions, so no prompt covers the app.
             let shots = UserDefaults.standard.bool(forKey: "shotDemo")

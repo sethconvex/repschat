@@ -3,7 +3,7 @@
 // tools offered) and what came back; writes record their input and result; speech its timing.
 
 import { v } from "convex/values";
-import { internalMutation, query, type MutationCtx } from "./_generated/server";
+import { internalMutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
 import { requireUserId } from "./users";
 
@@ -76,6 +76,23 @@ export const record = internalMutation({
   },
 });
 
+/** A camera look's pictures (camera.ts), while they're still kept: what the vision model saw. */
+async function picturesOf(ctx: QueryCtx, detail: string): Promise<Array<{ url: string; secondsAgo: number }>> {
+  if (!detail.includes('"pictures"')) return [];
+  let d: any;
+  try {
+    d = JSON.parse(detail);
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const p of Array.isArray(d?.pictures) ? d.pictures : []) {
+    const url = await ctx.storage.getUrl(p.storageId);
+    if (url) out.push({ url, secondsAgo: p.secondsAgo });
+  }
+  return out;
+}
+
 /** Everything recorded for the turn behind one message (a reply, or a timer follow-up). */
 export const forMessage = query({
   args: { messageId: v.id("messages") },
@@ -104,15 +121,18 @@ export const forMessage = query({
       prompt: said.length ? said.join(" / ") : null,
       startAt,
       replyAt: m.role === "user" ? null : m.at,
-      steps: traces.map((t) => ({
-        _id: t._id,
-        kind: t.kind,
-        label: t.label,
-        at: t.at,
-        offsetMs: t.at - startAt,
-        ms: t.ms ?? null,
-        detail: t.detail,
-      })),
+      steps: await Promise.all(
+        traces.map(async (t) => ({
+          _id: t._id,
+          kind: t.kind,
+          label: t.label,
+          at: t.at,
+          offsetMs: t.at - startAt,
+          ms: t.ms ?? null,
+          detail: t.detail,
+          pictures: await picturesOf(ctx, t.detail),
+        })),
+      ),
     };
   },
 });

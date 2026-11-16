@@ -160,6 +160,8 @@ extension Joint {
   var vision: VNHumanBodyPoseObservation.JointName {
     switch self {
     case .nose: return .nose
+    case .leftEar: return .leftEar
+    case .rightEar: return .rightEar
     case .neck: return .neck
     case .root: return .root
     case .leftShoulder: return .leftShoulder
@@ -177,15 +179,15 @@ extension Joint {
     }
   }
 
-  /// COCO-17's keypoint order (YOLO pose), by index. Eyes and ears have no Joint.
+  /// COCO-17's keypoint order (YOLO pose), by index. Eyes have no Joint.
   static let coco17: [Int: Joint] = [
-    0: .nose, 5: .leftShoulder, 6: .rightShoulder, 7: .leftElbow, 8: .rightElbow, 9: .leftWrist, 10: .rightWrist,
+    0: .nose, 3: .leftEar, 4: .rightEar, 5: .leftShoulder, 6: .rightShoulder, 7: .leftElbow, 8: .rightElbow, 9: .leftWrist, 10: .rightWrist,
     11: .leftHip, 12: .rightHip, 13: .leftKnee, 14: .rightKnee, 15: .leftAnkle, 16: .rightAnkle,
   ]
 
   /// MediaPipe Pose's 33 landmarks, by index: the ones with a Joint.
   static let mediapipe33: [Int: Joint] = [
-    0: .nose, 11: .leftShoulder, 12: .rightShoulder, 13: .leftElbow, 14: .rightElbow, 15: .leftWrist, 16: .rightWrist,
+    0: .nose, 7: .leftEar, 8: .rightEar, 11: .leftShoulder, 12: .rightShoulder, 13: .leftElbow, 14: .rightElbow, 15: .leftWrist, 16: .rightWrist,
     23: .leftHip, 24: .rightHip, 25: .leftKnee, 26: .rightKnee, 27: .leftAnkle, 28: .rightAnkle,
   ]
 }

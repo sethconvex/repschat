@@ -369,6 +369,7 @@ final class PoseCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
   func stop() {
     queue.async {
       self.session.stopRunning()
+      CameraFrames.shared.clear()
       self.motion.stopDeviceMotionUpdates()
       // The set under way when the camera stops still counts.
       if let set = self.reps.flush(at: CACurrentMediaTime()) { self.finished(set) }
@@ -528,6 +529,9 @@ final class PoseCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
     }
     // The primary engine alone feeds the overlay, rep counting and the coach.
     let result = run(engine, pixels, orientation[total], at: t)
+    // Kept on the phone for a minute and a half, with the skeleton the engine found drawn on;
+    // sent only if the user allows a look (CameraLook).
+    CameraFrames.shared.offer(pixels, orientation: orientation[total], at: t, joints: result.good)
     backCurve.offer(
       pixels, orientation: orientation[total], joints: result.good, width: width, height: height, up: upInBuffer.turnedClockwise(turns),
       mirrored: mirrored, back: back, mirroredPreview: front, body3D: (engine as? Vision3DPoseEngine)?.body3D?.joints, at: t)
@@ -676,6 +680,14 @@ final class PoseCapture: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate,
 /// Joints found in one frame, 0...1 across the picture as the preview shows it (the phone held
 /// upright, unmirrored, y up), and that picture's width over height.
 struct Skeleton: Equatable {
+  /// The lines drawn between joints, on the screen and on the pictures kept for a look.
+  static let bones: [(Joint, Joint)] = [
+    (.leftShoulder, .rightShoulder), (.leftShoulder, .leftElbow), (.leftElbow, .leftWrist),
+    (.rightShoulder, .rightElbow), (.rightElbow, .rightWrist), (.leftShoulder, .leftHip),
+    (.rightShoulder, .rightHip), (.leftHip, .rightHip), (.leftHip, .leftKnee), (.leftKnee, .leftAnkle),
+    (.rightHip, .rightKnee), (.rightKnee, .rightAnkle), (.neck, .nose),
+  ]
+
   var points: [Joint: CGPoint]
   var aspect: Double
   /// The front camera's preview is mirrored like a selfie; the back camera's isn't.
@@ -895,12 +907,6 @@ private struct SkeletonOverlay: View {
   var color: Color = .green
   /// Thinner lines, for several skeletons drawn over each other.
   var thin = false
-  private static let bones: [(Joint, Joint)] = [
-    (.leftShoulder, .rightShoulder), (.leftShoulder, .leftElbow), (.leftElbow, .leftWrist),
-    (.rightShoulder, .rightElbow), (.rightElbow, .rightWrist), (.leftShoulder, .leftHip),
-    (.rightShoulder, .rightHip), (.leftHip, .rightHip), (.leftHip, .leftKnee), (.leftKnee, .leftAnkle),
-    (.rightHip, .rightKnee), (.rightKnee, .rightAnkle), (.neck, .nose),
-  ]
 
   var body: some View {
     Canvas { ctx, size in
@@ -912,7 +918,7 @@ private struct SkeletonOverlay: View {
         skeleton.points[j].map { CGPoint(x: ox + (skeleton.mirroredPreview ? 1 - $0.x : $0.x) * w, y: oy + (1 - $0.y) * h) }
       }
       var path = Path()
-      for (a, b) in Self.bones {
+      for (a, b) in Skeleton.bones {
         if let p = at(a), let q = at(b) { path.move(to: p); path.addLine(to: q) }
       }
       ctx.stroke(path, with: .color(color.opacity(0.9)), style: StrokeStyle(lineWidth: thin ? 2.5 : 4, lineCap: .round))

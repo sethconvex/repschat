@@ -14,7 +14,7 @@ import type { LanguageModelMiddleware } from "ai";
 import { ConvexError, v } from "convex/values";
 import { components } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
-import { internalMutation, internalQuery, type ActionCtx, type MutationCtx } from "./_generated/server";
+import { internalAction, internalMutation, internalQuery, type ActionCtx, type MutationCtx } from "./_generated/server";
 
 export const ai = new AIBudget(components.aiBudget);
 
@@ -184,6 +184,7 @@ export const recent = internalQuery({
       tokens: `${r.promptTokens ?? "?"} in / ${r.completionTokens ?? "?"} out`,
       unpriced: r.unpricedModel ?? false,
       costSource: r.costSource,
+      secondsAgo: Math.round((Date.now() - r._creationTime) / 1000),
     })),
 });
 
@@ -203,5 +204,31 @@ export const globalStatus = internalQuery({
   handler: async (ctx) => {
     const s = await ai.global.status(ctx);
     return { spentTodayUsd: s.spentTodayNanos / DOLLAR, dailyLimitUsd: (s.dailySpendLimitNanos ?? 0) / DOLLAR };
+  },
+});
+
+/** One user's spend today, limits, and whether a call would be let through: `npx convex run budget:userStatus`. */
+export const userStatus = internalQuery({
+  args: { userId: v.id("users") },
+  handler: async (ctx, { userId }) => await ai.users.get(ctx, { userId }),
+});
+
+/**
+ * Settle a user's calls still pending after `olderThanSec` at their reserved estimate (the
+ * reconciler would after 30 minutes). For reservations left by a request that died mid-call.
+ */
+export const settleStuck = internalAction({
+  args: { userId: v.id("users"), olderThanSec: v.optional(v.number()) },
+  returns: v.number(),
+  handler: async (ctx, { userId, olderThanSec }) => {
+    const rows = (await ai.requests.list(ctx, { userId, limit: 200 })) as any[];
+    const cutoff = Date.now() - (olderThanSec ?? 60) * 1000;
+    let n = 0;
+    for (const r of rows) {
+      if (r.status !== "pending" || r._creationTime > cutoff) continue;
+      await ai.settle(ctx, { requestId: r._id, error: "abandoned: the request ended before settling" });
+      n++;
+    }
+    return n;
   },
 });

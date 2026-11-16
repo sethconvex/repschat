@@ -15,10 +15,17 @@ struct XrayStep: Decodable, Identifiable {
   let offsetMs: Double
   let ms: Double?
   let detail: String
+  /// A camera look's pictures, as the vision model saw them (skeleton drawn on).
+  let pictures: [XrayPicture]?
   var id: String { _id }
   var json: [String: Any] {
     (try? JSONSerialization.jsonObject(with: Data(detail.utf8))) as? [String: Any] ?? [:]
   }
+}
+
+struct XrayPicture: Decodable, Hashable {
+  let url: String
+  let secondsAgo: Double
 }
 
 /// Everything that went into one coach message: each model call's full context, each write,
@@ -52,6 +59,7 @@ struct XrayView: View {
                   Text(timing(step)).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
                 }
               }
+              if let pictures = step.pictures, !pictures.isEmpty { LookPictures(pictures: pictures) }
             }
           }
         } else if loaded {
@@ -172,3 +180,32 @@ private struct StepDetail: View {
     return String(decoding: d, as: UTF8.self)
   }
 }
+
+/// What a camera look sent the vision model, oldest first; tap one to see it large.
+private struct LookPictures: View {
+  let pictures: [XrayPicture]
+  @State private var open: XrayPicture?
+
+  var body: some View {
+    ScrollView(.horizontal) {
+      HStack(spacing: 8) {
+        ForEach(pictures, id: \.self) { p in
+          Button { open = p } label: {
+            VStack(spacing: 2) {
+              AsyncImage(url: URL(string: p.url)) { $0.resizable().scaledToFit() } placeholder: { ProgressView() }
+                .frame(height: 120)
+              Text(String(format: "%.0fs ago", p.secondsAgo)).font(.caption2).foregroundStyle(.secondary)
+            }
+          }
+          .buttonStyle(.plain)
+        }
+      }
+    }
+    .sheet(item: $open) { p in
+      AsyncImage(url: URL(string: p.url)) { $0.resizable().scaledToFit() } placeholder: { ProgressView() }
+        .padding()
+    }
+  }
+}
+
+extension XrayPicture: Identifiable { var id: String { url } }

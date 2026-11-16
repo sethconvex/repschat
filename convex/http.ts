@@ -68,21 +68,32 @@ http.route({
     const timing: string[] = [`auth;dur=${Date.now() - asked}`];
     const mark = (name: string) => timing.push(`${name};dur=${Date.now() - asked}`);
     const headers = (messageId: string) => ({ "x-message": messageId, "x-part": String(index), "cache-control": "no-store" });
-    // Wait for the sentence to be saved.
+    // Wait for the sentence to be saved. Polled with a query (about 1 ms each); claiming it is a
+    // mutation that can be retried while the agent keeps adding sentences to the same message,
+    // so the recording starts alongside the claim instead of after it.
     let messageId: string | undefined = m;
+    let early: Promise<Response> | null = null;
+    let earlyAt = 0;
     if (clientId) {
       for (let tries = 0; ; tries++) {
         const p = await ctx.runQuery(internal.turnSpeech.partFor, { userId, clientId, index, waitedMs: Date.now() - asked });
         if (p.kind === "saved") {
           messageId = p.messageId;
+          if (p.open) {
+            earlyAt = Date.now();
+            early = speechResponse(ctx as unknown as ActionCtx, p.text, p.voice, userId);
+            early.catch(() => {});
+          }
           break;
         }
         if (p.kind === "none" || Date.now() - asked > 30_000) return new Response(null, { status: 204, headers: { "x-end": "1" } });
-        await new Promise((r) => setTimeout(r, tries < 40 ? 50 : 150));
+        await new Promise((r) => setTimeout(r, tries < 300 ? 10 : 150));
       }
       mark("saved");
     }
     const c = await ctx.runMutation(internal.turnSpeech.claimPart, { messageId: messageId!, index, userId });
+    // Lost the claim (the server took it): drop the recording started early.
+    if (early && c?.kind !== "go") early.then((r) => r.body?.cancel()).catch(() => {});
     if (!c) return new Response("No such sentence", { status: 404 });
     mark("claim");
     const mid = messageId as Id<"messages">;
@@ -100,9 +111,10 @@ http.route({
       }
       return stored();
     }
+    const ttsAt = early ? earlyAt : Date.now();
     let res: Response;
     try {
-      res = await speechResponse(ctx as unknown as ActionCtx, c.text, c.voice, userId);
+      res = await (early ?? speechResponse(ctx as unknown as ActionCtx, c.text, c.voice, userId));
     } catch (e) {
       // Over the spend cap: the phone's voice. Otherwise speakText tries again.
       console.error("Streamed speech failed, recording instead", e);
@@ -136,6 +148,10 @@ http.route({
           ttsMs,
           ...(c.turnId ? { turnId: c.turnId } : {}),
           ...(c.t0 !== undefined && sentAt !== null ? { sentMs: sentAt - c.t0 } : {}),
+          // Each step's time after the user's words were saved, for the X-ray.
+          ...(c.t0 !== undefined && sentAt !== null
+            ? { steps: { asked: asked - c.t0, ...(c.savedAt ? { saved: c.savedAt - c.t0 } : {}), tts: ttsAt - c.t0, firstByte: sentAt - c.t0 } }
+            : {}),
         });
         out.close();
       },

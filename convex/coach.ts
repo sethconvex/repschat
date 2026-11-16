@@ -45,31 +45,46 @@ export const TTS_MODEL = () => process.env.COACH_TTS_MODEL ?? "elevenlabs/eleven
  * The gateway's speech response for `text`, unread, so its bytes can be passed on as they come
  * (http.ts, /speech). Charged to the user like speakText. Throws on a failed call.
  */
+const ELEVENLABS_GATEWAY = (process.env.ELEVENLABS_GATEWAY_URL ?? "https://tangible-impala-717.convex.site").replace(/\/+$/, "");
+
 export async function speechResponse(ctx: ActionCtx, text: string, voiceId: string | null, userId: Id<"users">): Promise<Response> {
   const model = TTS_MODEL();
   const host = process.env.CONVEX_INTERNAL_AI_GATEWAY_HOST || "https://ai-gateway.convex.dev";
   // Sent while the budget reserves it, not after: the reservation is a round trip. Over the cap
   // that's one sentence's speech at most, thrown away.
   const call = (async () => {
-    const res = await fetch(`${host}/v1/audio/speech`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${await getServiceToken("ai-gateway")}`, "content-type": "application/json" },
-      body: JSON.stringify({ model, input: text, voice: voiceId ?? DEFAULT_VOICE, response_format: "mp3" }),
-    });
+    const token = await getServiceToken("ai-gateway");
+    // COACH_TTS_VIA=elevenlabs: the Convex ElevenLabs gateway (@convex-marketplace/elevenlabs),
+    // whose stream endpoint passes ElevenLabs' bytes on as they're made, where the AI gateway
+    // sends each clip whole.
+    const res =
+      process.env.COACH_TTS_VIA === "elevenlabs"
+        ? await fetch(`${ELEVENLABS_GATEWAY}/v1/text-to-speech/${voiceId ?? DEFAULT_VOICE}/stream?output_format=mp3_44100_64`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${token}`, "content-type": "application/json" },
+            body: JSON.stringify({ text, model_id: model.replace(/^elevenlabs\//, "").replace(/[-.]/g, "_") }),
+          })
+        : await fetch(`${host}/v1/audio/speech`, {
+            method: "POST",
+            headers: { Authorization: `Bearer ${token}`, "content-type": "application/json" },
+            body: JSON.stringify({ model, input: text, voice: voiceId ?? DEFAULT_VOICE, response_format: "mp3" }),
+          });
     if (!res.ok || !res.body) throw new Error(`speech ${res.status}: ${(await res.text()).slice(0, 200)}`);
     return res;
   })();
   call.catch(() => {});
-  let reserved!: () => void;
-  const ok = new Promise<void>((r) => (reserved = r));
-  // Settled at the fixed estimate, so it doesn't wait for the audio.
-  const metering = meterCost(ctx, { userId, model, action: "speech", what: text, costNanos: text.length * SPEECH_NANOS_PER_CHAR }, async () => {
-    reserved();
-    return await call;
-  });
-  metering.catch((e) => console.error("speech metering failed", e));
-  // Over the cap: meterCost throws before running; the response is dropped.
-  await Promise.race([ok, metering]);
+  // Speech has a fixed price, so the budget is reserved and settled at once, while the request
+  // above is in flight, and finished before the response is handed back. Settling after would
+  // be a promise left running when the HTTP action ends: when the phone hangs up early (a dropped
+  // draft, a cut-off line) it never runs, the reservation stays pending, and enough of those fill
+  // the user's concurrent-call limit and refuse every turn. Over the cap meterCost throws, and
+  // the response is dropped.
+  try {
+    await meterCost(ctx, { userId, model, action: "speech", what: text, costNanos: text.length * SPEECH_NANOS_PER_CHAR }, async () => null);
+  } catch (e) {
+    call.then((r) => r.body?.cancel()).catch(() => {});
+    throw e;
+  }
   return await call;
 }
 
@@ -180,7 +195,9 @@ async function saysIt(ctx: ActionCtx, url: string, text: string) {
   try {
     const audio = new Uint8Array(await (await fetch(url)).arrayBuffer());
     const r = await transcribe({ model: convexGateway.transcriptionModel("openai/whisper-1"), audio });
-    return words(r.text) === words(text);
+    // "Alright" and "all right" are the same sound.
+    const same = (s: string) => words(s).replace(/\ball right\b/g, "alright");
+    return same(r.text) === same(text);
   } catch (e) {
     console.warn("cue check failed", e);
     return null; // couldn't check: don't count it against the clip

@@ -5,6 +5,7 @@
 // reads the latest as one line of its state, the same way it reads the timers, so "check my
 // form" gets real angles and rep counts.
 
+import { picturesAllowed } from "./device";
 import { v } from "convex/values";
 import type { Id } from "./_generated/dataModel";
 import { internalMutation, mutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";
@@ -66,7 +67,7 @@ export async function describePose(ctx: QueryCtx, userId: Id<"users">, now: numb
     .query("poseSamples")
     .withIndex("by_user_at", (q) => q.eq("userId", userId).gte("at", now - RECENT_MS))
     .collect();
-  const line = poseLine(row.reading, now - row.at, row.seenReading);
+  const line = poseLine(row.reading, now - row.at, row.seenReading, picturesAllowed(userId));
   return recent.length ? `${line} ${recentLine(recent.map((s) => s.reading))}` : line;
 }
 
@@ -140,11 +141,17 @@ function pair(what: string, l: number | undefined, r: number | undefined, note: 
 }
 
 /** One reading as a line for the coach. Exported for checks. */
-export function poseLine(r: PoseReading, ageMs: number, lastSeen?: PoseReading): string {
+export function poseLine(r: PoseReading, ageMs: number, lastSeen?: PoseReading, pictures = false): string {
   // Said as what the coach can do, first: worded as a camera that sends no picture, next to its
   // own old "I can't see you" replies, the model decided it was blind while it had the readings.
   const head =
-    "Camera: on. You're watching them through the phone's camera, propped up facing them; it tracks their body and gives you the measurements below, which is how you see their form. Angles are as the flat picture shows them: a body pointing toward or away from the phone looks shorter and more upright than it is (a plank seen head-on reads as nearly upright).";
+    "Camera: on. You're watching them through the phone's camera, propped up facing them; it tracks their body and gives you the measurements below, which is how you see their form. Angles are as the flat picture shows them: a body pointing toward or away from the phone looks shorter and more upright than it is (a plank seen head-on reads as nearly upright)." +
+    // What it can do beyond the numbers, stated here too: told only that the measurements are
+    // how it sees, the model said "the camera only shows me that you're in frame" and never
+    // asked to look, with lookAtCamera in its tools.
+    (pictures
+      ? " The phone also keeps the last 90 seconds of pictures: for anything the measurements can't show (what they look like, equipment, a detail of their form), you can look at them with lookAtCamera once they say yes."
+      : "");
   if (ageMs > STALE_MS) return `${head} But its last reading was ${Math.round(ageMs / 1000)} seconds ago.`;
   if (!r.seen) {
     const lost =
@@ -184,7 +191,11 @@ function seenParts(r: PoseReading): string {
     parts.push(t);
   }
   if (m.hipsAboveHeelsCm !== undefined && m.hipsToHeelsCm !== undefined)
-    parts.push(`hips ${cm(m.hipsAboveHeelsCm)} ${m.hipsAboveHeelsCm >= 0 ? "above" : "below"} the heels, ${cm(m.hipsToHeelsCm)} from them`);
+    // Joint centers, inside the legs: folded all the way down, the thigh and calf are still
+    // between them, so "hips 21 cm above the heels" was read as hips held high.
+    parts.push(
+      `hip joints ${cm(m.hipsAboveHeelsCm)} ${m.hipsAboveHeelsCm >= 0 ? "above" : "below"} the ankle joints, ${cm(m.hipsToHeelsCm)} from them (centers of the joints, inside the legs: sitting fully back on the heels still reads 15 to 25 cm above, more with thicker legs)`,
+    );
   if (m.shoulderTwist !== undefined) parts.push(`shoulders turned ${deg(m.shoulderTwist)} from the hips`);
   if (m.headLift !== undefined) parts.push(`head ${SIGNALS.headLift.value(m.headLift)} against the line of the back`);
   for (const p of [

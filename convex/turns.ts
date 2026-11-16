@@ -16,7 +16,8 @@ import { listMessages, pendingToolCalls, saveMessages, saveToolResult, type Mess
 import { coachContextFor } from "./training";
 import { cleanup, vWorkflowId, WorkflowManager } from "@convex-dev/workflow";
 import { vResultValidator } from "@convex-dev/workpool";
-import { v } from "convex/values";
+import { v, type Infer } from "convex/values";
+import { vPicture } from "./device";
 import { components, internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, internalQuery, type MutationCtx, type QueryCtx } from "./_generated/server";
@@ -90,6 +91,8 @@ async function turnMessages(ctx: QueryCtx | MutationCtx, threadId: string, promp
 }
 
 export async function computeState(ctx: QueryCtx | MutationCtx, t: Doc<"turns">): Promise<State> {
+  // A dropped draft is over, and its messages are gone or going.
+  if (t.dropped) return { kind: "superseded" };
   const { mine, newer } = await turnMessages(ctx, t.threadId, t.promptMessageId, t.joinedIds);
   const calls: Call[] = [];
   const answered = new Set<string>();
@@ -151,13 +154,23 @@ export const state = internalQuery({
   handler: async (ctx, { turnId }) => computeState(ctx, await turnOf(ctx, turnId)),
 });
 
-/**
- * Start of a model call: from here the call sees everything said so far, so clear `injected`.
- * Returns which generation this is, for the model call's key.
- */
-export const beginGeneration = internalMutation({
+
+/** Remove a dropped draft's prompt and everything said in reply to it from the agent thread. */
+export async function forgetDraft(ctx: MutationCtx, threadId: string, promptMessageId: string) {
+  const [prompt] = await ctx.runQuery(components.agent.messages.getMessagesByIds, { messageIds: [promptMessageId] });
+  if (!prompt) return;
+  await ctx.runMutation(components.agent.messages.deleteByOrder, { threadId, startOrder: prompt.order, endOrder: prompt.order + 1 });
+}
+
+/** A draft not yet committed (conversation.ts): its writes and delivery wait. */
+export const isHeld = internalQuery({
   args: { turnId: v.id("turns") },
-  returns: v.union(
+  returns: v.boolean(),
+  handler: async (ctx, { turnId }) => !!(await ctx.db.get(turnId))?.held,
+});
+
+/** What beginGeneration returns: null, busy, or the claimed call's inputs. */
+export const vBegan = v.union(
     v.null(),
     // Another generate holds the turn's model call (claimGeneration).
     v.object({ busy: v.literal(true) }),
@@ -183,10 +196,44 @@ export const beginGeneration = internalMutation({
       // How many thread messages the model sees (historySize).
       history: v.number(),
     }),
-  ),
-  handler: async (ctx, { turnId }) => {
+  );
+
+/**
+ * Start of a model call: from here the call sees everything said so far, so clear `injected`.
+ * Returns which generation this is, for the model call's key.
+ */
+export const beginGeneration = internalMutation({
+  args: { turnId: v.id("turns") },
+  returns: vBegan,
+  handler: async (ctx, { turnId }) => begin(ctx, turnId),
+});
+
+/**
+ * The interjection the phone says for this turn's words, if Jev's pick got here first. The first
+ * model call closes the door: a pick arriving after that isn't said (agent.setOpener), since the
+ * reply couldn't know about it. The line goes in the chat (an ack, so the phone doesn't speak it
+ * again; dropping the draft deletes it with its other replies).
+ */
+async function takeOpener(ctx: MutationCtx, t: Doc<"turns">): Promise<string | null> {
+  const first = await ctx.db.get(t.firstMessageId);
+  if (!first?.clientId) return null;
+  const row = await ctx.db.query("openers").withIndex("by_client", (q) => q.eq("clientId", first.clientId!)).first();
+  if (!row) {
+    await ctx.db.insert("openers", { userId: t.userId, clientId: first.clientId, closed: true });
+    return null;
+  }
+  if (!row.closed) {
+    await ctx.db.patch(row._id, { closed: true });
+    if (row.text) await ctx.db.insert("messages", { userId: t.userId, role: "coach", text: row.text, ack: true, opener: true, replyTo: first._id, at: Date.now() });
+  }
+  return row.text ?? null;
+}
+
+/** beginGeneration, inside another mutation (conversation.sayAndBegin saves a round trip with it). */
+export async function begin(ctx: MutationCtx, turnId: Id<"turns">) {
     const t = await ctx.db.get(turnId);
-    if (!t) return null;
+    // A dropped draft makes no more model calls (its prompt may be gone already).
+    if (!t || t.dropped) return null;
     // Claim the turn's model call, in the same transaction that starts it.
     if (t.generating && t.generating > Date.now()) return { busy: true as const };
     await ctx.db.patch(turnId, { generating: Date.now() + 60_000 });
@@ -195,7 +242,8 @@ export const beginGeneration = internalMutation({
     const generation = mine.filter((m) => m.message?.role === "assistant").length;
     const mark = t.markId ? await ctx.db.get(t.markId) : null;
     const markedAt = mark?.status === "pending" ? mark.startedAt : null;
-    const spoken = await spokenSince(ctx, t.threadId, t.promptMessageId);
+    const opener = await takeOpener(ctx, t);
+    const spoken = [...(opener ? [opener] : []), ...(await spokenSince(ctx, t.threadId, t.promptMessageId))];
     // Nothing a turn writes is heard until it posts its reply, so before that, every earlier
     // word of this turn went unsaid (a write failed, or something was said meanwhile).
     // Streamed sentences were heard as they were written (convex/turnSpeech.ts).
@@ -205,8 +253,8 @@ export const beginGeneration = internalMutation({
     const user = await ctx.db.get(t.userId);
     const model = user?.coachModel ? { id: user.coachModel, thinkingOff: user.coachThinkingOff ?? false } : undefined;
     return { userId: t.userId, threadId: t.threadId, promptMessageId: anchorOf(t), generation, markedAt, spoken, startedAt: t._creationTime, unsaid, model, streams: !!t.streams, context: await coachContextFor(ctx, t.userId, t._creationTime), history: await historySize(ctx, t.threadId, anchorOf(t)) };
-  },
-});
+}
+
 
 /** The history window up to the thread's latest message (agent.ts, keepWarm). */
 export const historyNow = internalMutation({
@@ -310,6 +358,9 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
   },
   adjustRoutineStep: (ctx, t, i) => ctx.runMutation(internal.training.toolAdjustRoutineStep, { userId: t.userId, ...i }),
   logBodyWeight: (ctx, t, i) => ctx.runMutation(internal.training.toolLogBodyWeight, { userId: t.userId, ...i }),
+  remember: (ctx, t, i) => ctx.runMutation(internal.training.toolRemember, { userId: t.userId, ...i }),
+  forget: (ctx, t, i) => ctx.runMutation(internal.training.toolForget, { userId: t.userId, ...i }),
+  removeBodyWeight: (ctx, t, i) => ctx.runMutation(internal.training.toolRemoveBodyWeight, { userId: t.userId, ...i }),
   setGoal: (ctx, t, i) => ctx.runMutation(internal.goals.toolSetGoal, { userId: t.userId, ...i }),
   camera: async (ctx, t, i) => {
     const w = await setCamera(ctx, t.userId, { on: i.on, camera: i.camera }, "coach");
@@ -333,12 +384,21 @@ async function stillPending(ctx: MutationCtx, t: Doc<"turns">, toolCallId: strin
 }
 
 /** Right after the message that made the call, even if the user said more since: models need each tool result to follow its call. */
-async function saveResult(ctx: MutationCtx, t: Doc<"turns">, call: PendingToolCall, output: string) {
+/** A picture (a camera look) goes in the result with the text, so the model sees it. */
+async function saveResult(ctx: MutationCtx, t: Doc<"turns">, call: PendingToolCall, output: string, picture?: Infer<typeof vPicture>) {
   await saveToolResult(ctx, components.agent, {
     threadId: t.threadId,
     toolCallId: call.toolCallId,
     promptMessageId: call.messageId,
-    output: { type: "text", value: output },
+    output: picture
+      ? {
+          type: "content",
+          value: [
+            { type: "text", text: output },
+            { type: "file", data: { type: "data", data: picture.data }, mediaType: picture.mediaType },
+          ],
+        }
+      : { type: "text", value: output },
   });
 }
 
@@ -394,13 +454,13 @@ export const applyWrite = internalMutation({
 
 /** A wait tool's answer (or its timeout) arrived: save it as the tool's result. */
 export const saveWaitResult = internalMutation({
-  args: { turnId: v.id("turns"), call: vCall, output: v.string(), waitedMs: v.number() },
+  args: { turnId: v.id("turns"), call: vCall, output: v.string(), picture: v.optional(vPicture), waitedMs: v.number() },
   returns: v.null(),
-  handler: async (ctx, { turnId, call, output, waitedMs }) => {
+  handler: async (ctx, { turnId, call, output, picture, waitedMs }) => {
     const t = await turnOf(ctx, turnId);
     const pending = await stillPending(ctx, t, call.toolCallId);
     if (!pending) return null;
-    await saveResult(ctx, t, pending, output);
+    await saveResult(ctx, t, pending, output, picture);
     const bpm = /(\d+(?:\.\d+)?)\s*bpm/i.exec(output);
     await saveOutcome(ctx, t, call, bpm ? { bpm: Number(bpm[1]) } : { failed: true });
     await postIfReady(ctx, turnId);
@@ -464,7 +524,14 @@ export const releaseGeneration = internalMutation({
   args: { turnId: v.id("turns") },
   returns: v.null(),
   handler: async (ctx, { turnId }) => {
-    if (await ctx.db.get(turnId)) await ctx.db.patch(turnId, { generating: undefined });
+    const t = await ctx.db.get(turnId);
+    if (!t) return null;
+    await ctx.db.patch(turnId, { generating: undefined });
+    // Dropped while the model ran: what it saved goes too (conversation.ts, dropDraft).
+    if (t.dropped) {
+      await forgetDraft(ctx, t.threadId, t.promptMessageId);
+      if (t.streamMessageId && (await ctx.db.get(t.streamMessageId))) await ctx.db.delete(t.streamMessageId);
+    }
     return null;
   },
 });
@@ -558,6 +625,12 @@ export const turn = workflow
     for (let i = 0; i < 40; i++) {
       const s = await step.runQuery(internal.turns.state, { turnId }, { inline: true, name: "state" });
       if (s.kind === "superseded") return null;
+      // A draft: wait for the app to say the user was done (or not) before writing or speaking.
+      if ((s.kind === "done" || s.kind === "needsTools") && (await step.runQuery(internal.turns.isHeld, { turnId }, { inline: true, name: "held" }))) {
+        const go = await step.awaitEvent({ name: "commit", validator: v.object({ ok: v.boolean() }) });
+        if (!go.ok) return null;
+        continue;
+      }
       if (s.kind === "done") {
         // The final generation usually spoke already; this covers a crash right after it.
         if (await step.runQuery(internal.turns.delivered, { turnId }, { inline: true, name: "delivered" })) return null;
@@ -572,13 +645,16 @@ export const turn = workflow
             // Pause until the phone answers or the wait times out (convex/device.ts).
             const started = await step.runMutation(
               internal.device.request,
-              { turnId, toolCallId: call.toolCallId, kind: call.toolName, workflowId: step.workflowId },
+              { turnId, toolCallId: call.toolCallId, kind: call.toolName, workflowId: step.workflowId, input: call.input },
               { inline: true, name: `wait:${call.toolName}` },
             );
-            const answer = await step.awaitEvent({ name: `device:${call.toolCallId}`, validator: v.object({ text: v.string(), at: v.number() }) });
+            const answer = await step.awaitEvent({
+              name: `device:${call.toolCallId}`,
+              validator: v.object({ text: v.string(), at: v.number(), picture: v.optional(vPicture) }),
+            });
             await step.runMutation(
               internal.turns.saveWaitResult,
-              { turnId, call, output: answer.text, waitedMs: answer.at - started },
+              { turnId, call, output: answer.text, picture: answer.picture, waitedMs: answer.at - started },
               { inline: true, name: "wait result" },
             );
           } else {

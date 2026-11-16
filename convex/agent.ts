@@ -7,6 +7,7 @@
 //   generation stops, and the turn workflow applies each one in a mutation that also saves its
 //   result to the thread (convex/turns.ts). That makes every write exactly-once.
 
+import { picturesAllowed } from "./device";
 import { LIMIT_REPLY } from "./voices";
 import { Agent, createTool, isStepCount, ModelCallRefusedError } from "@convex-dev/agent";
 import type { LanguageModelMiddleware } from "ai";
@@ -22,13 +23,13 @@ import { currentState, INSTRUCTIONS } from "./coachPrompt";
 import { readRequest } from "./xray";
 import { isBudgetLimit, metered } from "./budget";
 import { keyedCalls, type CallLog } from "./modelCalls";
-import { routed, STRONG_MODEL, type Route } from "./router";
+import { askFinished, routed, STRONG_MODEL, STRONG_THINKING, type Route } from "./router";
 
 // Sonnet 5.5 at low effort answers in ~1.5s on the coach prompt; Opus 5.5 always reasons and
 // takes ~4.5s, too slow between sets. Override with COACH_MODEL / COACH_EFFORT.
 // COACH_THINKING=off: a model that thinks first goes from its thoughts straight to its tool
-// calls, saying nothing, so every write cost a second call for the words (Sonnet 5.5 can't
-// turn it off on the gateway; Haiku 5.5 can).
+// calls, saying nothing, so every write cost a second call for the words (on Sonnet 5.5,
+// @ai-sdk/anthropic sends "off" as between_tools thinking, which skips the thinking up front).
 export const DEFAULT_MODEL = process.env.COACH_MODEL ?? "anthropic/claude-sonnet-5.5";
 const EFFORT = process.env.COACH_EFFORT ?? "low";
 const DEFAULT_THINKING_OFF = process.env.COACH_THINKING === "off";
@@ -37,10 +38,16 @@ const DEFAULT_THINKING_OFF = process.env.COACH_THINKING === "off";
  * Where a spoken sentence ends in `text`, or -1. A sentence is at least 12 characters, so
  * "OK." or "Mr." doesn't become a clip of its own.
  */
-function sentenceEnd(text: string): number {
+function sentenceEnd(text: string, first = false): number {
   const re = /[.!?]["”')\]]*\s+/g;
   let m: RegExpExecArray | null;
   while ((m = re.exec(text))) if (m.index >= 11) return m.index + m[0].length;
+  // The reply's first words are what the user waits for: a long first sentence goes out at its
+  // first clause break, so its audio is made (and heard) sooner.
+  if (first) {
+    const clause = /[,;:—–]\s+/g;
+    while ((m = clause.exec(text))) if (m.index >= 24) return m.index + m[0].length;
+  }
   return -1;
 }
 
@@ -62,10 +69,11 @@ const setFields = {
 };
 
 const done = z.string();
-/** Which logged set: as "Done so far" lists them. Leave both out for the most recent set. */
+/** Which logged set: as "Done so far" or "Previous 14 days" lists them. Leave all out for the most recent set. */
 const whichSet = {
-  setOf: z.string().optional().describe("The exercise whose set it is, as \"Done so far\" names it"),
-  number: z.number().optional().describe("Which of that exercise's sets today, counting from 1 in the order listed; leave out for its latest"),
+  setOf: z.string().optional().describe("The exercise whose set it is, as \"Done so far\" or \"Previous 14 days\" names it"),
+  number: z.number().optional().describe("Which of that exercise's sets that day, counting from 1 in the order listed; leave out for its latest"),
+  day: z.string().optional().describe("The day it was logged, as \"Previous 14 days\" lists it (YYYY-MM-DD); leave out for the workout under way, or today if none"),
 };
 
 /** Write tools: proposed by the model, applied by the turn workflow. */
@@ -95,7 +103,7 @@ const writeTools = {
       exercise: z
         .string()
         .optional()
-        .describe("What the countdown times (plank, wall sit, a stretch or hold); the set is logged automatically when it ends or is stopped. Leave out only for rest."),
+        .describe("What the countdown times (plank, wall sit, a stretch, a hold, slow breathing); the set is logged automatically when it ends or is stopped. Leave out only for rest between sets."),
       continues: z
         .boolean()
         .optional()
@@ -248,6 +256,28 @@ const writeTools = {
   }),
   logBodyWeight: createTool({
     description: "Record the user's body weight. Also saved to Apple Health.",
+    inputSchema: z.object({
+      weight: z.number(),
+      unit: z.enum(["lb", "kg"]),
+      confirmed: z.boolean().optional().describe("They confirmed a weight far from their last one"),
+    }),
+    outputSchema: done,
+  }),
+  remember: createTool({
+    description: "Keep something the user told you about themselves (their name, an injury, a preference) for every later conversation.",
+    inputSchema: z.object({
+      fact: z.string().describe("One short fact in the third person, e.g. \"Their name is Seth\", \"Left knee hurts on deep squats\""),
+      replaces: z.string().optional().describe("A word from an older fact this one replaces, e.g. \"name\""),
+    }),
+    outputSchema: done,
+  }),
+  forget: createTool({
+    description: "Forget something remembered about the user, when they say it's wrong or no longer true.",
+    inputSchema: z.object({ about: z.string().describe("A word or phrase from the fact") }),
+    outputSchema: done,
+  }),
+  removeBodyWeight: createTool({
+    description: "Delete a body weight the user says was wrong, here and in Apple Health.",
     inputSchema: z.object({ weight: z.number(), unit: z.enum(["lb", "kg"]) }),
     outputSchema: done,
   }),
@@ -296,6 +326,15 @@ const writeTools = {
  * answers or the wait times out (convex/device.ts).
  */
 const waitTools = {
+  lookAtCamera: createTool({
+    description:
+      "Look at one picture from the phone's camera, from now or up to a minute ago, when the joint numbers in the state can't answer: form details like a rounded back or head position, what's in view, equipment. The phone asks the user first and sends nothing unless they say yes or tap Allow, so in the same reply say what you'd like to look at and that they can say yes. Returns the picture, or that they said no.",
+    inputSchema: z.object({
+      secondsAgo: z.number().min(0).max(60).optional().describe("When to look, in seconds before the user's last words; leave out for the moment they spoke"),
+      question: z.string().describe("What you're looking for, e.g. \"Does their lower back round at the bottom of the squat?\""),
+    }),
+    outputSchema: done,
+  }),
   readHeartRate: createTool({
     description:
       "Read the user's latest heart rate from Apple Health on their phone, when the current state has no live heart rate from their watch. The phone has to answer, so this can take a few seconds or time out.",
@@ -481,34 +520,74 @@ export const start = action({
  */
 export const talk = action({
   // `audio: "phone"`: the app fetches each streamed sentence's audio itself (http.ts, /speech).
-  args: { text: v.string(), clientId: v.string(), speak: v.optional(v.boolean()), localTime: v.optional(v.string()), audio: v.optional(v.literal("phone")) },
+  // `draft`: the user paused but may go on (conversation.ts, commitDraft and dropDraft).
+  args: { text: v.string(), clientId: v.string(), speak: v.optional(v.boolean()), localTime: v.optional(v.string()), audio: v.optional(v.literal("phone")), draft: v.optional(v.boolean()) },
   // Not null: the app's "result not needed" decoder takes any JSON value but fails on null.
   returns: v.boolean(),
-  handler: async (ctx, { text, clientId, speak, localTime, audio }): Promise<boolean> => {
+  handler: async (ctx, { text, clientId, speak, localTime, audio, draft }): Promise<boolean> => {
     // Typed for a different convex version than this one, so the action ctx is passed as any.
     const userId = (await getAuthUserId(ctx as any)) as Id<"users"> | null;
     if (!userId) throw new Error("Not signed in");
-    const messageId = await ctx.runMutation(internal.conversation.sayAs, {
+    const said = await ctx.runMutation(internal.conversation.sayAndBegin, {
       userId,
       text,
       clientId,
       stream: true,
       starts: true,
       ...(audio === "phone" ? { audioByPhone: true } : {}),
+      ...(draft ? { draft } : {}),
       ...(speak !== undefined ? { speak } : {}),
       ...(localTime ? { localTime } : {}),
     });
-    const turnId = await ctx.runQuery(internal.turns.turnOfMessage, { messageId, userId });
-    if (turnId) await runGeneration(ctx, { turnId, speak, localTime });
+    if (said.turnId) await runGeneration(ctx, { turnId: said.turnId, speak, localTime, began: said.began as Began | { busy: true } | null });
     return true;
   },
 });
 
-async function runGeneration(ctx: ActionCtx, { turnId, speak, localTime }: { turnId: Id<"turns">; speak?: boolean; localTime?: string }): Promise<null> {
+/**
+ * Jev's probability that the user has finished speaking, from the words heard before a short
+ * pause (router.ts, askFinished). The app decides how long to keep waiting from it.
+ */
+export const heardAll = action({
+  // `clientId`: the draft these words were sent as. With it, the interjection is only returned
+  // if it's kept for that draft's turn before its prompt is built (conversation.setOpener), so
+  // the reply knows it was said and the chat shows it.
+  args: { text: v.string(), clientId: v.optional(v.string()) },
+  // `sound`: what the phone says the moment the user is done, while the reply is made (router.ts).
+  returns: v.object({ p: v.number(), ms: v.number(), sound: v.union(v.string(), v.null()) }),
+  handler: async (ctx, { text, clientId }): Promise<{ p: number; ms: number; sound: string | null }> => {
+    const userId = (await getAuthUserId(ctx as any)) as Id<"users"> | null;
+    if (!userId) throw new Error("Not signed in");
+    return await judgeFor(ctx, userId, text, clientId);
+  },
+});
+
+/** heardAll for a given user, from the CLI and tests. */
+export const heardAllAs = internalAction({
+  args: { userId: v.id("users"), text: v.string(), clientId: v.optional(v.string()) },
+  returns: v.object({ p: v.number(), ms: v.number(), sound: v.union(v.string(), v.null()) }),
+  handler: async (ctx, { userId, text, clientId }): Promise<{ p: number; ms: number; sound: string | null }> => judgeFor(ctx, userId, text, clientId),
+});
+
+async function judgeFor(ctx: ActionCtx, userId: Id<"users">, text: string, clientId?: string): Promise<{ p: number; ms: number; sound: string | null }> {
+  {
+    const recent: string[] = await ctx.runQuery(internal.conversation.recentLines, { userId });
+    const { p, ms, sound } = await askFinished(recent, text.slice(0, 400));
+    if (!sound || !clientId) return { p, ms, sound };
+    const kept: boolean = await ctx.runMutation(internal.conversation.setOpener, { userId, clientId, text: sound });
+    return { p, ms, sound: kept ? sound : null };
+  }
+}
+
+async function runGeneration(
+  ctx: ActionCtx,
+  { turnId, speak, localTime, began }: { turnId: Id<"turns">; speak?: boolean; localTime?: string; began?: Began | { busy: true } | null },
+): Promise<null> {
   const actionAt = Date.now();
-  // beginGeneration claims the turn's model call. If another generate holds it, wait for that
-  // one, then the workflow reads the thread again and goes on from what it did.
-  const t: Began | { busy: true } | null = await ctx.runMutation(internal.turns.beginGeneration, { turnId });
+  // beginGeneration claims the turn's model call (talk claimed it already, with the words). If
+  // another generate holds it, wait for that one, then the workflow reads the thread again and
+  // goes on from what it did.
+  const t: Began | { busy: true } | null = began !== undefined ? began : await ctx.runMutation(internal.turns.beginGeneration, { turnId });
   if (!t) return null;
   if ("busy" in t) {
     while (Date.now() - actionAt < 60_000 && (await ctx.runQuery(internal.turns.generatingNow, { turnId }))) {
@@ -611,6 +690,9 @@ async function generateOnce(
             stepsSaved++;
           },
           promptMessageId,
+          // lookAtCamera only for users whose pictures may be looked at, so the tools and the
+          // state's camera line (pose.ts, poseLine) say the same thing.
+          ...(picturesAllowed(userId) ? {} : { activeTools: Object.keys(agentOptions.tools).filter((n) => n !== "lookAtCamera") as any }),
           providerOptions: { anthropic: { effort: EFFORT, ...thinking } },
           // Keep the exact request for the X-ray.
           include: { requestBody: true },
@@ -652,14 +734,17 @@ async function generateOnce(
       // call follows, or the step ends).
       let said: Promise<void> = Promise.resolve();
       let buffer = "";
+      // Whether this call has sent any words yet (sentenceEnd splits the first at a clause).
+      let spokeAny = t.generation > 0;
       const flush = (all: boolean) => {
         if (!t.streams) return;
         for (;;) {
-          const end = all ? buffer.length : sentenceEnd(buffer);
+          const end = all ? buffer.length : sentenceEnd(buffer, !spokeAny);
           if (end <= 0) break;
           const text = buffer.slice(0, end).trim();
           buffer = buffer.slice(end);
           if (!text) continue;
+          spokeAny = true;
           const next = said.then(() => ctx.runMutation(internal.turnSpeech.streamPart, { turnId, text, speak: speak !== false }));
           said = next.then(() => {});
           // Recordings run side by side; the parts' order is set by streamPart above.
@@ -770,8 +855,8 @@ export const keepWarm = internalAction({
         ctx,
         { userId, threadId },
         {
-          // The strong model's options in a turn (router.ts, forStrong drops thinking).
-          providerOptions: { anthropic: { effort: EFFORT } },
+          // The strong model's options in a turn (router.ts, forStrong).
+          providerOptions: { anthropic: { effort: EFFORT, ...STRONG_THINKING } },
           instructions: { role: "system", content: INSTRUCTIONS, providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } } },
           contextMessage: "<app_state>\nKeeping the cache warm; no reply is used.\n</app_state>",
           stopWhen: isStepCount(1),

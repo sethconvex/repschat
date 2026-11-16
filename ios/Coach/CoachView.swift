@@ -20,6 +20,12 @@ struct CoachView: View {
       context: ["camera": .bool(pose.on), "backSensor": .bool(back.on), "xray": .bool(xray), "landscape": .bool(heightClass == .compact)],
       hooks: ScreenHooks(slot: slot, local: local)
     )
+    // Asks that need an answer (may the coach look at the camera; what's your heart rate) sit
+    // over every layout, not in a slot: the server's camera layout had no slot for them, so the
+    // Allow button never showed while the camera was on.
+    .overlay(alignment: .top) {
+      VStack(spacing: 0) { HeartRateCard(); CameraLookCard() }
+    }
     .sheet(isPresented: $showSettings) { SettingsView() }
     .sheet(item: $xrayMessage) { m in XrayView(message: m) }
     .onAppear {
@@ -43,7 +49,8 @@ struct CoachView: View {
         .font(.callout).foregroundStyle(.secondary).lineLimit(1...3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .layoutPriority(-1))
-    case "heartRateAsk": return AnyView(HeartRateCard())
+    // Drawn over the whole screen instead (body), so it shows in every layout.
+    case "heartRateAsk": return AnyView(EmptyView())
     case "timerWorkflow": return AnyView(WorkflowTimeline())
     case "hints": return AnyView(hints)
     case "error":
@@ -133,7 +140,8 @@ struct CoachView: View {
 
   @ViewBuilder private func bubble(_ m: ChatMessage) -> some View {
     // The fast path's "Starting." is heard as a cue after the start tone; the clock above shows it.
-    if m.ack != true { fullBubble(m) }
+    // The interjection said as the user stopped talking is shown, as the coach's.
+    if m.ack != true || m.opener == true { fullBubble(m) }
   }
 
   private func fullBubble(_ m: ChatMessage) -> some View {
@@ -245,6 +253,8 @@ struct CoachView: View {
     let t = typed.trimmed
     guard !t.isEmpty else { return }
     typed = ""
+    // For the audio log's timing: from here to the reply's first sound.
+    AudioLog.shared.note("typed", t)
     session.send(t)
   }
 

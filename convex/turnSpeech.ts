@@ -24,7 +24,7 @@
 import { v } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
-import { internalAction, internalMutation, internalQuery, type MutationCtx } from "./_generated/server";
+import { internalAction, internalMutation, internalQuery, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { postAppLine } from "./appLines";
 import { speakText } from "./coach";
 import { computeState, outcomeOf } from "./turns";
@@ -50,7 +50,7 @@ export const streamPart = internalMutation({
   returns: v.union(v.null(), v.object({ messageId: v.id("messages"), index: v.number(), byPhone: v.boolean() })),
   handler: async (ctx, { turnId, text, speak }) => {
     const t = await ctx.db.get(turnId);
-    if (!t || t.replied) return null;
+    if (!t || t.replied || t.dropped) return null;
     // The app fetches this sentence's audio as soon as it sees it (http.ts, /speech). If it
     // hasn't asked in a few seconds (backgrounded, offline), the server records it as before.
     // Otherwise the server records it now (agent.ts), and a request from the app waits for that.
@@ -85,11 +85,15 @@ export const claimPart = internalMutation({
   args: { messageId: v.string(), index: v.number(), userId: v.optional(v.id("users")) },
   returns: v.union(
     v.null(),
-    v.object({ kind: v.literal("go"), text: v.string(), userId: v.id("users"), voice: v.union(v.string(), v.null()), turnId: v.optional(v.id("turns")), t0: v.optional(v.number()) }),
+    v.object({ kind: v.literal("go"), text: v.string(), userId: v.id("users"), voice: v.union(v.string(), v.null()), turnId: v.optional(v.id("turns")), t0: v.optional(v.number()), savedAt: v.optional(v.number()) }),
     v.object({ kind: v.literal("ready"), audioUrl: v.optional(v.string()) }),
     v.object({ kind: v.literal("wait") }),
   ),
-  handler: async (ctx, { messageId, index, userId }) => {
+  handler: async (ctx, { messageId, index, userId }) => await claim(ctx, messageId, index, userId),
+});
+
+async function claim(ctx: MutationCtx, messageId: string, index: number, userId?: Id<"users">) {
+  {
     const id = ctx.db.normalizeId("messages", messageId);
     const m = id ? await ctx.db.get(id) : null;
     if (!m || m.role !== "coach" || (userId && m.userId !== userId)) return null;
@@ -103,9 +107,9 @@ export const claimPart = internalMutation({
     const turn = asked?.turnId ? await ctx.db.get(asked.turnId) : null;
     const first = turn ? await ctx.db.get(turn.firstMessageId) : null;
     const voice = (await ctx.db.get(m.userId))?.voiceId ?? null;
-    return { kind: "go" as const, text: p.text, userId: m.userId, voice, ...(turn ? { turnId: turn._id, t0: first?.at ?? turn.startedAt } : {}) };
-  },
-});
+    return { kind: "go" as const, text: p.text, userId: m.userId, voice, ...(turn ? { turnId: turn._id, t0: first?.at ?? turn.startedAt } : {}), ...(index === 0 ? { savedAt: m.at } : {}) };
+  }
+}
 
 /**
  * Sentence `index` of the reply to the user's message `clientId` (http.ts, /speech): saved, not
@@ -113,16 +117,37 @@ export const claimPart = internalMutation({
  */
 export const partFor = internalQuery({
   args: { userId: v.id("users"), clientId: v.string(), index: v.number(), waitedMs: v.number() },
-  returns: v.union(v.object({ kind: v.literal("saved"), messageId: v.id("messages") }), v.object({ kind: v.literal("pending") }), v.object({ kind: v.literal("none") })),
+  returns: v.union(
+    v.object({ kind: v.literal("saved"), messageId: v.id("messages"), text: v.string(), voice: v.union(v.string(), v.null()), open: v.boolean() }),
+    v.object({ kind: v.literal("pending") }),
+    v.object({ kind: v.literal("none") }),
+  ),
   handler: async (ctx, { userId, clientId, index, waitedMs }) => {
+    const p = await findPart(ctx, userId, clientId, index, waitedMs);
+    if (p.kind !== "saved") return p;
+    // Its words and voice, so /speech can start the recording while it claims the sentence;
+    // `open`: nobody has claimed or recorded it yet.
+    const part = (await ctx.db.get(p.messageId))!.parts![index];
+    const voice = (await ctx.db.get(userId))?.voiceId ?? null;
+    return { ...p, text: part.text, voice, open: !part.ready && !part.claimed };
+  },
+});
+
+async function findPart(ctx: QueryCtx, userId: Id<"users">, clientId: string, index: number, waitedMs: number) {
+  {
     const recent = await ctx.db
       .query("messages")
       .withIndex("by_user_at", (q) => q.eq("userId", userId))
       .order("desc")
       .take(30);
     const said = recent.find((m) => m.role === "user" && m.clientId === clientId);
-    // The words may not be saved yet (the app asks right as it sends them).
-    if (!said?.turnId) return { kind: waitedMs < 10_000 ? ("pending" as const) : ("none" as const) };
+    // The words may not be saved yet (the app asks right as it sends them), or they were a draft
+    // that was dropped or never started (conversation.ts).
+    if (!said?.turnId) {
+      const mark = await ctx.db.query("draftMarks").withIndex("by_client", (q) => q.eq("clientId", clientId)).first();
+      if (mark && mark.kind !== "commit") return { kind: "none" as const };
+      return { kind: waitedMs < 10_000 ? ("pending" as const) : ("none" as const) };
+    }
     const t = await ctx.db.get(said.turnId);
     if (!t) return { kind: "none" as const };
     const m = t.streamMessageId ? await ctx.db.get(t.streamMessageId) : null;
@@ -130,8 +155,8 @@ export const partFor = internalQuery({
     // No more sentences come once the turn has replied or ended.
     if (t.replied || t.status !== "running" || !t.streams) return { kind: "none" as const };
     return { kind: "pending" as const };
-  },
-});
+  }
+}
 
 export const partAudio = internalQuery({
   args: { messageId: v.id("messages"), index: v.number() },
@@ -160,9 +185,9 @@ export const recordPart = internalAction({
  * devices and replays. `sentMs`: from the user's words to the audio leaving for the phone.
  */
 export const keepPart = internalAction({
-  args: { messageId: v.id("messages"), index: v.number(), audio: v.bytes(), turnId: v.optional(v.id("turns")), userId: v.id("users"), sentMs: v.optional(v.number()), ttsMs: v.number() },
+  args: { messageId: v.id("messages"), index: v.number(), audio: v.bytes(), turnId: v.optional(v.id("turns")), userId: v.id("users"), sentMs: v.optional(v.number()), ttsMs: v.number(), steps: v.optional(v.record(v.string(), v.number())) },
   returns: v.null(),
-  handler: async (ctx, { messageId, index, audio, turnId, userId, sentMs, ttsMs }) => {
+  handler: async (ctx, { messageId, index, audio, turnId, userId, sentMs, ttsMs, steps }) => {
     const id = await ctx.storage.store(new Blob([audio], { type: "audio/mpeg" }));
     const audioUrl = (await ctx.storage.getUrl(id)) ?? undefined;
     await ctx.runMutation(internal.turnSpeech.partRecorded, { messageId, index, ...(audioUrl ? { audioUrl } : {}) });
@@ -171,9 +196,11 @@ export const keepPart = internalAction({
         userId,
         key: turnId,
         kind: "speech",
-        label: `First sentence's audio sent straight to the phone (speech ${ttsMs}ms)`,
+        label: steps
+          ? `First sentence: saved +${steps.saved ?? "?"}, phone asked +${steps.asked}, speech started +${steps.tts}, first audio +${steps.firstByte}`
+          : `First sentence's audio sent straight to the phone (speech ${ttsMs}ms)`,
         ...(sentMs !== undefined ? { ms: sentMs } : {}),
-        detail: JSON.stringify({ audioUrl, how: "The app asked for it as soon as the sentence was saved; the audio went to it as it came, and was stored after." }),
+        detail: JSON.stringify({ audioUrl, steps, how: "The app asked for it as soon as the sentence was saved; the audio went to it as it came, and was stored after." }),
       });
     }
     return null;

@@ -7,7 +7,7 @@
 
 import { v } from "convex/values";
 import { currentFor, historyFor, exerciseProgressFor, bodyWeightsFor } from "./training";
-import { exercisesFor, routinesFor } from "./library";
+import { allExercises, exercisesFor, routinesFor } from "./library";
 import { currentRunFor } from "./routineRun";
 import type { Doc } from "./_generated/dataModel";
 import { internalQuery, mutation, query, type QueryCtx } from "./_generated/server";
@@ -231,15 +231,50 @@ function grouped<T extends { exercise: string; at: number }>(sets: T[]): Array<[
 
 // MARK: What's happening now (Coach and Today)
 
+/** How long an exercise named in the conversation stays on screen with nothing running. */
+const TALKED_ABOUT_MS = 10 * 60_000;
+
+/**
+ * The exercise the conversation is on when no routine step, timer or stopwatch names one: the
+ * library exercise named in the latest of the last few lines that names any ("Get into child's
+ * pose"). The coach coached child's pose by talk alone, and the screens showed "Ready when you are".
+ */
+async function talkedAbout(ctx: QueryCtx, userId: Doc<"users">["_id"], lines: Doc<"messages">[]): Promise<string | null> {
+  const recent = lines.filter((m) => Date.now() - m.at < TALKED_ABOUT_MS && !m.ack);
+  if (!recent.length) return null;
+  const flat = (s: string) => ` ${s.toLowerCase().replace(/[’']/g, "").replace(/[^a-z0-9]+/g, " ").trim()} `;
+  const names = (await allExercises(ctx, userId))
+    .flatMap((e) => [e.name, ...e.aliases].map((a) => ({ name: e.name, words: flat(a) })))
+    .filter((n) => n.words.trim().length > 2)
+    // "Side plank" before "plank".
+    .sort((a, b) => b.words.length - a.words.length);
+  for (const m of recent) {
+    const said = flat(m.text);
+    const hit = names.find((n) => said.includes(n.words));
+    if (hit) return hit.name;
+  }
+  return null;
+}
+
+/** A saved picture's address, for the watch. Null until the phone has asked for one (images.ts). */
+async function savedPicture(ctx: QueryCtx, name: string): Promise<string | null> {
+  const row = await ctx.db.query("exerciseImages").withIndex("by_key", (q) => q.eq("key", name.trim().toLowerCase().replace(/\s+/g, " "))).unique();
+  return row?.files[0] ? await ctx.storage.getUrl(row.files[0]) : null;
+}
+
 type Current = { workout: Doc<"workouts"> | null; routine: Doc<"routines"> | null; sets: Doc<"sets">[]; timers: Doc<"timers">[]; activities: Doc<"activities">[] };
 type Run = { _id: string; name: string; status: string; item: number; set: number; stepAt?: number; items: Array<{ exercise: string; sets?: number; label: string }> } | null;
 
-async function now(b: B): Promise<{ current: Current; run: Run }> {
-  const [current, run] = await Promise.all([
+async function now(b: B): Promise<{ current: Current; run: Run; talked: string | null; picture: string | null }> {
+  const [current, run, lines] = await Promise.all([
     currentFor(b.ctx, b.userId) as Promise<Current>,
     currentRunFor(b.ctx, b.userId) as Promise<Run>,
+    b.ctx.db.query("messages").withIndex("by_user_at", (q) => q.eq("userId", b.userId)).order("desc").take(4),
   ]);
-  return { current, run };
+  const talked = await talkedAbout(b.ctx, b.userId, lines);
+  const item = run && run.item < run.items.length ? run.items[run.item] : null;
+  const exercise = item?.exercise ?? current.timers.find((t) => t.exercise)?.exercise ?? current.activities[0]?.exercise ?? talked;
+  return { current, run, talked, picture: exercise ? await savedPicture(b.ctx, exercise) : null };
 }
 
 /** A countdown, in the style asked for. Hidden 3 seconds after it ends. */
@@ -365,12 +400,13 @@ function timerCover({ current, run }: { current: Current; run: Run }, context: C
  * Across the room, the order that matters: which exercise, the clock, what the phone heard
  * (to catch a mishearing), and last, small, what the coach is saying (it's heard anyway).
  */
-function farPanel({ current, run }: { current: Current; run: Run }, o: { watch?: boolean } = {}): Node[] {
+function farPanel({ current, run, talked, picture }: { current: Current; run: Run; talked: string | null; picture: string | null }, o: { watch?: boolean } = {}): Node[] {
   const item = run && run.item < run.items.length ? run.items[run.item] : null;
   const step = item?.exercise.toLowerCase();
   const timer = current.timers.find((t) => step && t.exercise?.toLowerCase() === step) ?? current.timers[0];
   const watch = current.activities[0];
-  const title = item?.exercise ?? timer?.exercise ?? timer?.label ?? watch?.exercise ?? "Ready when you are";
+  const exercise = item?.exercise ?? timer?.exercise ?? watch?.exercise ?? (timer ? null : talked);
+  const title = exercise ?? timer?.label ?? "Ready when you are";
   const where = run && item
     ? [
         run.status === "waiting" ? "Say “done” when you finish" : null,
@@ -379,7 +415,9 @@ function farPanel({ current, run }: { current: Current; run: Run }, o: { watch?:
         run.item + 1 < run.items.length ? `Next: ${run.items[run.item + 1].exercise}` : null,
       ].filter(Boolean).join(" · ")
     : "";
-  const out: Node[] = [text(title, { style: o.watch ? "headline" : "largeTitle", bold: true, lines: 2 })];
+  const heading = text(title, { style: o.watch ? "headline" : "largeTitle", bold: true, lines: 2 });
+  const pic: Node | null = exercise ? { t: "picture", exercise, size: o.watch ? 64 : 110, thumb: true, ...(picture ? { url: picture } : {}) } : null;
+  const out: Node[] = [pic ? hstack([pic, heading], { gap: 10 }) : heading];
   if (where) out.push(text(where, { style: o.watch ? "caption" : "title2", tone: "secondary", lines: 2 }));
   // The clock takes the space left over, so it's as big as the screen allows.
   if (timer) out.push({ ...timerNode(timer, "giant"), grow: true });

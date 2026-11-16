@@ -5,7 +5,7 @@
 import { v } from "convex/values";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, type QueryCtx } from "./_generated/server";
-import { canonicalName } from "./training";
+import { canonicalName, localDay } from "./training";
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -56,9 +56,7 @@ async function activeGoals(ctx: QueryCtx, userId: Id<"users">) {
     .collect();
 }
 
-const fmtDay = (at: number) => new Date(at).toISOString().slice(0, 10);
-
-function sessionLine(rows: Doc<"sets">[]) {
+function sessionLine(rows: Doc<"sets">[], fmtDay: (at: number) => string) {
   const each = rows.map((s) => {
     const bits: string[] = [];
     if (s.reps !== undefined) bits.push(`${s.reps}`);
@@ -74,6 +72,9 @@ function sessionLine(rows: Doc<"sets">[]) {
 export async function describeGoals(ctx: QueryCtx, userId: Id<"users">, now: number): Promise<string[]> {
   const goals = await activeGoals(ctx, userId);
   if (!goals.length) return [];
+  // The user's own calendar day, like every other date the coach sees (training.localDay).
+  const offset = (await ctx.db.get(userId))?.utcOffsetMin;
+  const fmtDay = (at: number) => localDay(at, offset);
   const sets = await ctx.db
     .query("sets")
     .withIndex("by_user_at", (q) => q.eq("userId", userId).gte("at", now - 120 * DAY))
@@ -81,7 +82,7 @@ export async function describeGoals(ctx: QueryCtx, userId: Id<"users">, now: num
     .take(2000);
   const weights = await ctx.db
     .query("bodyWeights")
-    .withIndex("by_user_at", (q) => q.eq("userId", userId).gte("at", now - 120 * DAY))
+    .withIndex("by_user_live", (q) => q.eq("userId", userId).eq("removedAt", undefined).gte("at", now - 120 * DAY))
     .collect();
   return goals.map((g) => {
     const head = `"${g.text}"${g.by ? ` by ${g.by}` : ""}${g.why ? ` (why: ${g.why})` : ""}, set ${fmtDay(g.setAt)}`;
@@ -102,7 +103,7 @@ export async function describeGoals(ctx: QueryCtx, userId: Id<"users">, now: num
       // Newest four sessions (a day each), oldest first, so the trend reads left to right.
       const byDay = new Map<string, Doc<"sets">[]>();
       for (const s of mine) byDay.set(fmtDay(s.at), [...(byDay.get(fmtDay(s.at)) ?? []), s]);
-      const days = [...byDay.values()].slice(0, 4).reverse().map((rows) => sessionLine(rows.reverse()));
+      const days = [...byDay.values()].slice(0, 4).reverse().map((rows) => sessionLine(rows.reverse(), fmtDay));
       parts.push(`${name}: ${days.join(" | ")}`);
     }
     return `${head}. ${parts.join("; ")}.`;

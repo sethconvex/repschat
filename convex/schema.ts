@@ -69,6 +69,9 @@ export default defineSchema({
     coachThinkingOff: v.optional(v.boolean()),
     // The weekly planner and morning check-in run for this user (convex/planner.ts).
     planner: v.optional(v.boolean()),
+    // What they've told the coach about themselves (their name, an injury, a preference), kept
+    // by its remember tool and shown in its state every turn.
+    facts: v.optional(v.array(v.string())),
   })
     .index("by_email", ["email"])
     .index("by_demo", ["demo"])
@@ -115,8 +118,38 @@ export default defineSchema({
     streamed: v.optional(v.array(v.string())),
     // Chaos already crashed this turn once.
     crashed: v.optional(v.boolean()),
+    // Started from a pause the user may not be done with (conversation.ts, drafts): the model
+    // runs, but nothing is written or said until the app commits it. Dropped: the user kept
+    // talking, so the turn and everything it said are gone from the chat and the thread.
+    held: v.optional(v.boolean()),
+    dropped: v.optional(v.boolean()),
     startedAt: v.number(),
   }).index("by_user_status", ["userId", "status"]),
+  // Turns kept as regression cases for every eval run (evals.ts, pin): what the right answer must
+  // do, and how text in the old request reads in today's app state, so the case tests today's.
+  evalPins: defineTable({
+    traceId: v.id("traces"),
+    expect: v.string(),
+    replace: v.optional(v.array(v.object({ from: v.string(), to: v.string() }))),
+    at: v.number(),
+  }).index("by_trace", ["traceId"]),
+  // The app committed or dropped a draft before the draft itself was saved (the two calls race).
+  // What the phone says the moment the user stops talking ("Hmm, let me see."), chosen by Jev
+  // for a draft (agent.heardAll). Only kept if it arrives before the draft's turn builds its
+  // first prompt (turns.begin closes the row then), so the reply always knows it was said.
+  openers: defineTable({
+    userId: v.id("users"),
+    clientId: v.string(),
+    text: v.optional(v.string()),
+    closed: v.boolean(),
+  }).index("by_client", ["clientId"]),
+
+  draftMarks: defineTable({
+    userId: v.id("users"),
+    clientId: v.string(),
+    kind: v.union(v.literal("commit"), v.literal("drop"), v.literal("skipped")),
+    at: v.number(),
+  }).index("by_client", ["clientId"]),
 
   // Keyed model calls (the proposal's generateOnce): a retried call with the same key gets
   // the saved answer back instead of calling, and paying for, the model again.
@@ -135,7 +168,10 @@ export default defineSchema({
     workflowId: v.string(),
     toolCallId: v.string(),
     kind: v.string(),
-    status: v.union(v.literal("waiting"), v.literal("answered"), v.literal("timedOut")),
+    // The tool call's input, for the phone (lookAtCamera: which seconds to send).
+    input: v.optional(v.any()),
+    // "working": the user allowed it and the phone is sending what was asked for.
+    status: v.union(v.literal("waiting"), v.literal("working"), v.literal("answered"), v.literal("timedOut")),
     answer: v.optional(v.string()),
     at: v.number(),
     expiresAt: v.number(),
@@ -417,9 +453,15 @@ export default defineSchema({
     source: v.union(v.literal("app"), v.literal("health")),
     // The Apple Health sample this row came from or was written to.
     healthKitId: v.optional(v.string()),
+    // Removed as wrong. Kept so the import from Health doesn't bring it back; the phone deletes
+    // its Health sample, then sets healthGone.
+    removedAt: v.optional(v.number()),
+    healthGone: v.optional(v.boolean()),
   })
     .index("by_user_at", ["userId", "at"])
-    .index("by_user_health", ["userId", "healthKitId"]),
+    .index("by_user_health", ["userId", "healthKitId"])
+    // Weights not removed (removedAt unset), newest last; and removed ones, by when.
+    .index("by_user_live", ["userId", "removedAt", "at"]),
 
   // Countdown words ("five", "four"...) spoken in each voice, made once and reused.
   cueClips: defineTable({
@@ -449,6 +491,8 @@ export default defineSchema({
     from: v.optional(v.string()),
     // A quick acknowledgement ("Starting a timer.") spoken before the real reply.
     ack: v.optional(v.boolean()),
+    // An ack that is the phone's interjection (openers): shown in the chat, never spoken from here.
+    opener: v.optional(v.boolean()),
     // A reply streamed as the model writes it: one part per sentence, each played once its
     // recording is ready (`ready`; no audioUrl then means the phone's own voice). `streaming`
     // until the turn is done (convex/turnSpeech.ts, streamPart).

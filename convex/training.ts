@@ -1,6 +1,7 @@
 // Workouts, sets, stopwatches, countdown timers, body weight, and the
 // Apple Health sync bookkeeping.
 
+import { distanceWords, durationWords } from "./units";
 import { v } from "convex/values";
 import {
   internalMutation,
@@ -26,6 +27,20 @@ import { allExercises, describeRoutine, matchExercise } from "./library";
 import { describeRepSets, forgetSetReps, linkCameraReps, refreshLabel } from "./reps";
 
 const DAY = 24 * 60 * 60 * 1000;
+
+/** The user's own calendar day ("2026-11-15") for a time, from their clock's offset. */
+export function localDay(at: number, utcOffsetMin?: number) {
+  return new Date(at + (utcOffsetMin ?? 0) * 60_000).toISOString().slice(0, 10);
+}
+
+/** When the user's calendar day `day` begins, as a time. */
+function dayStart(day: string, utcOffsetMin?: number) {
+  return Date.parse(`${day}T00:00:00Z`) - (utcOffsetMin ?? 0) * 60_000;
+}
+
+async function offsetOf(ctx: QueryCtx, userId: Id<"users">) {
+  return (await ctx.db.get(userId))?.utcOffsetMin;
+}
 type SetFields = Omit<Doc<"sets">, "_id" | "_creationTime" | "userId" | "workoutId" | "at">;
 
 // ---------- helpers ----------
@@ -119,17 +134,14 @@ export function describeSet(s: SetFields) {
   if (s.reps !== undefined) parts.push(`${s.reps} reps`);
   if (s.weight !== undefined) parts.push(`at ${s.weight}${s.weightUnit ?? ""}`);
   if (s.durationSec !== undefined) parts.push(formatDuration(s.durationSec));
-  if (s.distance !== undefined) parts.push(`${s.distance}${s.distanceUnit ?? ""}`);
+  if (s.distance !== undefined) parts.push(distanceWords(s.distance, s.distanceUnit));
   if (s.side) parts.push(`${s.side} side`);
   if (s.rpe !== undefined) parts.push(`RPE ${s.rpe}`);
   if (s.notes) parts.push(`(${s.notes})`);
   return parts.join(" ");
 }
 
-function formatDuration(sec: number) {
-  const s = Math.round(sec);
-  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${s % 60 ? ` ${s % 60}s` : ""}`;
-}
+const formatDuration = durationWords;
 
 /** "Squat 3 sets: 10 reps at 135lb, 10 reps at 135lb, 8 reps at 135lb" */
 function summarizeSets(sets: Doc<"sets">[]) {
@@ -308,7 +320,7 @@ export const bodyWeights = query({
 export async function bodyWeightsFor(ctx: QueryCtx, userId: Id<"users">) {
   return await ctx.db
     .query("bodyWeights")
-    .withIndex("by_user_at", (q) => q.eq("userId", userId))
+    .withIndex("by_user_live", (q) => q.eq("userId", userId).eq("removedAt", undefined))
     .order("desc")
     .take(365);
 }
@@ -468,7 +480,31 @@ export const unsyncedBodyWeights = query({
       .query("bodyWeights")
       .withIndex("by_user_health", (q) => q.eq("userId", userId).eq("healthKitId", undefined))
       .collect();
-    return rows.filter((r) => r.source === "app");
+    return rows.filter((r) => r.source === "app" && r.removedAt === undefined);
+  },
+});
+
+/** Weights removed as wrong whose Apple Health sample the phone still has to delete. */
+export const removedBodyWeights = query({
+  args: {},
+  handler: async (ctx) => {
+    const userId = await requireUserId(ctx);
+    const rows = await ctx.db
+      .query("bodyWeights")
+      .withIndex("by_user_live", (q) => q.eq("userId", userId).gt("removedAt", 0))
+      .order("desc")
+      .take(50);
+    return rows.filter((r) => r.healthKitId && !r.healthGone).map((r) => ({ _id: r._id, healthKitId: r.healthKitId! }));
+  },
+});
+
+export const markBodyWeightGone = mutation({
+  args: { bodyWeightId: v.id("bodyWeights") },
+  handler: async (ctx, { bodyWeightId }) => {
+    const userId = await requireUserId(ctx);
+    const row = await ctx.db.get(bodyWeightId);
+    if (!row || row.userId !== userId) throw new Error("Not found");
+    await ctx.db.patch(bodyWeightId, { healthGone: true });
   },
 });
 
@@ -605,7 +641,8 @@ export const saveReply = internalMutation({
   returns: v.boolean(),
   handler: async (ctx, { turnId, replyTo, fromCase, ...fields }) => {
     const t = await ctx.db.get(turnId);
-    if (!t || t.replied) return false;
+    // A dropped draft's reply was deleted with it; saving it here put it back in the chat.
+    if (!t || t.replied || t.dropped) return false;
     if (replyTo && (t.replyTo !== replyTo || t.injected)) return false;
     const streamedTo = t.streamMessageId ? await ctx.db.get(t.streamMessageId) : null;
     if (streamedTo) {
@@ -763,32 +800,47 @@ export const toolRepeatLastSet = internalMutation({
 });
 
 /**
- * The set the coach means: the `number`th set of `of` in today's workout, in the order "Done so
- * far" lists them (the last one if no number), or the most recent set of all.
+ * The set the coach means: the `number`th set of `of` (the last if no number) on `day`, or in the
+ * workout under way, or today, in the order the coach's state lists them; with neither `of` nor
+ * `day`, the most recent set of all.
  */
-async function pickSet(ctx: QueryCtx, userId: Id<"users">, of?: string, number?: number) {
-  if (!of) {
+async function pickSet(ctx: QueryCtx, userId: Id<"users">, of?: string, number?: number, day?: string) {
+  if (!of && !day) {
     return await ctx.db
       .query("sets")
       .withIndex("by_user_at", (q) => q.eq("userId", userId))
       .order("desc")
       .first();
   }
-  const workout = await openWorkout(ctx, userId);
-  if (!workout) return null;
-  const name = (await canonicalName(ctx, userId, of)).toLowerCase();
-  const rows = (await workoutSets(ctx, workout._id)).filter((s) => s.exercise.toLowerCase() === name);
+  // The day named, else the workout under way, else today: the same groups the coach is shown
+  // ("Previous 14 days" and "Done so far"), so any set it can see it can name.
+  const workout = day ? null : await openWorkout(ctx, userId);
+  let rows: Doc<"sets">[];
+  if (workout) rows = await workoutSets(ctx, workout._id);
+  else {
+    const offset = await offsetOf(ctx, userId);
+    const start = dayStart(day ?? localDay(Date.now(), offset), offset);
+    rows = await ctx.db
+      .query("sets")
+      .withIndex("by_user_at", (q) => q.eq("userId", userId).gte("at", start).lt("at", start + DAY))
+      .order("asc")
+      .take(300);
+  }
+  if (of) {
+    const name = (await canonicalName(ctx, userId, of)).toLowerCase();
+    rows = rows.filter((s) => s.exercise.toLowerCase() === name);
+  }
   return (number ? rows[number - 1] : rows[rows.length - 1]) ?? null;
 }
 
-const vWhich = { setOf: v.optional(v.string()), number: v.optional(v.number()) };
+const vWhich = { setOf: v.optional(v.string()), number: v.optional(v.number()), day: v.optional(v.string()) };
 
 export const toolRemoveSet = internalMutation({
   args: { ...vUser, ...vWhich },
   returns: v.string(),
-  handler: async (ctx, { userId, setOf, number }) => {
-    const s = await pickSet(ctx, userId, setOf, number);
-    if (!s) return setOf ? `No ${number ? `set ${number} of ` : ""}${setOf} logged today.` : "Nothing to remove.";
+  handler: async (ctx, { userId, setOf, number, day }) => {
+    const s = await pickSet(ctx, userId, setOf, number, day);
+    if (!s) return setOf ? `No ${number ? `set ${number} of ` : ""}${setOf} logged ${day ?? "today"}.` : "Nothing to remove.";
     await ctx.db.delete(s._id);
     await forgetSetReps(ctx, s._id);
     return `Removed ${describeSet(s)}`;
@@ -799,8 +851,8 @@ export const toolRemoveSet = internalMutation({
 export const toolEditSet = internalMutation({
   args: { ...vUser, ...vWhich, ...setFields, exercise: v.optional(v.string()) },
   returns: v.string(),
-  handler: async (ctx, { userId, setOf, number, ...changes }) => {
-    const s = await pickSet(ctx, userId, setOf, number);
+  handler: async (ctx, { userId, setOf, number, day, ...changes }) => {
+    const s = await pickSet(ctx, userId, setOf, number, day);
     if (!s) return "No such set to change.";
     const patch = { ...changes, ...(changes.exercise ? { exercise: await canonicalName(ctx, userId, changes.exercise) } : {}) };
     await ctx.db.patch(s._id, patch);
@@ -938,13 +990,75 @@ export const toolEndWorkout = internalMutation({
     (await endWorkoutFor(ctx, userId, fields)) ? "Workout ended and saved." : "There was no open workout.",
 });
 
+const LB_PER_KG = 2.20462;
+const inLb = (w: { weight: number; unit: "lb" | "kg" }) => (w.unit === "kg" ? w.weight * LB_PER_KG : w.weight);
+
+async function liveWeights(ctx: QueryCtx, userId: Id<"users">, take: number) {
+  return await ctx.db
+    .query("bodyWeights")
+    .withIndex("by_user_live", (q) => q.eq("userId", userId).eq("removedAt", undefined))
+    .order("desc")
+    .take(take);
+}
+
 export const toolLogBodyWeight = internalMutation({
-  args: { ...vUser, weight: v.number(), unit: v.union(v.literal("lb"), v.literal("kg")) },
+  args: { ...vUser, weight: v.number(), unit: v.union(v.literal("lb"), v.literal("kg")), confirmed: v.optional(v.boolean()) },
   returns: v.string(),
-  handler: async (ctx, { userId, weight, unit }) => {
+  handler: async (ctx, { userId, weight, unit, confirmed }) => {
+    // Speech recognition dropped the "2" from "240", and 40 lb went into Apple Health. A weight
+    // far from the last one is said back before it's kept.
+    const [last] = await liveWeights(ctx, userId, 1);
+    if (last && !confirmed) {
+      const off = Math.abs(inLb({ weight, unit }) - inLb(last)) / inLb(last);
+      if (off > 0.1) {
+        return `Failed, not logged: ${weight}${unit} is ${Math.round(off * 100)}% away from their last weight, ${last.weight}${last.unit}, so it may be misheard. Ask them to confirm the number, then log it again with confirmed.`;
+      }
+    }
+    // The same weight again within a few minutes is the same weigh-in.
+    if (last && last.weight === weight && last.unit === unit && Date.now() - last.at < 10 * 60_000) return `Already logged ${weight}${unit} just now.`;
     await ctx.db.insert("bodyWeights", { userId, weight, unit, at: Date.now(), source: "app" });
     await ctx.db.patch(userId, { weightUnit: unit });
     return `Logged body weight ${weight}${unit}.`;
+  },
+});
+
+const MAX_FACTS = 40;
+
+/** Keep something they told the coach about themselves. A fact on the same subject replaces the old one. */
+export const toolRemember = internalMutation({
+  args: { ...vUser, fact: v.string(), replaces: v.optional(v.string()) },
+  returns: v.string(),
+  handler: async (ctx, { userId, fact, replaces }) => {
+    const user = await ctx.db.get(userId);
+    const old = (user?.facts ?? []).filter((f) => !(replaces && f.toLowerCase().includes(replaces.toLowerCase())) && f.toLowerCase() !== fact.trim().toLowerCase());
+    await ctx.db.patch(userId, { facts: [...old, fact.trim()].slice(-MAX_FACTS) });
+    return `Remembered: ${fact.trim()}`;
+  },
+});
+
+export const toolForget = internalMutation({
+  args: { ...vUser, about: v.string() },
+  returns: v.string(),
+  handler: async (ctx, { userId, about }) => {
+    const user = await ctx.db.get(userId);
+    const facts = user?.facts ?? [];
+    const kept = facts.filter((f) => !f.toLowerCase().includes(about.toLowerCase()));
+    if (kept.length === facts.length) return `Failed: nothing remembered about "${about}".`;
+    await ctx.db.patch(userId, { facts: kept });
+    return `Forgot ${facts.length - kept.length} thing${facts.length - kept.length === 1 ? "" : "s"} about "${about}".`;
+  },
+});
+
+/** Remove a weight that was wrong, here and from Apple Health (the phone deletes the sample). */
+export const toolRemoveBodyWeight = internalMutation({
+  args: { ...vUser, weight: v.number(), unit: v.union(v.literal("lb"), v.literal("kg")) },
+  returns: v.string(),
+  handler: async (ctx, { userId, weight, unit }) => {
+    const rows = await liveWeights(ctx, userId, 30);
+    const row = rows.find((r) => r.weight === weight && r.unit === unit);
+    if (!row) return `Failed: no ${weight}${unit} weight in their recent entries (${rows.slice(0, 5).map((r) => `${r.weight}${r.unit}`).join(", ") || "none"}).`;
+    await ctx.db.patch(row._id, { removedAt: Date.now() });
+    return `Removed the ${weight}${unit} weight logged ${Math.round((Date.now() - row.at) / 60_000)} minutes ago${row.healthKitId ? ", and from Apple Health" : ""}.`;
   },
 });
 
@@ -953,6 +1067,7 @@ export const toolHistory = internalQuery({
   returns: v.string(),
   handler: async (ctx, { userId, days, exercise }) => {
     const since = Date.now() - Math.min(Math.max(days, 1), 730) * DAY;
+    const offset = await offsetOf(ctx, userId);
     let sets: Doc<"sets">[];
     if (exercise) {
       const name = await canonicalName(ctx, userId, exercise);
@@ -971,7 +1086,7 @@ export const toolHistory = internalQuery({
     if (sets.length === 0) return "Nothing logged in that period.";
     const byDay = new Map<string, Doc<"sets">[]>();
     for (const s of sets) {
-      const day = new Date(s.at).toISOString().slice(0, 10);
+      const day = localDay(s.at, offset);
       byDay.set(day, [...(byDay.get(day) ?? []), s]);
     }
     return [...byDay].map(([day, rows]) => `${day}: ${summarizeSets(rows.reverse()).join("; ")}`).join("\n");
@@ -983,6 +1098,7 @@ export const toolBests = internalQuery({
   returns: v.string(),
   handler: async (ctx, { userId, exercise }) => {
     const name = await canonicalName(ctx, userId, exercise);
+    const offset = await offsetOf(ctx, userId);
     const sets = await ctx.db
       .query("sets")
       .withIndex("by_user_exercise", (q) => q.eq("userId", userId).eq("exercise", name))
@@ -990,9 +1106,9 @@ export const toolBests = internalQuery({
     if (sets.length === 0) return `No ${name} logged yet.`;
     const max = (f: (s: Doc<"sets">) => number | undefined) =>
       sets.reduce<Doc<"sets"> | null>((best, s) => ((f(s) ?? -1) > (best ? (f(best) ?? -1) : -1) ? s : best), null);
-    const lines = [`${name}: ${sets.length} sets logged since ${new Date(sets[0].at).toISOString().slice(0, 10)}.`];
+    const lines = [`${name}: ${sets.length} sets logged since ${localDay(sets[0].at, offset)}.`];
     const heaviest = max((s) => s.weight);
-    if (heaviest?.weight) lines.push(`Heaviest: ${describeSet(heaviest)} on ${new Date(heaviest.at).toISOString().slice(0, 10)}.`);
+    if (heaviest?.weight) lines.push(`Heaviest: ${describeSet(heaviest)} on ${localDay(heaviest.at, offset)}.`);
     const mostReps = max((s) => s.reps);
     if (mostReps?.reps) lines.push(`Most reps in a set: ${describeSet(mostReps)}.`);
     const longest = max((s) => s.durationSec);
@@ -1035,8 +1151,9 @@ export async function coachContextFor(ctx: QueryCtx, userId: Id<"users">, since?
       .order("desc")
       .take(300);
     const byDay = new Map<string, Doc<"sets">[]>();
+    const offset = await offsetOf(ctx, userId);
     for (const s of recentSets.filter((s) => s.workoutId !== workout?._id)) {
-      const day = new Date(s.at).toISOString().slice(0, 10);
+      const day = localDay(s.at, offset);
       byDay.set(day, [...(byDay.get(day) ?? []), s]);
     }
     const routines = await ctx.db
@@ -1045,7 +1162,7 @@ export async function coachContextFor(ctx: QueryCtx, userId: Id<"users">, since?
       .collect();
     const lastWeight = await ctx.db
       .query("bodyWeights")
-      .withIndex("by_user_at", (q) => q.eq("userId", userId))
+      .withIndex("by_user_live", (q) => q.eq("userId", userId).eq("removedAt", undefined))
       .order("desc")
       .first();
     const messages = await ctx.db
@@ -1058,6 +1175,7 @@ export async function coachContextFor(ctx: QueryCtx, userId: Id<"users">, since?
       userId,
       voiceId: user?.voiceId ?? null,
       weightUnit: user?.weightUnit ?? null,
+      facts: user?.facts ?? [],
       workout: workout
         ? {
             minutesIn: Math.round((now - workout.startedAt) / 60000),
@@ -1090,7 +1208,7 @@ export async function coachContextFor(ctx: QueryCtx, userId: Id<"users">, since?
       routines: routines.map(describeRoutine),
       thisTurn: since === undefined ? [] : summarizeSets(recentSets.filter((s) => s.at >= since).reverse()),
       lastBodyWeight: lastWeight
-        ? `${lastWeight.weight}${lastWeight.unit} on ${new Date(lastWeight.at).toISOString().slice(0, 10)}`
+        ? `${lastWeight.weight}${lastWeight.unit} on ${localDay(lastWeight.at, offset)}`
         : null,
       messages: messages.reverse().map((m) => ({ role: m.role, text: m.text, actions: m.actions ?? [], id: m._id })),
     };

@@ -82,7 +82,7 @@ extension Joint {
   /// The 3D request's joint with the same name. Neck is its center of the shoulders; it has no nose.
   var vision3D: VNHumanBodyPose3DObservation.JointName? {
     switch self {
-    case .nose: return nil
+    case .nose, .leftEar, .rightEar: return nil
     case .neck: return .centerShoulder
     case .root: return .root
     case .leftShoulder: return .leftShoulder

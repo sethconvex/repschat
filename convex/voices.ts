@@ -25,9 +25,66 @@ export const LIMIT_REPLY =
 /** The limit reply again, shorter, so nobody hears the whole speech twice in a row. */
 export const LIMIT_AGAIN = "Still over today's limit. Your timers and sets still work.";
 
+/** Said the moment the user stops talking, while the reply is made (router.ts askFinished): Jev picks one
+ * that fits what they said. Each is a cue clip in the coach's voice. */
+export const INTERJECTIONS: Record<string, string> = {
+  "Okay.": "When they asked the coach to do something now (log, start, stop, change, show).",
+  "On it.": "When they asked the coach to do something now (log, start, stop, change, show).",
+  "Sure thing.": "When they asked the coach to do something now (log, start, stop, change, show).",
+  "You got it.": "When they asked the coach to do something now (log, start, stop, change, show).",
+  "Alright.": "When they asked the coach to do something now (log, start, stop, change, show).",
+  "Sure.": "When they asked the coach to do something now (log, start, stop, change, show).",
+  "Okay, one sec.": "When they asked the coach to do something now (log, start, stop, change, show).",
+  "Let me set that up.": "When they asked the coach to do something now (log, start, stop, change, show).",
+  "Coming right up.": "When they asked the coach to do something now (log, start, stop, change, show).",
+  "Can do.": "When they asked the coach to do something now (log, start, stop, change, show).",
+  "Hmm, let me see.": "When they asked a question.",
+  "Good question.": "When they asked a question.",
+  "Let me think.": "When they asked a question.",
+  "Hmm.": "When they asked a question.",
+  "Let's see.": "When they asked a question.",
+  "Ooh, good one.": "When they asked a question.",
+  "Let me check.": "When they asked a question.",
+  "Okay, let me look.": "When they asked a question.",
+  "Hmm, let me think about that.": "When they asked a question.",
+  "Fair question.": "When they asked a question.",
+  "I hear you.": "When they said they're tired, sore, frustrated or discouraged.",
+  "Yeah, I get it.": "When they said they're tired, sore, frustrated or discouraged.",
+  "Totally fair.": "When they said they're tired, sore, frustrated or discouraged.",
+  "Oof.": "When they said they're tired, sore, frustrated or discouraged.",
+  "That makes sense.": "When they said they're tired, sore, frustrated or discouraged.",
+  "I hear that.": "When they said they're tired, sore, frustrated or discouraged.",
+  "Ah, okay.": "When they said they're tired, sore, frustrated or discouraged.",
+  "Nice!": "When they said they're proud, happy or did something well.",
+  "Love that.": "When they said they're proud, happy or did something well.",
+  "Nice work.": "When they said they're proud, happy or did something well.",
+  "Good stuff.": "When they said they're proud, happy or did something well.",
+  "Love it.": "When they said they're proud, happy or did something well.",
+  "Oh nice.": "When they said they're proud, happy or did something well.",
+  "Got it.": "When they told the coach something (a fact, a plan, an update).",
+  "Mm-hmm.": "When they told the coach something (a fact, a plan, an update).",
+  "Right.": "When they told the coach something (a fact, a plan, an update).",
+  "Gotcha.": "When they told the coach something (a fact, a plan, an update).",
+  "Okay, cool.": "When they told the coach something (a fact, a plan, an update).",
+  "Noted.": "When they told the coach something (a fact, a plan, an update).",
+  "Makes sense.": "When they told the coach something (a fact, a plan, an update).",
+  "Ah.": "When they told the coach something (a fact, a plan, an update).",
+  "Yep.": "When they told the coach something (a fact, a plan, an update).",
+  "Understood.": "When they told the coach something (a fact, a plan, an update).",
+  "Okay, noted.": "When they told the coach something (a fact, a plan, an update).",
+  "Okay, okay.": "When they told the coach something (a fact, a plan, an update).",
+  "Alright, alright.": "When they told the coach something (a fact, a plan, an update).",
+  "Interesting.": "When they told the coach something (a fact, a plan, an update).",
+  "Huh.": "When they told the coach something (a fact, a plan, an update).",
+  "Right, okay.": "When they told the coach something (a fact, a plan, an update).",
+  "Okay, so.": "When they told the coach something (a fact, a plan, an update).",
+};
+
 export const CUES = [LIMIT_REPLY, LIMIT_AGAIN, "Ten seconds.", "Five.", "Four.", "Three.", "Two.", "One.", "Time!", "Rest's over. Let's go.", "Starting.", "Switch sides.",
   // The phone-on-back sensor's form calls (ios/Coach/BackSensor.swift).
-  "Hips up.", "Lower your hips a little.", "That's it, hold that line."] as const;
+  "Hips up.", "Lower your hips a little.", "That's it, hold that line.",
+  // Said the moment the user stops talking, while the reply is made (INTERJECTIONS below).
+  ...Object.keys(INTERJECTIONS)];
 
 export const cachedCue = internalQuery({
   args: { voiceId: v.string(), text: v.string() },

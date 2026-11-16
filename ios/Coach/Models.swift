@@ -176,6 +176,8 @@ struct ChatMessage: Decodable, Identifiable, Hashable {
   let audioUrl: String?
   /// A quick "Starting a timer." from the fast path, before the real reply.
   let ack: Bool?
+  /// An ack that is the phone's interjection ("Hmm, let me see."): shown, never spoken again.
+  let opener: Bool?
   /// Exercises the reply explains; their pictures show under it.
   let shows: [String]?
   /// A streamed reply: its sentences as they're written, each played once `ready`
