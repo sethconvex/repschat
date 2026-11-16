@@ -7,3 +7,4 @@ ios/*.xcodeproj
 DerivedData
 ios/build-*
 .latency/
+web/public/models/*.onnx

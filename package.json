@@ -7,7 +7,7 @@
     "web:dev": "vite web",
     "deploy": "npx convex dev --once && npx @convex-dev/static-hosting upload --build",
     "typecheck": "tsc -p convex --noEmit",
-    "build": "vite build web --outDir ../dist --emptyOutDir"
+    "build": "sh scripts/pose-model/get.sh && vite build web --outDir ../dist --emptyOutDir"
   },
   "dependencies": {
     "@convex-dev/agent": "file:vendor/convex-dev-agent-27b75db.tgz",
@@ -22,6 +22,7 @@
     "@convex-marketplace/resend": "github:get-convex/marketplace#dist/resend",
     "ai": "^7.0.166",
     "convex": "^1.49.0",
+    "onnxruntime-web": "^1.31.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "zod": "^4.6.7"

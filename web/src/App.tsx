@@ -2,7 +2,7 @@ import { useAction, useConvexAuth, useMutation, useQuery } from "convex/react";
 import type { FunctionReturnType } from "convex/server";
 import { useAuthActions } from "@convex-dev/auth/react";
 import { ConvexError } from "convex/values";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
 import {
@@ -17,6 +17,9 @@ import { keepClockSynced, serverToPerf } from "./clock";
 import { canListen, useListener } from "./listen";
 import { Landing } from "./Landing";
 import { fmtMs, Xray } from "./Xray";
+
+// The camera form check, loaded only when the camera goes on (onnxruntime and the model are big).
+const CameraPanel = lazy(() => import("./pose/CameraPanel"));
 
 export function App() {
   const { isAuthenticated, isLoading } = useConvexAuth();
@@ -72,6 +75,8 @@ function Coach() {
   const me = useQuery(api.users.me);
   const run = useQuery(api.routineRun.current);
   const say = useMutation(api.conversation.say);
+  const cameraWish = useQuery(api.pose.wish);
+  const setCameraWish = useMutation(api.pose.setWish);
   const cueClips = useAction(api.coach.cueClips);
   const [xrayOn, setXrayOn] = useState(() => {
     try {
@@ -260,6 +265,13 @@ function Coach() {
           </span>
         )}
         <button
+          className={`pill camera${cameraWish?.on ? " on" : ""}`}
+          onClick={() => void setCameraWish({ on: !cameraWish?.on })}
+          title="Your coach watches your form through the camera. Only numbers leave this browser."
+        >
+          {cameraWish?.on ? "Camera on" : "Camera"}
+        </button>
+        <button
           className="icon"
           onClick={() => setSettings(true)}
           aria-label="Settings"
@@ -282,6 +294,11 @@ function Coach() {
 
       {/* What's running now sits outside the scrolling cards, so it's never cut off. */}
       <section className="live">
+        {cameraWish?.on && (
+          <Suspense fallback={<div className="camera-panel fine">Loading the camera…</div>}>
+            <CameraPanel facing={cameraWish.camera} onClose={() => void setCameraWish({ on: false })} />
+          </Suspense>
+        )}
         {current?.activities.map((a) => (
           <Stopwatch key={a._id} a={a} />
         ))}
