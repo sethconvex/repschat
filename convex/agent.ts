@@ -532,7 +532,7 @@ export const talk = action({
   // `audio: "phone"`: the app fetches each streamed sentence's audio itself (http.ts, /speech).
   // `draft`: the user paused but may go on (conversation.ts, commitDraft and dropDraft).
   // `heardParts`: they talked over the reply in flight; how many of its sentences they heard.
-  args: { text: v.string(), clientId: v.string(), speak: v.optional(v.boolean()), localTime: v.optional(v.string()), audio: v.optional(v.literal("phone")), draft: v.optional(v.boolean()), heardParts: v.optional(v.number()) },
+  args: { text: v.string(), clientId: v.string(), speak: v.optional(v.boolean()), localTime: v.optional(v.string()), audio: v.optional(v.literal("phone")), draft: v.optional(v.boolean()), heardParts: v.optional(v.union(v.number(), v.int64())) },
   // Not null: the app's "result not needed" decoder takes any JSON value but fails on null.
   returns: v.boolean(),
   handler: async (ctx, args): Promise<boolean> => {
@@ -545,7 +545,7 @@ export const talk = action({
 
 /** `talk` for a given user, for tests (drafts, talking over a reply): the phone's exact path. */
 export const talkAs = internalAction({
-  args: { userId: v.id("users"), text: v.string(), clientId: v.string(), speak: v.optional(v.boolean()), localTime: v.optional(v.string()), audio: v.optional(v.literal("phone")), draft: v.optional(v.boolean()), heardParts: v.optional(v.number()) },
+  args: { userId: v.id("users"), text: v.string(), clientId: v.string(), speak: v.optional(v.boolean()), localTime: v.optional(v.string()), audio: v.optional(v.literal("phone")), draft: v.optional(v.boolean()), heardParts: v.optional(v.union(v.number(), v.int64())) },
   returns: v.boolean(),
   handler: async (ctx, { userId, ...args }): Promise<boolean> => await talkFor(ctx, userId, args),
 });
@@ -553,9 +553,11 @@ export const talkAs = internalAction({
 async function talkFor(
   ctx: ActionCtx,
   userId: Id<"users">,
-  { text, clientId, speak, localTime, audio, draft, heardParts }: { text: string; clientId: string; speak?: boolean; localTime?: string; audio?: "phone"; draft?: boolean; heardParts?: number },
+  { text, clientId, speak, localTime, audio, draft, heardParts: heard }: { text: string; clientId: string; speak?: boolean; localTime?: string; audio?: "phone"; draft?: boolean; heardParts?: number | bigint },
 ): Promise<boolean> {
   {
+    // The phone's Swift Int arrives as an int64.
+    const heardParts = heard === undefined ? undefined : Number(heard);
     const said = await ctx.runMutation(internal.conversation.sayAndBegin, {
       userId,
       text,

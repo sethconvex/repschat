@@ -92,13 +92,35 @@ final class Listener: ObservableObject {
     endsTrailing ? trailingSilence : pauseOverride ?? silence
   }
 
-  /// Jev's probability that the draft `text` was everything: sure they're done, answer now; sure
-  /// they aren't, wait as long as for a trailing word. Ignored if they've said more since.
+  /// When the mic last heard a voice, by sound level. Recognition runs half a second or more
+  /// behind the sound, so new words can still be on their way when the transcript looks done;
+  /// the level has no such lag. Loud is well above the room's own noise (`noiseFloor`).
+  private var lastVoiceAt = Date.distantPast
+  private var noiseFloor: Float = 0.02
+  /// How long the mic must be quiet before the utterance can end, however sure Jev is.
+  var quietNeeded: TimeInterval = 0.35
+
+  private func heardLevel(_ l: Float) {
+    level = l
+    if l > max(0.06, noiseFloor * 3) {
+      lastVoiceAt = Date()
+    } else {
+      // The floor follows quiet stretches slowly, so a noisy gym raises it and speech doesn't.
+      noiseFloor = noiseFloor * 0.98 + l * 0.02
+    }
+  }
+
+  private var quietFor: TimeInterval { Date().timeIntervalSince(lastVoiceAt) }
+
+  /// Jev's probability that the draft `text` was everything: sure they're done, answer as soon
+  /// as the mic is quiet; sure they aren't, wait as long as for a trailing word. Ignored if
+  /// they've said more since.
   func judged(_ text: String, finished p: Double) {
     guard isListening, drafted == text, Self.sameWords(partial, text) else { return }
     if p >= 0.7 {
-      AudioLog.shared.note("pause.jev", text, ms: Date().timeIntervalSince(lastWordAt) * 1000, detail: "done (p \(String(format: "%.2f", p))): answering now")
-      finish()
+      AudioLog.shared.note("pause.jev", text, ms: Date().timeIntervalSince(lastWordAt) * 1000, detail: "done (p \(String(format: "%.2f", p))): answering once quiet \(Int(quietFor * 1000))ms")
+      pauseOverride = 0
+      finishWhenQuiet()
     } else if p <= 0.3 {
       AudioLog.shared.note("pause.jev", text, detail: "not done (p \(String(format: "%.2f", p))): waiting \(trailingSilence)s")
       pauseOverride = trailingSilence
@@ -154,7 +176,7 @@ final class Listener: ObservableObject {
     input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
       req.append(buffer)
       let level = Self.rms(buffer)
-      Task { @MainActor in self?.level = level }
+      Task { @MainActor in self?.heardLevel(level) }
     }
     engine.prepare()
     do { try engine.start() } catch {
@@ -246,7 +268,7 @@ final class Listener: ObservableObject {
     lastWordAt = from
     silenceTimer?.invalidate()
     silenceTimer = Timer.scheduledTimer(withTimeInterval: max(0, pauseNeeded - Date().timeIntervalSince(from)), repeats: false) { [weak self] _ in
-      Task { @MainActor in self?.finish() }
+      Task { @MainActor in self?.finishWhenQuiet() }
     }
     guard drafted == nil else { return }
     draftTimer?.invalidate()
@@ -261,6 +283,19 @@ final class Listener: ObservableObject {
     guard isListening, !text.isEmpty, drafted == nil, !endsTrailing, onDraft != nil else { return }
     drafted = text
     onDraft?(text)
+  }
+
+  /// End the utterance once the mic has been quiet for `quietNeeded`: a voice heard since means
+  /// words still on their way through recognition. Noise that never stops doesn't hold it open
+  /// past a few seconds after the last word.
+  private func finishWhenQuiet() {
+    guard isListening else { return }
+    let wait = quietNeeded - quietFor
+    if wait <= 0 || Date().timeIntervalSince(lastWordAt) > 4 { return finish() }
+    silenceTimer?.invalidate()
+    silenceTimer = Timer.scheduledTimer(withTimeInterval: wait, repeats: false) { [weak self] _ in
+      Task { @MainActor in self?.finishWhenQuiet() }
+    }
   }
 
   private func finish() {
@@ -1001,7 +1036,7 @@ final class CoachSession: ObservableObject {
     let local = ISO8601DateFormatter.string(from: Date(), timeZone: .current, formatOptions: [.withInternetDateTime])
     var args: [String: ConvexEncodable?] = ["text": text, "clientId": clientId, "speak": useNiceVoice, "localTime": "\(local) (\(weekday()))"]
     if fetchAudio { args["audio"] = "phone" }
-    if let h = heardFor[clientId] { args["heardParts"] = h }
+    if let h = heardFor[clientId] { args["heardParts"] = Double(h) }
     return args
   }
 
