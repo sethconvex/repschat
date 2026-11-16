@@ -535,10 +535,27 @@ export const talk = action({
   args: { text: v.string(), clientId: v.string(), speak: v.optional(v.boolean()), localTime: v.optional(v.string()), audio: v.optional(v.literal("phone")), draft: v.optional(v.boolean()), heardParts: v.optional(v.number()) },
   // Not null: the app's "result not needed" decoder takes any JSON value but fails on null.
   returns: v.boolean(),
-  handler: async (ctx, { text, clientId, speak, localTime, audio, draft, heardParts }): Promise<boolean> => {
+  handler: async (ctx, args): Promise<boolean> => {
     // Typed for a different convex version than this one, so the action ctx is passed as any.
     const userId = (await getAuthUserId(ctx as any)) as Id<"users"> | null;
     if (!userId) throw new Error("Not signed in");
+    return await talkFor(ctx, userId, args);
+  },
+});
+
+/** `talk` for a given user, for tests (drafts, talking over a reply): the phone's exact path. */
+export const talkAs = internalAction({
+  args: { userId: v.id("users"), text: v.string(), clientId: v.string(), speak: v.optional(v.boolean()), localTime: v.optional(v.string()), audio: v.optional(v.literal("phone")), draft: v.optional(v.boolean()), heardParts: v.optional(v.number()) },
+  returns: v.boolean(),
+  handler: async (ctx, { userId, ...args }): Promise<boolean> => await talkFor(ctx, userId, args),
+});
+
+async function talkFor(
+  ctx: ActionCtx,
+  userId: Id<"users">,
+  { text, clientId, speak, localTime, audio, draft, heardParts }: { text: string; clientId: string; speak?: boolean; localTime?: string; audio?: "phone"; draft?: boolean; heardParts?: number },
+): Promise<boolean> {
+  {
     const said = await ctx.runMutation(internal.conversation.sayAndBegin, {
       userId,
       text,
@@ -553,8 +570,8 @@ export const talk = action({
     });
     if (said.turnId) await runGeneration(ctx, { turnId: said.turnId, speak, localTime, began: said.began as Began | { busy: true } | null });
     return true;
-  },
-});
+  }
+}
 
 /**
  * Jev's probability that the user has finished speaking, from the words heard before a short
@@ -696,11 +713,23 @@ async function generateOnce(
     let stepsSaved = 0;
     let firstWordsAt: number | null = null;
     const voice = speak === false ? null : await ctx.runQuery(internal.users.voiceOf, { userId });
+    // A dropped draft or a talked-over reply stops the request mid-stream: an action can't be
+    // stopped from outside, so it checks its turn while it streams (turns.stillWanted).
+    const stop = new AbortController();
+    const watch = setInterval(() => {
+      ctx.runQuery(internal.turns.stillWanted, { turnId }).then(
+        (wanted) => {
+          if (!wanted && !stop.signal.aborted) stop.abort();
+        },
+        () => {},
+      );
+    }, 150);
     try {
       const result = await agent.streamText(
         ctx,
         { userId, threadId },
         {
+          abortSignal: stop.signal,
           onStepFinish: () => {
             stepsSaved++;
           },
@@ -791,19 +820,32 @@ async function generateOnce(
           buffer += part.text ?? part.delta ?? "";
           flush(false);
         } else if (part.type === "tool-call" || part.type === "finish-step") flush(true);
+        else if (part.type === "abort") break;
         else if (part.type === "error") throw part.error;
       }
+      if (stop.signal.aborted) throw stop.signal.reason ?? new Error("aborted");
       flush(true);
       await said;
       const steps = await result.steps;
       for (let i = 0; stepsSaved < steps.length && i < 200; i++) await new Promise((r) => setTimeout(r, 10));
     } catch (e) {
-      // Over budget: the refused step saved nothing, so the turn gets a plain answer and doesn't retry.
+      clearInterval(watch);
+      // Dropped or talked over: nothing of this call is wanted. The workflow finishes a dropped
+      // turn, and starts a new call for words said over the reply (turns.ts, `injected`). An
+      // aborted stream never reports its usage, so its cost settlement never ends: wait a moment
+      // for the recordings, not for that.
+      if (stop.signal.aborted) {
+        await Promise.race([Promise.allSettled(pending), new Promise((r) => setTimeout(r, 1000))]);
+        await ctx.runMutation(internal.xray.record, { userId, key: turnId, kind: "note", label: "✂️ Model call aborted: they kept talking", ms: Date.now() - begunAt, detail: JSON.stringify({ how: "The draft was dropped or the reply was talked over, so the request was stopped mid-stream." }) });
+        return null;
+      }
       await Promise.allSettled(pending);
+      // Over budget: the refused step saved nothing, so the turn gets a plain answer and doesn't retry.
       if (!ModelCallRefusedError.isInstance(e)) throw e;
       await ctx.runMutation(internal.turns.limited, { turnId, text: LIMIT_REPLY });
       return null;
     }
+    clearInterval(watch);
     if (KEEP_WARM && route?.chosen === route?.strong && route) await scheduleWarm(ctx, userId, threadId);
     // A final answer (no tools to run): speak it now instead of waiting for another step.
     const s = await ctx.runQuery(internal.turns.state, { turnId });

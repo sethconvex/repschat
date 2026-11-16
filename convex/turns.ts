@@ -149,6 +149,20 @@ async function turnOf(ctx: QueryCtx, turnId: Id<"turns">) {
   return t;
 }
 
+/**
+ * Whether the model call writing this turn's reply should go on. Not once the draft was dropped
+ * (they said more) or the user talked over the reply (conversation.ts, heardParts): the call is
+ * aborted (agent.ts), so it costs nothing more.
+ */
+export const stillWanted = internalQuery({
+  args: { turnId: v.id("turns") },
+  returns: v.boolean(),
+  handler: async (ctx, { turnId }) => {
+    const t = await ctx.db.get(turnId);
+    return !!t && !t.dropped && !t.superseded;
+  },
+});
+
 export const state = internalQuery({
   args: { turnId: v.id("turns") },
   returns: vState,
