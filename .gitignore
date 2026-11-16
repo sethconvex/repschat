@@ -6,3 +6,4 @@ ios/*.xcodeproj
 *.xcuserstate
 DerivedData
 ios/build-*
+.latency/

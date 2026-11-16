@@ -7,11 +7,12 @@
 //
 // A turn routes only when COACH_STRONG_MODEL is set and the user has no model of their own.
 
+import { envSettings, thinkingOff } from "./settings";
 import { experimental_decide as decide, type LanguageModelMiddleware } from "ai";
 import { convexGateway } from "@convex-dev/ai-sdk-provider";
 import { INTERJECTIONS } from "./voices";
 
-export const STRONG_MODEL = process.env.COACH_STRONG_MODEL;
+export const STRONG_MODEL = envSettings().strong;
 const JEV = process.env.COACH_JEV_MODEL ?? "typesafe/jev-1.13";
 // "strong": send the first call to the strong model too, and cancel whichever Jev doesn't pick.
 // Hard turns skip Jev's wait; every turn pays for a strong-model request it may throw away.
@@ -168,11 +169,11 @@ export const SETUPS: Record<string, Setup> = {
   },
 };
 
-export const SETUP = process.env.COACH_JEV_SETUP ?? "context";
+export const SETUP = envSettings().jevSetup;
 // Jev's probability that the turn needs the strong model, at or above which it answers. Chosen on
 // half the eval cases (evals:routedScore). With "context" (2026-11-16, 80 turns) it sends about
 // half to the strong model and gets 73 right actions, against 62 for Haiku and 71 for Sonnet alone.
-export const THRESHOLD = Number(process.env.COACH_JEV_THRESHOLD ?? 0.65);
+export const THRESHOLD = envSettings().jevThreshold;
 
 export type Verdict = { p: number; answers: Record<string, number>; ms: number };
 
@@ -241,6 +242,9 @@ export async function askFinished(recent: string[], said: string): Promise<{ p: 
 export type Route = {
   fast: string;
   strong: string;
+  strongThinkingOff: boolean;
+  setup: string;
+  threshold: number;
   /** Set once Jev has answered: the model that answers this turn. */
   chosen?: string;
   /** Jev's probability that the turn needs the strong model, and how long it took, for the X-ray. */
@@ -256,13 +260,10 @@ export type Route = {
  * "disabled" as `between_tools`, which skips thinking before the first response (no thinking
  * before words, and no tool call without words). COACH_STRONG_THINKING=on lets it think first.
  */
-export const STRONG_THINKING_OFF = process.env.COACH_STRONG_THINKING !== "on";
-export const STRONG_THINKING = STRONG_THINKING_OFF ? { thinking: { type: "disabled" as const } } : {};
-
-function forStrong(params: any) {
+function forStrong(params: any, route: Route) {
   const anthropic = { ...(params.providerOptions?.anthropic ?? {}) };
   delete anthropic.thinking;
-  return { ...params, providerOptions: { ...params.providerOptions, anthropic: { ...anthropic, ...STRONG_THINKING } } };
+  return { ...params, providerOptions: { ...params.providerOptions, anthropic: { ...anthropic, ...(route.strongThinkingOff ? thinkingOff : {}) } } };
 }
 
 export function routed(route: Route): LanguageModelMiddleware {
@@ -272,11 +273,11 @@ export function routed(route: Route): LanguageModelMiddleware {
     specificationVersion: "v3",
     wrapGenerate: async ({ doGenerate, params }) => {
       // Only streamed turns race; a plain call keeps the fast model unless one was already picked.
-      if (route.chosen === route.strong) return (await strong.doGenerate(forStrong(params) as any)) as any;
+      if (route.chosen === route.strong) return (await strong.doGenerate(forStrong(params, route) as any)) as any;
       return await doGenerate();
     },
     wrapStream: async ({ doStream, params }) => {
-      if (route.chosen === route.strong) return (await strong.doStream(forStrong(params) as any)) as any;
+      if (route.chosen === route.strong) return (await strong.doStream(forStrong(params, route) as any)) as any;
       if (route.chosen) return await doStream();
       const cancel = new AbortController();
       const signal = params.abortSignal ? AbortSignal.any([params.abortSignal, cancel.signal]) : cancel.signal;
@@ -287,7 +288,7 @@ export function routed(route: Route): LanguageModelMiddleware {
       const strongCall = RACE_STRONG
         ? Promise.resolve(
             strong.doStream(
-              forStrong({ ...params, abortSignal: params.abortSignal ? AbortSignal.any([params.abortSignal, cancelStrong.signal]) : cancelStrong.signal }) as any,
+              forStrong({ ...params, abortSignal: params.abortSignal ? AbortSignal.any([params.abortSignal, cancelStrong.signal]) : cancelStrong.signal }, route) as any,
             ),
           )
         : null;
@@ -296,9 +297,9 @@ export function routed(route: Route): LanguageModelMiddleware {
       const t0 = Date.now();
       let hard = false;
       try {
-        const v = await askJev(turnsOf(params.prompt as any[]), { abortSignal: AbortSignal.timeout(1500) });
+        const v = await askJev(turnsOf(params.prompt as any[]), { setup: route.setup, abortSignal: AbortSignal.timeout(1500) });
         route.p = v.p;
-        hard = route.p >= THRESHOLD;
+        hard = route.p >= route.threshold;
       } catch (e) {
         // No verdict: keep the fast model rather than wait.
         route.error = e instanceof Error ? e.message : String(e);
@@ -314,7 +315,7 @@ export function routed(route: Route): LanguageModelMiddleware {
         return (await fastCall) as any;
       }
       drop(fastCall, cancel);
-      return (await (strongCall ?? strong.doStream(forStrong(params) as any))) as any;
+      return (await (strongCall ?? strong.doStream(forStrong(params, route) as any))) as any;
     },
   };
 }

@@ -23,16 +23,15 @@ import { currentState, INSTRUCTIONS } from "./coachPrompt";
 import { readRequest } from "./xray";
 import { isBudgetLimit, metered } from "./budget";
 import { keyedCalls, type CallLog } from "./modelCalls";
-import { askFinished, routed, STRONG_MODEL, STRONG_THINKING, type Route } from "./router";
+import { askFinished, routed, type Route } from "./router";
+import { envSettings, settingsFor, thinkingOff, vSettings, type Settings } from "./settings";
 
 // Sonnet 5.5 at low effort answers in ~1.5s on the coach prompt; Opus 5.5 always reasons and
 // takes ~4.5s, too slow between sets. Override with COACH_MODEL / COACH_EFFORT.
 // COACH_THINKING=off: a model that thinks first goes from its thoughts straight to its tool
 // calls, saying nothing, so every write cost a second call for the words (on Sonnet 5.5,
 // @ai-sdk/anthropic sends "off" as between_tools thinking, which skips the thinking up front).
-export const DEFAULT_MODEL = process.env.COACH_MODEL ?? "anthropic/claude-sonnet-5.5";
-const EFFORT = process.env.COACH_EFFORT ?? "low";
-const DEFAULT_THINKING_OFF = process.env.COACH_THINKING === "off";
+export const DEFAULT_MODEL = envSettings().fast;
 
 /**
  * Where a spoken sentence ends in `text`, or -1. A sentence is at least 12 characters, so
@@ -612,7 +611,7 @@ type Began = {
   spoken: string[];
   startedAt: number;
   unsaid: string[];
-  model?: { id: string; thinkingOff: boolean };
+  settings: Settings;
   streams: boolean;
   context: any;
   history: number;
@@ -626,15 +625,17 @@ async function generateOnce(
     const begunAt = Date.now();
     let timed = false;
     const { userId, threadId, promptMessageId } = t;
-    const MODEL = t.model?.id ?? DEFAULT_MODEL;
-    const thinking = (t.model ? t.model.thinkingOff : DEFAULT_THINKING_OFF) ? { thinking: { type: "disabled" as const } } : {};
+    const S = t.settings;
+    const MODEL = S.fast;
+    const EFFORT = S.effort;
+    const thinking = S.fastThinkingOff ? thinkingOff : {};
     // Settlements of streamed calls' costs, and the sentences' recordings: waited on before returning.
     const pending: Promise<unknown>[] = [];
     // A turn that waited (on the phone, say) starts again here, and the state is read afresh: it
     // then holds what this turn already logged, which must not read as something done earlier.
     const log: CallLog = [];
     // Fast model first, Jev picks the strong one for hard turns (convex/router.ts).
-    const route: Route | null = !t.model && STRONG_MODEL && STRONG_MODEL !== MODEL ? { fast: MODEL, strong: STRONG_MODEL } : null;
+    const route: Route | null = S.strong && S.strong !== MODEL ? { fast: MODEL, strong: S.strong, strongThinkingOff: S.strongThinkingOff, setup: S.jevSetup, threshold: S.jevThreshold } : null;
     const modelNow = () => route?.chosen ?? MODEL;
     const agent = new Agent(components.agent, {
       ...agentOptions,
@@ -664,6 +665,7 @@ async function generateOnce(
             model: modelNow(),
             ...(route && i === 0 ? { route: { jevProbabilityHard: route.p, jevMs: route.jevMs, error: route.error, raced: route.raced } } : {}),
             effort: EFFORT,
+            settings: S,
             key: log[i]?.key,
             reused,
             step: i,
@@ -820,14 +822,14 @@ async function scheduleWarm(ctx: ActionCtx, userId: Id<"users">, threadId: strin
 
 export const strongCalled = internalMutation({
   args: { userId: v.id("users"), at: v.number() },
-  returns: v.union(v.null(), v.object({ lastTurnAt: v.number(), calledAt: v.number() })),
+  returns: v.union(v.null(), v.object({ lastTurnAt: v.number(), calledAt: v.number(), settings: vSettings })),
   handler: async (ctx, { userId, at }) => {
     const u = await ctx.db.get(userId);
     if (!u) return null;
     if (at > (u.strongCalledAt ?? 0)) await ctx.db.patch(userId, { strongCalledAt: at });
     // When they last said something.
     const recent = await ctx.db.query("messages").withIndex("by_user_at", (q) => q.eq("userId", userId)).order("desc").take(20);
-    return { lastTurnAt: recent.find((m) => m.role === "user")?.at ?? 0, calledAt: Math.max(at, u.strongCalledAt ?? 0) };
+    return { lastTurnAt: recent.find((m) => m.role === "user")?.at ?? 0, calledAt: Math.max(at, u.strongCalledAt ?? 0), settings: settingsFor(u) };
   },
 });
 
@@ -835,11 +837,12 @@ export const keepWarm = internalAction({
   args: { userId: v.id("users"), threadId: v.string(), at: v.number() },
   returns: v.null(),
   handler: async (ctx, { userId, threadId, at }) => {
-    if (!KEEP_WARM || !STRONG_MODEL) return null;
+    if (!KEEP_WARM) return null;
     // Reads the state without changing it (an older `at` never moves strongCalledAt back).
     const s = await ctx.runMutation(internal.agent.strongCalled, { userId, at });
     // A later strong call refreshed the cache and planned its own warm-up; or the workout is over.
-    if (!s || s.calledAt > at || Date.now() - s.lastTurnAt > ACTIVE_MS) return null;
+    if (!s?.settings.strong || s.calledAt > at || Date.now() - s.lastTurnAt > ACTIVE_MS) return null;
+    const STRONG_MODEL = s.settings.strong;
     const history = await ctx.runMutation(internal.turns.historyNow, { threadId });
     const started = Date.now();
     let usage: any;
@@ -856,7 +859,7 @@ export const keepWarm = internalAction({
         { userId, threadId },
         {
           // The strong model's options in a turn (router.ts, forStrong).
-          providerOptions: { anthropic: { effort: EFFORT, ...STRONG_THINKING } },
+          providerOptions: { anthropic: { effort: s.settings.effort, ...(s.settings.strongThinkingOff ? thinkingOff : {}) } },
           instructions: { role: "system", content: INSTRUCTIONS, providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } } },
           contextMessage: "<app_state>\nKeeping the cache warm; no reply is used.\n</app_state>",
           stopWhen: isStepCount(1),

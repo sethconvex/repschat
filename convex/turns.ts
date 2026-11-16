@@ -27,6 +27,7 @@ import { setCamera } from "./pose";
 import { patchDisplay } from "./ui";
 import { APP_AGENT, spokenSince } from "./appLines";
 import { addAfterLine, addCaseLine, bestLine, postIfReady } from "./turnSpeech";
+import { settingsFor, vSettings } from "./settings";
 
 // One workflow component runs coach turns and timers (timerFlow.ts) through one shared queue.
 // Its default of 10 steps at a time capped the whole app at a few turns a second: a load test
@@ -187,8 +188,8 @@ export const vBegan = v.union(
       startedAt: v.number(),
       // Words this turn's earlier model calls wrote that were never said aloud.
       unsaid: v.array(v.string()),
-      // A model set for this user (test accounts), else the default.
-      model: v.optional(v.object({ id: v.string(), thinkingOff: v.boolean() })),
+      // The models and routing this turn runs with (convex/settings.ts).
+      settings: vSettings,
       // Say the reply a sentence at a time as it's written.
       streams: v.boolean(),
       // The state for the first model call, read here to save a round trip (training.coachContextFor).
@@ -251,8 +252,8 @@ export async function begin(ctx: MutationCtx, turnId: Id<"turns">) {
     const heard = norm((t.streamed ?? []).join(" "));
     const unsaid = t.replied ? [] : mine.filter(saysSomething).map((m) => norm(m.text ?? "")).filter((x) => x && !heard.includes(x));
     const user = await ctx.db.get(t.userId);
-    const model = user?.coachModel ? { id: user.coachModel, thinkingOff: user.coachThinkingOff ?? false } : undefined;
-    return { userId: t.userId, threadId: t.threadId, promptMessageId: anchorOf(t), generation, markedAt, spoken, startedAt: t._creationTime, unsaid, model, streams: !!t.streams, context: await coachContextFor(ctx, t.userId, t._creationTime), history: await historySize(ctx, t.threadId, anchorOf(t)) };
+    const settings = settingsFor(user);
+    return { userId: t.userId, threadId: t.threadId, promptMessageId: anchorOf(t), generation, markedAt, spoken, startedAt: t._creationTime, unsaid, settings, streams: !!t.streams, context: await coachContextFor(ctx, t.userId, t._creationTime), history: await historySize(ctx, t.threadId, anchorOf(t)) };
 }
 
 

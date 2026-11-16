@@ -1,5 +1,6 @@
 import { defineSchema, defineTable } from "convex/server";
 import { v } from "convex/values";
+import { vSettings } from "./settings";
 import { vPoseReading } from "./poseShape";
 import { repFeatureFields, vRepFeatures, vRepSource } from "./repShape";
 import { awayTables } from "./awaySchema";
@@ -67,6 +68,8 @@ export default defineSchema({
     // For comparing models on test accounts: the coach's model for this user, and thinking off.
     coachModel: v.optional(v.string()),
     coachThinkingOff: v.optional(v.boolean()),
+    // Every model setting pinned, so a run measures the code and not the env (convex/settings.ts).
+    coachSettings: v.optional(vSettings),
     // The weekly planner and morning check-in run for this user (convex/planner.ts).
     planner: v.optional(v.boolean()),
     // What they've told the coach about themselves (their name, an injury, a preference), kept
@@ -404,6 +407,8 @@ export default defineSchema({
 
   // Short form reminders said mid-hold ("Keep your hips level."), per exercise and shared by
   // every user: the library's cues, or written once by a model for an exercise it doesn't have.
+  // The latency suite's runs (convex/latency.ts): per turn, how long until the first words.
+  latencyRuns: defineTable({ at: v.number(), label: v.string(), settings: v.any(), summary: v.any(), turns: v.any() }),
   formCues: defineTable({ key: v.string(), cues: v.array(v.string()) }).index("by_key", ["key"]),
 
   // What a timer's workflow will do and when: cues, the end, the coach's follow-up.
