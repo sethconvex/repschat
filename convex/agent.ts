@@ -204,13 +204,13 @@ const writeTools = {
     outputSchema: done,
   }),
   saveRoutine: createTool({
-    description: "Save or replace a named routine the user can start later.",
+    description: "Save or replace a named routine the user can start later (or share with shareRoutine).",
     inputSchema: z.object({
       name: z.string(),
       focus: z.string().optional(),
       items: z.array(
         z.object({
-          exercise: z.string(),
+          exercise: z.string().describe("Any movement, in the library or not."),
           sets: z.number().optional(),
           reps: z.number().optional(),
           weight: z.number().optional(),
@@ -228,7 +228,7 @@ const writeTools = {
   }),
   shareRoutine: createTool({
     description:
-      "Make a link to one of their saved routines for a friend to do, when they want to send or share it. Save the routine first. The friend opens the link, sees who it's from, and their coach greets them by name and runs it. A button to send it appears under your reply.",
+      "Make a link to a routine for a friend to do, when they want to send or share one. For a new routine, call saveRoutine and then this in the same response. The friend opens the link, sees who it's from, and their coach greets them by name and runs it. A button to send it appears under your reply; the user sends it.",
     inputSchema: z.object({
       routineName: z.string(),
       friendName: z.string().optional().describe("The friend's first name, only if they said it. Leave it out otherwise; the greeting then has no name."),
