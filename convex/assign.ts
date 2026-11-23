@@ -321,3 +321,27 @@ export const postDraft = internalMutation({
     return routineId;
   },
 });
+
+/**
+ * The trainer's assignments, given outside their page (they texted them and the user passed
+ * them on): saved as if sent from the link that points at `routineId`, so its draft becomes
+ * the week's routine and the chat and the coach hear about it the same way.
+ */
+export const sendFor = internalMutation({
+  args: { routineId: v.id("routines"), text: v.string(), items: v.array(vRoutineItem), focus: v.optional(v.string()), dropFacts: v.optional(v.array(v.string())) },
+  returns: v.null(),
+  handler: async (ctx, { routineId, text, items, focus, dropFacts }) => {
+    const r = await ctx.db.get(routineId);
+    if (!r) throw new ConvexError("No such routine");
+    const l = (await ctx.db.query("trainerLinks").withIndex("by_user", (q) => q.eq("userId", r.userId)).collect()).find((x) => x.routineId === routineId && x.revokedAt === undefined);
+    if (!l) throw new ConvexError("No trainer link for that routine");
+    const now = Date.now();
+    await ctx.db.patch(l._id, { lastText: text, lastAt: now });
+    if (dropFacts?.length) {
+      const user = (await ctx.db.get(r.userId))!;
+      await ctx.db.patch(r.userId, { facts: (user.facts ?? []).filter((f) => !dropFacts.some((d) => f.startsWith(d))) });
+    }
+    await saveWeek(ctx, l._id, now, text, focus, items, true);
+    return null;
+  },
+});

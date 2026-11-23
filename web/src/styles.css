@@ -342,3 +342,6 @@ button.xl:hover:not(:disabled) { transform: translateY(-2px); box-shadow: 0 18px
 .assign .redit textarea { min-height: 0; padding: 6px 8px; font-size: 14px; border-radius: 8px; }
 .assign .redit input { padding: 6px 8px; font-size: 14px; border-radius: 8px; }
 .assign .rnums input:not([type=checkbox]) { width: 56px; }
+.share-row { margin-top: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 14px; }
+.share-row button.small { padding: 7px 14px; font-size: 15px; }
+.share-row .share-url { flex: 1; min-width: 200px; background: var(--card); color: inherit; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; font: inherit; }

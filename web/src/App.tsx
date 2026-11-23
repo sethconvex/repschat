@@ -481,6 +481,7 @@ function Message({
         <ExercisePicture key={name} name={name} />
       ))}
       {"routineCards" in m && m.routineCards?.map((c) => <SavedRoutineCard key={c._id} card={c} />)}
+      {m.share && <ShareButton url={m.share.url} label={m.share.label} />}
       {xray && m.actions?.length ? (
         <div className="actions">{m.actions.join(" · ")}</div>
       ) : null}
@@ -489,6 +490,40 @@ function Message({
           X-ray
         </button>
       )}
+    </div>
+  );
+}
+
+/**
+ * A link a reply made for the user to send (a gift, a trainer link): the system share sheet
+ * where there is one (phones), else copy it, with the link shown to select by hand if copying
+ * isn't allowed.
+ */
+function ShareButton({ url, label }: { url: string; label: string }) {
+  const [copied, setCopied] = useState<"yes" | "no" | null>(null);
+  const share = async () => {
+    if (navigator.share && matchMedia("(pointer: coarse)").matches) {
+      try {
+        await navigator.share({ url });
+        return;
+      } catch {
+        // Closed the sheet, or it isn't allowed here: fall back to copying.
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(url);
+      setCopied("yes");
+    } catch {
+      setCopied("no");
+    }
+  };
+  return (
+    <div className="share-row">
+      <button className="primary small" onClick={share}>
+        {label}
+      </button>
+      {copied === "yes" && <span className="muted">Link copied. Paste it in a text to send it.</span>}
+      {copied === "no" && <input className="share-url" readOnly value={url} onFocus={(e) => e.currentTarget.select()} aria-label="Link to send" />}
     </div>
   );
 }
