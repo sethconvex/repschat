@@ -112,26 +112,28 @@ export const card = internalQuery({
     const name = await firstName(ctx, l.userId);
     const who = name ?? "your client";
     const hi = l.trainerName ? `${l.trainerName}, ` : "";
+    // "Dana, check Seth's…", or "Check Seth's…" with no name.
+    const title = (t: string) => (hi ? hi + t : t[0].toUpperCase() + t.slice(1));
     const r = l.routineId ? await ctx.db.get(l.routineId) : null;
     const names = r && r.userId === l.userId ? [...new Set(r.items.map((i) => i.exercise))] : [];
     const list = names.length > 5 ? `${names.slice(0, 5).join(", ")} and ${names.length - 5} more` : names.join(", ");
     const steps = `${names.length} exercise${names.length === 1 ? "" : "s"}`;
     if (names.length && l.draft)
       return {
-        title: `${hi}check ${name ? `${name}'s` : "this"} routine from your session`,
+        title: title(`check ${name ? `${name}'s` : "this"} routine from your session`),
         description: `${list}. ${name ?? "Your client"}'s coach drafted the ${steps}, with your cues. Correct anything that's off and send it back.`,
         userId: l.userId,
         exercises: names,
       };
     if (names.length)
       return {
-        title: `${hi}${name ? `${name}'s` : "your client's"} homework, ready for next week`,
+        title: title(`${name ? `${name}'s` : "your client's"} homework, ready for next week`),
         description: `${list}. Change what's different and send it, or write a new week out.`,
         userId: l.userId,
         exercises: names,
       };
     return {
-      title: `${hi}write ${name ? `${name}'s` : "your client's"} homework for this week`,
+      title: title(`write ${name ? `${name}'s` : "your client's"} homework for this week`),
       description: `Type or paste it however you like. ${name ? `${name}'s` : "Their"} coach turns it into a routine and talks them through it.`,
       userId: l.userId,
       exercises: [],
