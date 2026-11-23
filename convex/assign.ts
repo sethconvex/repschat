@@ -176,6 +176,35 @@ export const preview = query({
   },
 });
 
+// Opening the page again within this long doesn't tell the user again.
+const TELL_OPEN_EVERY_MS = 6 * 3600_000;
+
+/**
+ * The trainer opened the page (its script calls this, so link previews don't count): the user
+ * hears about it in their chat and with a push.
+ */
+export const opened = mutation({
+  args: { token: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { token }) => {
+    const l = await liveLink(ctx, token);
+    const now = Date.now();
+    if (!l || (l.toldOpenAt && now - l.toldOpenAt < TELL_OPEN_EVERY_MS)) return null;
+    await ctx.db.patch(l._id, { toldOpenAt: now });
+    const who = l.trainerName ?? "Your trainer";
+    const what = l.draft ? "the routine to check" : "your homework link";
+    await tell(ctx, l.userId, `${who} opened ${what}.`);
+    return null;
+  },
+});
+
+/** A line in the user's chat (and the coach's thread, so it knows), and a push to their phone. */
+async function tell(ctx: MutationCtx, userId: Id<"users">, line: string, routineId?: Id<"routines">) {
+  await ctx.db.insert("messages", { userId, role: "coach", text: line, ...(routineId ? { routines: [routineId] } : {}), at: Date.now() });
+  await recordSpoken(ctx, userId, line);
+  await ctx.scheduler.runAfter(0, internal.pushSend.toUser, { userId, title: "Coach", body: line, thread: "trainer" });
+}
+
 /** The trainer sent the week's assignments. */
 export const submit = mutation({
   args: { token: v.string(), text: v.string(), trainerName: v.optional(v.string()) },
@@ -326,8 +355,7 @@ async function saveWeek(
     const fact = `${FACT_START}; the latest is the routine "${name}" (their words are in its notes). Work it into each day's plan.`;
     await ctx.db.patch(l.userId, { facts: [...(user.facts ?? []).filter((f) => !f.startsWith(FACT_START)), fact] });
     const line = `${l.trainerName ?? "Your trainer"} ${checked ? "checked and sent" : "sent"} this week's assignments. They're saved as ${name}.`;
-    await ctx.db.insert("messages", { userId: l.userId, role: "coach", text: line, routines: [routineId], at: Date.now() });
-    await recordSpoken(ctx, l.userId, line);
+    await tell(ctx, l.userId, line, routineId);
     return null;
   }
 }

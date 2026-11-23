@@ -21,6 +21,11 @@ export function Assign({ token }: { token: string }) {
   const page = useQuery(api.assign.preview, { token });
   const submit = useMutation(api.assign.submit);
   const confirm = useMutation(api.assign.confirm);
+  const opened = useMutation(api.assign.opened);
+  // Tells the client their trainer opened it (at most every few hours).
+  useEffect(() => {
+    void opened({ token }).catch(() => {});
+  }, [opened, token]);
   const findPicture = useAction(api.assign.picture);
   const picture = (n: string) => <ExercisePicture name={n} lookup={(name) => findPicture({ token, name })} />;
   // The routine to correct (the coach's draft, or what was sent last), or null to write it out.

@@ -454,6 +454,8 @@ export default defineSchema({
     // exercises to make one from.
     builtAt: v.optional(v.number()),
     noSteps: v.optional(v.boolean()),
+    // When the user was last told the trainer opened the page (assign.ts, opened).
+    toldOpenAt: v.optional(v.number()),
   })
     .index("by_token", ["tokenHash"])
     .index("by_user", ["userId"]),
