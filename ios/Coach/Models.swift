@@ -112,6 +112,8 @@ struct RoutineItem: Decodable, Hashable {
   let restSec: Double?
   let perSide: Bool?
   let notes: String?
+  /// How to do it, from their trainer: said during the step.
+  let cues: [String]?
 
   var target: String {
     var parts: [String] = []

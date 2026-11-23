@@ -238,6 +238,7 @@ export function describeRoutine(r: Doc<"routines">) {
     if (i.distance) bits.push(distanceWords(i.distance, i.distanceUnit));
     if (i.restSec) bits.push(`rest ${durationWords(i.restSec)}`);
     if (i.notes) bits.push(`(notes: ${i.notes})`);
+    if (i.cues?.length) bits.push(`(cues: ${i.cues.join(" ")})`);
     return bits.join(" ");
   });
   return `${r.name}${r.focus ? ` (${r.focus})` : ""}: ${items.join("; ")}${r.notes ? ` (routine notes: ${r.notes})` : ""}`;

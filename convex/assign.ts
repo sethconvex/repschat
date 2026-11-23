@@ -15,7 +15,7 @@ import { ConvexError, v } from "convex/values";
 import { z } from "zod";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
-import { internalAction, internalMutation, internalQuery, mutation, query, type QueryCtx } from "./_generated/server";
+import { internalAction, internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { recordSpoken } from "./appLines";
 import { metered } from "./budget";
 import { vRoutineItem } from "./schema";
@@ -40,15 +40,28 @@ const clean = (s: string | undefined) => (s ?? "").replace(/[\u0000-\u001f<>[\]]
 
 /** The coach's trainerLink tool: make a link for the trainer, or turn the user's links off. */
 export const toolTrainerLink = internalMutation({
-  args: { userId: v.id("users"), turnId: v.id("turns"), action: v.union(v.literal("make"), v.literal("turnOff")), trainerName: v.optional(v.string()) },
+  args: {
+    userId: v.id("users"),
+    turnId: v.id("turns"),
+    action: v.union(v.literal("make"), v.literal("turnOff")),
+    trainerName: v.optional(v.string()),
+    draftRoutine: v.optional(v.string()),
+  },
   returns: v.string(),
-  handler: async (ctx, { userId, turnId, action, trainerName }) => {
+  handler: async (ctx, { userId, turnId, action, trainerName, draftRoutine }) => {
     const live = (await ctx.db.query("trainerLinks").withIndex("by_user", (q) => q.eq("userId", userId)).collect()).filter((l) => l.revokedAt === undefined);
     if (action === "turnOff") {
       for (const l of live) await ctx.db.patch(l._id, { revokedAt: Date.now() });
       return live.length ? `Turned off ${live.length} trainer link${live.length === 1 ? "" : "s"}; they no longer work.` : "They had no trainer link.";
     }
     const name = clean(trainerName);
+    let draft: Doc<"routines"> | null = null;
+    if (draftRoutine) {
+      const all = await ctx.db.query("routines").withIndex("by_user_name", (q) => q.eq("userId", userId)).collect();
+      const n = draftRoutine.toLowerCase();
+      draft = all.find((r) => r.name.toLowerCase() === n) ?? all.find((r) => r.name.toLowerCase().includes(n)) ?? null;
+      if (!draft) return `Failed: no saved routine called ${draftRoutine}. Save it first with saveRoutine.`;
+    }
     const token = newToken();
     // A new link carries on from the last one: the page shows what was sent before.
     const prev = live.sort((a, b) => (b.lastAt ?? 0) - (a.lastAt ?? 0))[0];
@@ -56,12 +69,13 @@ export const toolTrainerLink = internalMutation({
       userId,
       tokenHash: await sha256(token),
       ...(name ? { trainerName: name } : prev?.trainerName ? { trainerName: prev.trainerName } : {}),
-      ...(prev?.lastText ? { lastText: prev.lastText, lastAt: prev.lastAt } : {}),
-      ...(prev?.routineId ? { routineId: prev.routineId } : {}),
+      ...(prev?.lastText && !draft ? { lastText: prev.lastText, lastAt: prev.lastAt, builtAt: prev.builtAt } : {}),
+      ...(draft ? { routineId: draft._id, draft: true } : prev?.routineId ? { routineId: prev.routineId } : {}),
     });
     const label = name ? `Send to ${name}` : "Send to your trainer";
     await ctx.db.patch(turnId, { share: { url: `${SITE}/assign/${token}`, label } });
-    return `Made a link for their trainer. A "${label}" button is under your reply; they send it themselves. Don't read the link out. The trainer's assignments will show up in this chat as a routine.`;
+    const what = draft ? `The trainer's page opens on ${draft.name} to correct and send back; it becomes final then.` : "The trainer's assignments will show up in this chat as a routine.";
+    return `Made a link for their trainer. A "${label}" button is under your reply; they send it themselves. Don't read the link out. ${what}`;
   },
 });
 
@@ -108,6 +122,8 @@ export const preview = query({
       lastAt: v.union(v.number(), v.null()),
       // The routine the last send became, while it's being made and after.
       routine: v.union(v.null(), v.object({ name: v.string(), items: v.array(vRoutineItem) })),
+      // The routine is the coach's draft, for the trainer to check.
+      draft: v.boolean(),
       working: v.boolean(),
       noSteps: v.boolean(),
     }),
@@ -122,6 +138,7 @@ export const preview = query({
       lastText: l.lastText ?? null,
       lastAt: l.lastAt ?? null,
       routine: r && r.userId === l.userId ? { name: r.name, items: r.items } : null,
+      draft: !!l.draft,
       working: !!l.lastAt && l.builtAt !== l.lastAt,
       noSteps: !!l.noSteps && l.builtAt === l.lastAt,
     };
@@ -148,6 +165,32 @@ export const submit = mutation({
   },
 });
 
+/**
+ * The trainer sent the routine itself, checked and corrected on their page (a draft the coach
+ * made, or last week's): it's saved as is, with no model call.
+ */
+export const confirm = mutation({
+  args: { token: v.string(), items: v.array(vRoutineItem), trainerName: v.optional(v.string()) },
+  returns: v.null(),
+  handler: async (ctx, { token, items, trainerName }) => {
+    const l = await liveLink(ctx, token);
+    if (!l) throw new ConvexError("This link was turned off. Ask for a new one.");
+    const steps = items
+      .map((i) => ({ ...i, exercise: i.exercise.trim().slice(0, 80), ...(i.cues ? { cues: i.cues.map((c) => c.trim().slice(0, 120)).filter(Boolean).slice(0, 8) } : {}) }))
+      .filter((i) => i.exercise);
+    if (!steps.length) throw new ConvexError("Add at least one exercise.");
+    if (steps.length > 40) throw new ConvexError("That's a lot of exercises. Keep it under 40.");
+    const now = Date.now();
+    const sends = (l.sends ?? []).filter((t) => t > now - 86_400_000);
+    if (sends.length >= SENDS_PER_DAY) throw new ConvexError("That's a lot of sends today. Try again tomorrow.");
+    const name = clean(trainerName);
+    const text = steps.map((s) => `${s.exercise}${s.cues?.length ? ` (${s.cues.join(" ")})` : ""}${s.notes ? `: ${s.notes}` : ""}`).join("; ");
+    await ctx.db.patch(l._id, { lastText: text, lastAt: now, sends: [...sends, now], ...(name ? { trainerName: name } : {}) });
+    await saveWeek(ctx, l._id, now, text, undefined, steps, true);
+    return null;
+  },
+});
+
 const Parsed = z.object({
   steps: z.array(
     z.object({
@@ -156,7 +199,8 @@ const Parsed = z.object({
       reps: z.number().optional().describe("Only a count the trainer gave. A range (10-15): its low end, with the range in notes."),
       durationSec: z.number().optional().describe("Only a time the trainer gave, in seconds"),
       perSide: z.boolean().optional().describe("The count or time is for each side"),
-      notes: z.string().optional().describe("Cues, ranges, 'to failure', 'high reps', equipment: anything that isn't a plain count"),
+      notes: z.string().optional().describe("Ranges, 'to failure', 'high reps', equipment: anything that isn't a plain count or a cue"),
+      cues: z.array(z.string()).optional().describe("How to do it, in the trainer's words, a few words each: \"Ribs down.\", \"Retract your shoulders.\""),
     }),
   ),
   focus: z.string().optional().describe("A few words for what the week works on"),
@@ -212,7 +256,19 @@ function weekOf(at: number, offsetMin: number) {
 export const save = internalMutation({
   args: { linkId: v.id("trainerLinks"), at: v.number(), text: v.string(), focus: v.optional(v.string()), items: v.array(vRoutineItem) },
   returns: v.null(),
-  handler: async (ctx, { linkId, at, text, focus, items }) => {
+  handler: async (ctx, { linkId, at, text, focus, items }) => await saveWeek(ctx, linkId, at, text, focus, items, false),
+});
+
+async function saveWeek(
+  ctx: MutationCtx,
+  linkId: Id<"trainerLinks">,
+  at: number,
+  text: string,
+  focus: string | undefined,
+  items: Doc<"routines">["items"],
+  checked: boolean,
+): Promise<null> {
+  {
     const l = await ctx.db.get(linkId);
     if (!l || l.lastAt !== at || l.revokedAt !== undefined) return null;
     const user = await ctx.db.get(l.userId);
@@ -222,23 +278,25 @@ export const save = internalMutation({
     // The last week's routine becomes this one (its cards follow), unless the name is taken.
     const prev = l.routineId ? await ctx.db.get(l.routineId) : null;
     const taken = await ctx.db.query("routines").withIndex("by_user_name", (q) => q.eq("userId", l.userId).eq("name", name)).first();
-    const fields = { userId: l.userId, name, items, notes: `${who} wrote: ${text}`, ...(focus ? { focus } : {}) };
+    const fields = { userId: l.userId, name, items, notes: checked ? `${who} checked and sent this.` : `${who} wrote: ${text}`, ...(focus ? { focus } : {}) };
+    // The routine the link last pointed at (the coach's draft, or last week's) becomes this
+    // week's, so the cards already in the chat show it; another of the same name goes.
     let routineId: Id<"routines">;
-    if (taken) {
-      await ctx.db.replace(taken._id, fields);
-      routineId = taken._id;
-      if (prev && prev._id !== taken._id && prev.userId === l.userId) await ctx.db.delete(prev._id);
-    } else if (prev && prev.userId === l.userId) {
+    if (prev && prev.userId === l.userId) {
+      if (taken && taken._id !== prev._id) await ctx.db.delete(taken._id);
       await ctx.db.replace(prev._id, fields);
       routineId = prev._id;
+    } else if (taken) {
+      await ctx.db.replace(taken._id, fields);
+      routineId = taken._id;
     } else routineId = await ctx.db.insert("routines", fields);
-    await ctx.db.patch(linkId, { routineId, builtAt: at, noSteps: false });
+    await ctx.db.patch(linkId, { routineId, builtAt: at, noSteps: false, draft: false });
     // Kept with the routine's notes and the line below, so the coach plans the week around it.
     const fact = `${FACT_START}; the latest is the routine "${name}" (their words are in its notes). Work it into each day's plan.`;
     await ctx.db.patch(l.userId, { facts: [...(user.facts ?? []).filter((f) => !f.startsWith(FACT_START)), fact] });
-    const line = `${l.trainerName ?? "Your trainer"} sent this week's assignments. They're saved as ${name}.`;
+    const line = `${l.trainerName ?? "Your trainer"} ${checked ? "checked and sent" : "sent"} this week's assignments. They're saved as ${name}.`;
     await ctx.db.insert("messages", { userId: l.userId, role: "coach", text: line, routines: [routineId], at: Date.now() });
     await recordSpoken(ctx, l.userId, line);
     return null;
-  },
-});
+  }
+}

@@ -129,11 +129,14 @@ export const formInfo = internalQuery({
       .withIndex("by_key", (q) => q.eq("key", keyOf(ex?.name ?? t.exercise!)))
       .unique();
     const user = await ctx.db.get(t.userId);
+    // A routine step's own cues (from their trainer) come first.
+    const run = t.runId ? await ctx.db.get(t.runId) : null;
+    const stepCues = run?.items[run.item]?.cues;
     return {
       timer: t,
       name: ex?.name ?? t.exercise,
       howTo: ex?.howTo ?? null,
-      cues: ex?.cues.length ? ex.cues : (saved?.cues ?? null),
+      cues: stepCues?.length ? stepCues : ex?.cues.length ? ex.cues : (saved?.cues ?? null),
       voiceId: user?.voiceId ?? null,
     };
   },

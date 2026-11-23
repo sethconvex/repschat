@@ -222,6 +222,7 @@ const writeTools = {
           restSec: z.number().optional(),
           perSide: z.boolean().optional().describe("\"One minute per side\": durationSec is one side (or reps per side). Don't double the sets for sides."),
           notes: z.string().optional(),
+          cues: z.array(z.string()).optional().describe("How to do it, a few words each (\"Ribs down.\"), as their trainer or they said it. Said during the step."),
         }),
       ),
     }),
@@ -240,6 +241,7 @@ const writeTools = {
     inputSchema: z.object({
       action: z.enum(["make", "turnOff"]),
       trainerName: z.string().optional().describe("The trainer's first name, only if the user said it"),
+      draftRoutine: z.string().optional().describe("For make: a saved routine for the trainer to check and correct before it's final, such as one you drafted from their session. Leave out for a blank page."),
     }),
     outputSchema: done,
   }),

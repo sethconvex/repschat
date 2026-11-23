@@ -5,7 +5,10 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery } from "convex/react";
 import { ConvexError } from "convex/values";
 import { api } from "../../convex/_generated/api";
-import { stepWords } from "./RoutineCard";
+import { cleanSteps, stepWords, StepsEditor } from "./RoutineCard";
+import type { Doc } from "../../convex/_generated/dataModel";
+
+type Item = Doc<"routines">["items"][number];
 
 const PLACEHOLDER = `For example:
 - Hollow body holds, 3 x 30 seconds
@@ -16,6 +19,10 @@ Every day, with the PT routine.`;
 export function Assign({ token }: { token: string }) {
   const page = useQuery(api.assign.preview, { token });
   const submit = useMutation(api.assign.submit);
+  const confirm = useMutation(api.assign.confirm);
+  // The routine to correct (the coach's draft, or what was sent last), or null to write it out.
+  const [items, setItems] = useState<Item[] | null>(null);
+  const [mode, setMode] = useState<"steps" | "text" | null>(null);
   const [text, setText] = useState<string | null>(null);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -24,8 +31,11 @@ export function Assign({ token }: { token: string }) {
 
   // Last week's words, to edit rather than start over.
   useEffect(() => {
-    if (page && text === null) setText(page.lastText ?? "");
-  }, [page, text]);
+    if (!page) return;
+    if (text === null) setText(page.draft ? "" : (page.lastText ?? ""));
+    if (mode === null) setMode(page.routine ? "steps" : "text");
+    if (items === null && page.routine) setItems(page.routine.items);
+  }, [page, text, mode, items]);
 
   if (page === undefined) return <div className="gift" />;
   if (page === null)
@@ -43,7 +53,9 @@ export function Assign({ token }: { token: string }) {
     setBusy(true);
     setError(null);
     try {
-      await submit({ token, text: text ?? "", ...(name.trim() && !page.trainerName ? { trainerName: name.trim() } : {}) });
+      const trainerName = name.trim() && !page.trainerName ? { trainerName: name.trim() } : {};
+      if (mode === "steps") await confirm({ token, items: cleanSteps(items ?? []), ...trainerName });
+      else await submit({ token, text: text ?? "", ...trainerName });
       setSent(true);
     } catch (e) {
       setError(e instanceof ConvexError ? String(e.data) : "Couldn't send. Try again.");
@@ -56,16 +68,39 @@ export function Assign({ token }: { token: string }) {
     <div className="gift">
       <div className="gift-card assign">
         <h1>This week's assignments for {who}</h1>
-        <p className="muted">
-          Write them however you like. {page.clientName ?? "Your client"}'s coach turns them into a routine and talks them through it.
-        </p>
-        <textarea value={text ?? ""} onChange={(e) => setText(e.target.value)} placeholder={PLACEHOLDER} rows={10} aria-label="Assignments" />
+        {mode === "steps" ? (
+          <>
+            <p className="muted">
+              {page.draft
+                ? `${page.clientName ?? "Your client"}'s coach drafted this from your session. Correct anything that's wrong, including the cues, then send it.`
+                : `What you sent last time, as ${who} has it. Change what's different this week and send it.`}
+            </p>
+            <div className="rcard editing">
+              <StepsEditor items={items ?? []} setItems={(f) => setItems((xs) => f(xs ?? []))} />
+            </div>
+            <button className="linkish" onClick={() => setMode("text")}>
+              Write it out instead
+            </button>
+          </>
+        ) : (
+          <>
+            <p className="muted">
+              Write them however you like. {page.clientName ?? "Your client"}'s coach turns them into a routine and talks them through it.
+            </p>
+            <textarea value={text ?? ""} onChange={(e) => setText(e.target.value)} placeholder={PLACEHOLDER} rows={10} aria-label="Assignments" />
+            {page.routine && (
+              <button className="linkish" onClick={() => setMode("steps")}>
+                Edit the routine instead
+              </button>
+            )}
+          </>
+        )}
         {!page.trainerName && <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Your first name (optional)" aria-label="Your first name" />}
-        <button className="primary xl" onClick={send} disabled={busy || !(text ?? "").trim()}>
-          {busy ? "Sending…" : page.lastAt ? "Send this week's" : "Send"}
+        <button className="primary xl" onClick={send} disabled={busy || (mode === "steps" ? !cleanSteps(items ?? []).length : !(text ?? "").trim())}>
+          {busy ? "Sending…" : page.draft ? "Looks right, send it" : page.lastAt ? "Send this week's" : "Send"}
         </button>
         {error && <p className="error">{error}</p>}
-        {(sent || page.lastAt) && (
+        {(sent || (page.lastAt && mode === "text")) && (
           <div className="assign-result">
             {page.working ? (
               <p className="muted">Turning it into a routine…</p>
@@ -82,6 +117,7 @@ export function Assign({ token }: { token: string }) {
                     <li key={i}>
                       {it.exercise}
                       {stepWords(it) && <span className="muted"> · {stepWords(it)}</span>}
+                      {it.cues?.length ? <div className="fine">{it.cues.join(" ")}</div> : null}
                       {it.notes && <div className="fine">{it.notes}</div>}
                     </li>
                   ))}

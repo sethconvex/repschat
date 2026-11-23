@@ -38,6 +38,7 @@ export function RoutineCard({ card }: { card: Card }) {
           <li key={i}>
             <span>{it.exercise}</span>
             <span className="muted">{stepWords(it)}</span>
+            {it.cues?.length ? <div className="rcues">{it.cues.join(" ")}</div> : null}
           </li>
         ))}
       </ol>
@@ -50,15 +51,8 @@ const num = (s: string) => {
   return s.trim() && Number.isFinite(n) && n > 0 ? n : undefined;
 };
 
-function RoutineEditor({ card, onDone }: { card: Extract<Card, { name: string }>; onDone: () => void }) {
-  const update = useMutation(api.library.updateRoutine);
-  const remove = useMutation(api.library.deleteRoutine);
-  const [name, setName] = useState(card.name);
-  const [items, setItems] = useState<Item[]>(card.items);
-  const [error, setError] = useState<string | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const [busy, setBusy] = useState(false);
-
+/** Edit a routine's steps: exercise, counts, per side, cues (one per line), order. */
+export function StepsEditor({ items, setItems }: { items: Item[]; setItems: (f: (xs: Item[]) => Item[]) => void }) {
   const set = (i: number, patch: Partial<Item>) =>
     setItems((xs) =>
       xs.map((x, j) => {
@@ -77,24 +71,9 @@ function RoutineEditor({ card, onDone }: { card: Extract<Card, { name: string }>
       [out[i], out[j]] = [out[j], out[i]];
       return out;
     });
-
-  const save = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await update({ routineId: card._id, name, items: items.filter((it) => it.exercise.trim()) });
-      onDone();
-    } catch (e) {
-      setError(e instanceof ConvexError ? String(e.data) : "Couldn't save. Try again.");
-    } finally {
-      setBusy(false);
-    }
-  };
-
   return (
-    <div className="rcard editing">
-      <input className="rname" value={name} onChange={(e) => setName(e.target.value)} aria-label="Routine name" />
-      <ol>
+    <>
+      <ol className="steps-edit">
         {items.map((it, i) => (
           <li key={i} className="redit">
             <input className="rex" value={it.exercise} placeholder="Exercise" onChange={(e) => set(i, { exercise: e.target.value })} aria-label="Exercise" />
@@ -116,6 +95,8 @@ function RoutineEditor({ card, onDone }: { card: Extract<Card, { name: string }>
                 per side
               </label>
             </div>
+            <CuesBox cues={it.cues} onChange={(cues) => set(i, { cues })} />
+            <input className="rnote" value={it.notes ?? ""} placeholder="Notes (optional)" onChange={(e) => set(i, { notes: e.target.value || undefined })} aria-label="Notes" />
             <div className="rrow-btns">
               <button className="ghost small" onClick={() => move(i, -1)} disabled={i === 0} aria-label="Move up">
                 ↑
@@ -133,6 +114,66 @@ function RoutineEditor({ card, onDone }: { card: Extract<Card, { name: string }>
       <button className="ghost small" onClick={() => setItems((xs) => [...xs, { exercise: "" }])}>
         + Add a step
       </button>
+    </>
+  );
+}
+
+/** Cues, one per line. Kept as typed while editing; blank lines go when saved (`cleanSteps`). */
+function CuesBox({ cues, onChange }: { cues: string[] | undefined; onChange: (c: string[] | undefined) => void }) {
+  const [text, setText] = useState((cues ?? []).join("\n"));
+  return (
+    <textarea
+      className="rcues-edit"
+      value={text}
+      rows={Math.max(2, text.split("\n").length)}
+      placeholder={"Cues, one per line\nRibs down.\nSqueeze your glutes at the top."}
+      onChange={(e) => {
+        setText(e.target.value);
+        const lines = e.target.value.split("\n");
+        onChange(lines.some((l) => l.trim()) ? lines : undefined);
+      }}
+      aria-label="Cues"
+    />
+  );
+}
+
+/** Steps as saved: no blank exercises or cues. */
+export function cleanSteps(items: Item[]): Item[] {
+  return items
+    .filter((it) => it.exercise.trim())
+    .map((it) => {
+      const cues = it.cues?.map((c) => c.trim()).filter(Boolean);
+      const { cues: _, ...rest } = it;
+      return cues?.length ? { ...rest, cues } : rest;
+    });
+}
+
+function RoutineEditor({ card, onDone }: { card: Extract<Card, { name: string }>; onDone: () => void }) {
+  const update = useMutation(api.library.updateRoutine);
+  const remove = useMutation(api.library.deleteRoutine);
+  const [name, setName] = useState(card.name);
+  const [items, setItems] = useState<Item[]>(card.items);
+  const [error, setError] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  const save = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      await update({ routineId: card._id, name, items: cleanSteps(items) });
+      onDone();
+    } catch (e) {
+      setError(e instanceof ConvexError ? String(e.data) : "Couldn't save. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="rcard editing">
+      <input className="rname" value={name} onChange={(e) => setName(e.target.value)} aria-label="Routine name" />
+      <StepsEditor items={items} setItems={setItems} />
       {error && <p className="error">{error}</p>}
       <div className="rcard-foot">
         {confirmDelete ? (

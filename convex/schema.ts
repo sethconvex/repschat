@@ -23,6 +23,9 @@ export const vRoutineItem = v.object({
   // durationSec is one side; the routine runner times both sides in one countdown.
   perSide: v.optional(v.boolean()),
   notes: v.optional(v.string()),
+  // How to do it, a few words each ("Ribs down.", "Squeeze your glutes at the top."): what a
+  // trainer told them. Said during the step's countdown instead of the library's (timerFlow.ts).
+  cues: v.optional(v.array(v.string())),
 });
 
 /** The measurements of one set. Every field is optional: log what was said. */
@@ -442,6 +445,9 @@ export default defineSchema({
     lastAt: v.optional(v.number()),
     // The routine their last assignments became; the next week's replaces it.
     routineId: v.optional(v.id("routines")),
+    // The routine is a draft the coach made (from a session transcript, say) for the trainer to
+    // check: their page opens on it to correct and send.
+    draft: v.optional(v.boolean()),
     // Recent sends, newest last, for the limit.
     sends: v.optional(v.array(v.number())),
     // The send (its lastAt) the routine was last made from, and whether that send had no

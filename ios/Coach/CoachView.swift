@@ -453,11 +453,16 @@ struct RoutineCardView: View {
           Button("Edit") { editing = true }.font(.subheadline.bold()).tint(.accent)
         }
         ForEach(Array((card.items ?? []).enumerated()), id: \.offset) { i, it in
-          HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text("\(i + 1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 16, alignment: .trailing)
-            Text(it.exercise)
-            Spacer(minLength: 8)
-            Text(it.target).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+          VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+              Text("\(i + 1)").font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 16, alignment: .trailing)
+              Text(it.exercise)
+              Spacer(minLength: 8)
+              Text(it.target).font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.trailing)
+            }
+            if let cues = it.cues, !cues.isEmpty {
+              Text(cues.joined(separator: " ")).font(.caption).italic().foregroundStyle(.secondary).padding(.leading, 24)
+            }
           }
         }
       }
@@ -476,6 +481,9 @@ private struct EditableStep: Identifiable {
   var reps: String
   var seconds: String
   var perSide: Bool
+  /// One cue per line.
+  var cues: String
+  var notes: String
   // Kept as they were: the editor doesn't show them.
   var rest: [String: ConvexEncodable?]
 
@@ -485,18 +493,19 @@ private struct EditableStep: Identifiable {
     reps = it.reps.map { $0.clean } ?? ""
     seconds = it.durationSec.map { $0.clean } ?? ""
     perSide = it.perSide ?? false
+    cues = (it.cues ?? []).joined(separator: "\n")
+    notes = it.notes ?? ""
     var r: [String: ConvexEncodable?] = [:]
     if let w = it.weight { r["weight"] = w }
     if let u = it.weightUnit { r["weightUnit"] = u }
     if let d = it.distance { r["distance"] = d }
     if let u = it.distanceUnit { r["distanceUnit"] = u }
     if let s = it.restSec { r["restSec"] = s }
-    if let n = it.notes { r["notes"] = n }
     rest = r
   }
 
   init() {
-    exercise = ""; sets = ""; reps = ""; seconds = ""; perSide = false; rest = [:]
+    exercise = ""; sets = ""; reps = ""; seconds = ""; perSide = false; cues = ""; notes = ""; rest = [:]
   }
 
   /// For library:updateRoutine. Blank numbers are left out (Convex takes no nulls there).
@@ -507,6 +516,10 @@ private struct EditableStep: Identifiable {
     if let n = Double(reps), n > 0 { d["reps"] = n }
     if let n = Double(seconds), n > 0 { d["durationSec"] = n }
     if perSide { d["perSide"] = true }
+    let lines: [ConvexEncodable?] = cues.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    if !lines.isEmpty { d["cues"] = lines }
+    let n = notes.trimmingCharacters(in: .whitespaces)
+    if !n.isEmpty { d["notes"] = n }
     return d
   }
 }
@@ -540,6 +553,8 @@ private struct RoutineEditor: View {
                 number("secs", $s.seconds)
                 Toggle("per side", isOn: $s.perSide).toggleStyle(.button).font(.caption)
               }
+              TextField("Cues, one per line", text: $s.cues, axis: .vertical).font(.subheadline).lineLimit(1...6)
+              TextField("Notes", text: $s.notes, axis: .vertical).font(.subheadline).foregroundStyle(.secondary)
             }
             .padding(.vertical, 4)
           }
