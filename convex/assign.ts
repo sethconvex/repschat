@@ -300,3 +300,24 @@ async function saveWeek(
     return null;
   }
 }
+
+/**
+ * A draft made outside a coach turn (by a developer, from a transcript the user gave): saved as
+ * a routine, with a trainer link that opens on it, posted in the user's chat with its card and
+ * a send button, and put in the coach's thread so it knows.
+ */
+export const postDraft = internalMutation({
+  args: { userId: v.id("users"), routine: v.object({ name: v.string(), focus: v.optional(v.string()), items: v.array(vRoutineItem) }), line: v.string() },
+  returns: v.string(),
+  handler: async (ctx, { userId, routine, line }) => {
+    const taken = await ctx.db.query("routines").withIndex("by_user_name", (q) => q.eq("userId", userId).eq("name", routine.name)).first();
+    if (taken) throw new ConvexError(`A routine called ${routine.name} exists already.`);
+    const routineId = await ctx.db.insert("routines", { userId, ...routine });
+    const token = newToken();
+    await ctx.db.insert("trainerLinks", { userId, tokenHash: await sha256(token), routineId, draft: true });
+    const url = `${SITE}/assign/${token}`;
+    await ctx.db.insert("messages", { userId, role: "coach", text: line, routines: [routineId], share: { url, label: "Send to your trainer" }, at: Date.now() });
+    await recordSpoken(ctx, userId, line);
+    return routineId;
+  },
+});
