@@ -162,35 +162,42 @@ http.route({
   }),
 });
 
-// A gift link (convex/gifts.ts): the site's page, with the preview's title and description
-// naming the friend and the giver. Link previews don't run the page's script, so they'd
-// otherwise show the site's own card.
+// Gift and trainer links (convex/gifts.ts, convex/assign.ts): the site's page, with the link
+// preview's title and description filled in from the link. Link previews (iMessage, WhatsApp,
+// Slack) don't run the page's script, so they'd otherwise show the site's own card.
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-http.route({
-  pathPrefix: "/gift/",
-  method: "GET",
-  handler: httpAction(async (ctx, req) => {
-    const url = new URL(req.url);
-    const page = await fetch(new URL("/", process.env.CONVEX_SITE_URL ?? url.origin));
-    let html = await page.text();
-    const card = await ctx.runQuery(internal.gifts.card, { token: url.pathname.slice("/gift/".length) });
-    if (card) {
-      const site = process.env.SITE_URL ?? "https://reps.chat";
-      const set = (attr: string, key: string, value: string) => {
-        const tag = `<meta ${attr}="${key}" content="${esc(value)}" />`;
-        const re = new RegExp(`<meta ${attr}="${key}"[^>]*>`);
-        html = re.test(html) ? html.replace(re, tag) : html.replace("</head>", `  ${tag}\n</head>`);
-      };
-      html = html.replace(/<title>[^<]*<\/title>/, `<title>${esc(card.title)}</title>`);
-      set("name", "description", card.description);
-      set("property", "og:title", card.title);
-      set("property", "og:description", card.description);
-      set("property", "og:url", `${site}${url.pathname}`);
-      set("property", "og:image:alt", card.title);
-    }
-    return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" } });
-  }),
-});
+type Card = { title: string; description: string } | null;
+const cards: Record<string, (ctx: ActionCtx, token: string) => Promise<Card>> = {
+  "/gift/": (ctx, token) => ctx.runQuery(internal.gifts.card, { token }),
+  "/assign/": (ctx, token) => ctx.runQuery(internal.assign.card, { token }),
+};
+for (const [prefix, cardFor] of Object.entries(cards)) {
+  http.route({
+    pathPrefix: prefix,
+    method: "GET",
+    handler: httpAction(async (ctx, req) => {
+      const url = new URL(req.url);
+      const page = await fetch(new URL("/", process.env.CONVEX_SITE_URL ?? url.origin));
+      let html = await page.text();
+      const card = await cardFor(ctx, url.pathname.slice(prefix.length).replace(/\/$/, ""));
+      if (card) {
+        const site = process.env.SITE_URL ?? "https://reps.chat";
+        const set = (attr: string, key: string, value: string) => {
+          const tag = `<meta ${attr}="${key}" content="${esc(value)}" />`;
+          const re = new RegExp(`<meta ${attr}="${key}"[^>]*>`);
+          html = re.test(html) ? html.replace(re, tag) : html.replace("</head>", `  ${tag}\n</head>`);
+        };
+        html = html.replace(/<title>[^<]*<\/title>/, `<title>${esc(card.title)}</title>`);
+        set("name", "description", card.description);
+        set("property", "og:title", card.title);
+        set("property", "og:description", card.description);
+        set("property", "og:url", `${site}${url.pathname}`);
+        set("property", "og:image:alt", card.title);
+      }
+      return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" } });
+    }),
+  });
+}
 
 // The web pages that emailed links open (they hand the code to the app).
 registerStaticRoutes(http, components.staticHosting);

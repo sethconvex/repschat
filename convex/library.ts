@@ -240,5 +240,5 @@ export function describeRoutine(r: Doc<"routines">) {
     if (i.notes) bits.push(`(notes: ${i.notes})`);
     return bits.join(" ");
   });
-  return `${r.name}${r.focus ? ` (${r.focus})` : ""}: ${items.join("; ")}`;
+  return `${r.name}${r.focus ? ` (${r.focus})` : ""}: ${items.join("; ")}${r.notes ? ` (routine notes: ${r.notes})` : ""}`;
 }

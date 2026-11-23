@@ -429,6 +429,28 @@ export default defineSchema({
     expiresAt: v.number(),
     opens: v.number(),
   }).index("by_token", ["tokenHash"]),
+  // A link the user sends their trainer (convex/assign.ts): the trainer writes the week's
+  // assignments on /assign/<token>, and they become a routine in the user's chat.
+  trainerLinks: defineTable({
+    userId: v.id("users"),
+    tokenHash: v.string(),
+    // The trainer's first name, if the user said it.
+    trainerName: v.optional(v.string()),
+    revokedAt: v.optional(v.number()),
+    // What they sent last, shown on the page to edit next week.
+    lastText: v.optional(v.string()),
+    lastAt: v.optional(v.number()),
+    // The routine their last assignments became; the next week's replaces it.
+    routineId: v.optional(v.id("routines")),
+    // Recent sends, newest last, for the limit.
+    sends: v.optional(v.array(v.number())),
+    // The send (its lastAt) the routine was last made from, and whether that send had no
+    // exercises to make one from.
+    builtAt: v.optional(v.number()),
+    noSteps: v.optional(v.boolean()),
+  })
+    .index("by_token", ["tokenHash"])
+    .index("by_user", ["userId"]),
   // The latency suite's runs (convex/latency.ts): per turn, how long until the first words.
   latencyRuns: defineTable({ at: v.number(), label: v.string(), settings: v.any(), summary: v.any(), turns: v.any() }),
   formCues: defineTable({ key: v.string(), cues: v.array(v.string()) }).index("by_key", ["key"]),

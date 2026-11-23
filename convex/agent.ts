@@ -234,6 +234,15 @@ const writeTools = {
     }),
     outputSchema: done,
   }),
+  trainerLink: createTool({
+    description:
+      "A link for the user's own trainer or physical therapist to set the week's assignments, or turn such links off. The trainer writes the assignments on the page, and they arrive in this chat as a routine. A button to send it appears under your reply; the user sends it.",
+    inputSchema: z.object({
+      action: z.enum(["make", "turnOff"]),
+      trainerName: z.string().optional().describe("The trainer's first name, only if the user said it"),
+    }),
+    outputSchema: done,
+  }),
   shareRoutine: createTool({
     description:
       "Make a link to a routine for a friend to do, when they want to send or share one. For a new routine, call saveRoutine and then this in the same response. The friend opens the link, sees who it's from, and their coach greets them by name and runs it. A button to send it appears under your reply; the user sends it.",

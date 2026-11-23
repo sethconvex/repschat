@@ -13,6 +13,7 @@ import type * as agent from "../agent.js";
 import type * as agentReviewClient from "../agentReviewClient.js";
 import type * as appLines from "../appLines.js";
 import type * as appleSignIn from "../appleSignIn.js";
+import type * as assign from "../assign.js";
 import type * as audioLog from "../audioLog.js";
 import type * as auth from "../auth.js";
 import type * as awaySchema from "../awaySchema.js";
@@ -80,6 +81,7 @@ declare const fullApi: ApiFromModules<{
   agentReviewClient: typeof agentReviewClient;
   appLines: typeof appLines;
   appleSignIn: typeof appleSignIn;
+  assign: typeof assign;
   audioLog: typeof audioLog;
   auth: typeof auth;
   awaySchema: typeof awaySchema;
