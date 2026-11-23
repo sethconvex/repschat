@@ -96,17 +96,45 @@ async function firstName(ctx: QueryCtx, userId: Id<"users">) {
   return null;
 }
 
-/** The link preview (convex/http.ts). */
+/**
+ * The link preview (convex/http.ts), about what this link holds: the coach's draft to check,
+ * the homework to update, or a blank page. `exercises` are for its picture.
+ */
 export const card = internalQuery({
   args: { token: v.string() },
-  returns: v.union(v.null(), v.object({ title: v.string(), description: v.string() })),
+  returns: v.union(
+    v.null(),
+    v.object({ title: v.string(), description: v.string(), userId: v.id("users"), exercises: v.array(v.string()) }),
+  ),
   handler: async (ctx, { token }) => {
     const l = await liveLink(ctx, token);
     if (!l) return null;
-    const who = (await firstName(ctx, l.userId)) ?? "your client";
+    const name = await firstName(ctx, l.userId);
+    const who = name ?? "your client";
+    const hi = l.trainerName ? `${l.trainerName}, ` : "";
+    const r = l.routineId ? await ctx.db.get(l.routineId) : null;
+    const names = r && r.userId === l.userId ? [...new Set(r.items.map((i) => i.exercise))] : [];
+    const list = names.length > 5 ? `${names.slice(0, 5).join(", ")} and ${names.length - 5} more` : names.join(", ");
+    const steps = `${names.length} exercise${names.length === 1 ? "" : "s"}`;
+    if (names.length && l.draft)
+      return {
+        title: `${hi}check ${name ? `${name}'s` : "this"} routine from your session`,
+        description: `${list}. ${name ?? "Your client"}'s coach drafted the ${steps}, with your cues. Correct anything that's off and send it back.`,
+        userId: l.userId,
+        exercises: names,
+      };
+    if (names.length)
+      return {
+        title: `${hi}${name ? `${name}'s` : "your client's"} homework, ready for next week`,
+        description: `${list}. Change what's different and send it, or write a new week out.`,
+        userId: l.userId,
+        exercises: names,
+      };
     return {
-      title: `This week's assignments for ${who}`,
-      description: `Write ${who}'s assignments for the week, however you like. Their coach turns them into a routine and talks them through it.`,
+      title: `${hi}write ${name ? `${name}'s` : "your client's"} homework for this week`,
+      description: `Type or paste it however you like. ${name ? `${name}'s` : "Their"} coach turns it into a routine and talks them through it.`,
+      userId: l.userId,
+      exercises: [],
     };
   },
 });

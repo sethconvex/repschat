@@ -166,10 +166,19 @@ http.route({
 // preview's title and description filled in from the link. Link previews (iMessage, WhatsApp,
 // Slack) don't run the page's script, so they'd otherwise show the site's own card.
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-type Card = { title: string; description: string } | null;
+type Card = { title: string; description: string; image?: string } | null;
 const cards: Record<string, (ctx: ActionCtx, token: string) => Promise<Card>> = {
   "/gift/": (ctx, token) => ctx.runQuery(internal.gifts.card, { token }),
-  "/assign/": (ctx, token) => ctx.runQuery(internal.assign.card, { token }),
+  "/assign/": async (ctx, token) => {
+    const c = await ctx.runQuery(internal.assign.card, { token });
+    if (!c) return null;
+    // The first exercise with a picture already found: the preview shows what's in it.
+    for (const name of c.exercises.slice(0, 6)) {
+      const url = (await ctx.runQuery(internal.images.lookup, { userId: c.userId, name })).saved?.urls[0];
+      if (url) return { title: c.title, description: c.description, image: url };
+    }
+    return { title: c.title, description: c.description };
+  },
 };
 for (const [prefix, cardFor] of Object.entries(cards)) {
   http.route({
@@ -193,6 +202,12 @@ for (const [prefix, cardFor] of Object.entries(cards)) {
         set("property", "og:description", card.description);
         set("property", "og:url", `${site}${url.pathname}`);
         set("property", "og:image:alt", card.title);
+        if (card.image) {
+          // A square exercise picture, not the site's wide one.
+          set("property", "og:image", card.image);
+          html = html.replace(/\s*<meta property="og:image:(width|height)"[^>]*>/g, "");
+          set("name", "twitter:card", "summary");
+        }
       }
       return new Response(html, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-cache" } });
     }),
