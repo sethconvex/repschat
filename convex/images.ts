@@ -30,7 +30,7 @@ const SOURCES = ["free-exercise-db"];
 
 const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 const keyOf = (name: string) => name.trim().toLowerCase().replace(/\s+/g, " ");
-type Picture = { urls: string[]; credit: string | null } | null;
+export type Picture = { urls: string[]; credit: string | null } | null;
 type Found = {
   key: string;
   name: string;
@@ -43,7 +43,7 @@ type Candidate = {
   files: string[];
   credit: string | null;
 };
-const vPicture = v.union(
+export const vPicture = v.union(
   v.null(),
   v.object({
     urls: v.array(v.string()),
@@ -222,7 +222,7 @@ export const check = internalAction({
     pictureFor(ctx, userId, name),
 });
 
-async function pictureFor(
+export async function pictureFor(
   ctx: ActionCtx,
   userId: Id<"users">,
   name: string,

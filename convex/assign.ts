@@ -15,10 +15,11 @@ import { ConvexError, v } from "convex/values";
 import { z } from "zod";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
-import { internalAction, internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";
+import { action, internalAction, internalMutation, internalQuery, mutation, query, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { recordSpoken } from "./appLines";
 import { metered } from "./budget";
 import { vRoutineItem } from "./schema";
+import { pictureFor, vPicture, type Picture } from "./images";
 
 const SITE = process.env.SITE_URL ?? "https://reps.chat";
 const MODEL = "anthropic/claude-sonnet-5.5";
@@ -343,5 +344,30 @@ export const sendFor = internalMutation({
     }
     await saveWeek(ctx, l._id, now, text, focus, items, true);
     return null;
+  },
+});
+
+/**
+ * A step's picture on the trainer's page, so they can see it's the move they meant. Only for
+ * exercises in the routine this link shows: the link can't look up anything else.
+ */
+export const picture = action({
+  args: { token: v.string(), name: v.string() },
+  returns: vPicture,
+  handler: async (ctx, { token, name }): Promise<Picture> => {
+    const ok: Id<"users"> | null = await ctx.runQuery(internal.assign.pictureAllowed, { token, name });
+    return ok ? await pictureFor(ctx, ok, name) : null;
+  },
+});
+
+export const pictureAllowed = internalQuery({
+  args: { token: v.string(), name: v.string() },
+  returns: v.union(v.id("users"), v.null()),
+  handler: async (ctx, { token, name }) => {
+    const l = await liveLink(ctx, token);
+    const r = l?.routineId ? await ctx.db.get(l.routineId) : null;
+    if (!l || !r || r.userId !== l.userId) return null;
+    const n = name.trim().toLowerCase();
+    return r.items.some((i) => i.exercise.trim().toLowerCase() === n) ? l.userId : null;
   },
 });

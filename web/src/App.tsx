@@ -660,12 +660,14 @@ function Stopwatch({ a }: { a: Doc<"activities"> }) {
   );
 }
 
-type Picture = { urls: string[]; credit: string | null } | null;
+export type Picture = { urls: string[]; credit: string | null } | null;
 const pictures = new Map<string, Promise<Picture>>(); // one request per exercise per page load
 
 /** What the exercise looks like: a GIF, photos shown in turn, or a drawing. Nothing until it's ready. */
-function ExercisePicture({ name }: { name: string }) {
-  const get = useAction(api.images.forExercise);
+export function ExercisePicture({ name, lookup }: { name: string; lookup?: (name: string) => Promise<Picture> }) {
+  const signedIn = useAction(api.images.forExercise);
+  // Pages without sign-in (the trainer's) pass their own lookup.
+  const get = useRef(lookup ? ({ name }: { name: string }) => lookup(name) : signedIn);
   const [pic, setPic] = useState<Picture>(null);
   const [frame, setFrame] = useState(0);
   useEffect(() => {
@@ -673,14 +675,14 @@ function ExercisePicture({ name }: { name: string }) {
     const key = name.trim().toLowerCase();
     let p = pictures.get(key);
     if (!p) {
-      p = get({ name }).catch(() => null);
+      p = get.current({ name }).catch(() => null);
       pictures.set(key, p);
     }
     void p.then((r) => live && setPic(r));
     return () => {
       live = false;
     };
-  }, [name, get]);
+  }, [name]);
   useEffect(() => {
     if (!pic || pic.urls.length < 2) return;
     const t = setInterval(() => setFrame((f) => f + 1), 1000);

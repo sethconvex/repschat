@@ -345,3 +345,11 @@ button.xl:hover:not(:disabled) { transform: translateY(-2px); box-shadow: 0 18px
 .share-row { margin-top: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; font-size: 14px; }
 .share-row button.small { padding: 7px 14px; font-size: 15px; }
 .share-row .share-url { flex: 1; min-width: 200px; background: var(--card); color: inherit; border: 1px solid var(--line); border-radius: 8px; padding: 6px 8px; font: inherit; }
+.rex-row { display: flex; align-items: center; gap: 10px; }
+.rex-row .rex { flex: 1; }
+.rpic .exercise-pic img { width: 72px; border-radius: 10px; }
+.rpic .exercise-pic figcaption { font-size: 9px; max-width: 72px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rpic.small .exercise-pic img { width: 48px; }
+.gift-steps li:has(.rpic) { display: grid; grid-template-columns: auto 1fr; column-gap: 10px; align-items: center; }
+.gift-steps li .rpic { grid-row: span 3; }
+.rpic:empty, .rpic:not(:has(figure)) { display: none; }

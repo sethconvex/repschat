@@ -2,7 +2,8 @@
 // client's first name and what this link sent last, and nothing else of their account.
 
 import { useEffect, useState } from "react";
-import { useMutation, useQuery } from "convex/react";
+import { useAction, useMutation, useQuery } from "convex/react";
+import { ExercisePicture } from "./App";
 import { ConvexError } from "convex/values";
 import { api } from "../../convex/_generated/api";
 import { cleanSteps, stepWords, StepsEditor } from "./RoutineCard";
@@ -20,6 +21,8 @@ export function Assign({ token }: { token: string }) {
   const page = useQuery(api.assign.preview, { token });
   const submit = useMutation(api.assign.submit);
   const confirm = useMutation(api.assign.confirm);
+  const findPicture = useAction(api.assign.picture);
+  const picture = (n: string) => <ExercisePicture name={n} lookup={(name) => findPicture({ token, name })} />;
   // The routine to correct (the coach's draft, or what was sent last), or null to write it out.
   const [items, setItems] = useState<Item[] | null>(null);
   const [mode, setMode] = useState<"steps" | "text" | null>(null);
@@ -76,7 +79,7 @@ export function Assign({ token }: { token: string }) {
                 : `What you sent last time, as ${who} has it. Change what's different this week and send it.`}
             </p>
             <div className="rcard editing">
-              <StepsEditor items={items ?? []} setItems={(f) => setItems((xs) => f(xs ?? []))} />
+              <StepsEditor items={items ?? []} setItems={(f) => setItems((xs) => f(xs ?? []))} picture={picture} />
             </div>
             <button className="linkish" onClick={() => setMode("text")}>
               Write it out instead
@@ -115,6 +118,7 @@ export function Assign({ token }: { token: string }) {
                 <ol className="gift-steps">
                   {page.routine.items.map((it, i) => (
                     <li key={i}>
+                      <div className="rpic small">{picture(it.exercise)}</div>
                       {it.exercise}
                       {stepWords(it) && <span className="muted"> · {stepWords(it)}</span>}
                       {it.cues?.length ? <div className="fine">{it.cues.join(" ")}</div> : null}

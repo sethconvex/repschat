@@ -4,7 +4,7 @@
 
 import { useMutation } from "convex/react";
 import { ConvexError } from "convex/values";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { api } from "../../convex/_generated/api";
 import type { Doc, Id } from "../../convex/_generated/dataModel";
 
@@ -52,7 +52,16 @@ const num = (s: string) => {
 };
 
 /** Edit a routine's steps: exercise, counts, per side, cues (one per line), order. */
-export function StepsEditor({ items, setItems }: { items: Item[]; setItems: (f: (xs: Item[]) => Item[]) => void }) {
+export function StepsEditor({
+  items,
+  setItems,
+  picture,
+}: {
+  items: Item[];
+  setItems: (f: (xs: Item[]) => Item[]) => void;
+  /** What each step's exercise looks like, beside it (the trainer's page). */
+  picture?: (name: string) => ReactNode;
+}) {
   const set = (i: number, patch: Partial<Item>) =>
     setItems((xs) =>
       xs.map((x, j) => {
@@ -76,7 +85,10 @@ export function StepsEditor({ items, setItems }: { items: Item[]; setItems: (f: 
       <ol className="steps-edit">
         {items.map((it, i) => (
           <li key={i} className="redit">
-            <input className="rex" value={it.exercise} placeholder="Exercise" onChange={(e) => set(i, { exercise: e.target.value })} aria-label="Exercise" />
+            <div className="rex-row">
+              {picture && it.exercise.trim() && <div className="rpic">{picture(it.exercise)}</div>}
+              <input className="rex" value={it.exercise} placeholder="Exercise" onChange={(e) => set(i, { exercise: e.target.value })} aria-label="Exercise" />
+            </div>
             <div className="rnums">
               <label>
                 sets
