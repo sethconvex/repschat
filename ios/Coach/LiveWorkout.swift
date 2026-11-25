@@ -23,6 +23,7 @@ final class LiveWorkout: ObservableObject {
       for await value in Backend.client.live("routineRun:current", as: RoutineRun?.self) {
         guard let self, let value else { continue }
         self.run = value
+        SpeechHints.exercises = value?.items.map(\.exercise) ?? []
         self.refresh()
       }
     }

@@ -13,6 +13,11 @@ import { begin, forgetDraft, vBegan, workflow } from "./turns";
 import { requireUserId } from "./users";
 import { recordTrace } from "./xray";
 import { recordSpoken } from "./appLines";
+import { settingsFor, type Settings } from "./settings";
+import type { Turn } from "./router";
+import { coachContextFor } from "./training";
+import { currentState } from "./coachPrompt";
+import { activeRun } from "./routineRun";
 
 // `stream`: the app plays a reply's sentences as they come (messages.parts). `starts`: the app
 // calls agent.start itself right after this returns. Older builds do neither.
@@ -161,13 +166,8 @@ export async function sayFor(
     ...(held ? { held: true } : {}),
   });
   await ctx.db.patch(messageId, { turnId });
-  const workflowId = await workflow.start(
-    ctx,
-    internal.turns.turn,
-    { turnId, speak, localTime },
-    { startAsync: true, onComplete: internal.turns.finished, context: { turnId } },
-  );
-  await ctx.db.patch(turnId, { workflowId });
+  // Started just after this mutation, so the first model call doesn't wait for it (turns.ts).
+  await ctx.scheduler.runAfter(0, internal.turns.startWorkflow, { turnId, ...(speak !== undefined ? { speak } : {}), ...(localTime ? { localTime } : {}) });
   // The first model call starts now, ahead of the workflow's queue (agent.ts holds one per turn):
   // from the app (agent.start), or from here.
   if (!starts) await ctx.scheduler.runAfter(0, internal.agent.generate, { turnId, ...(speak !== undefined ? { speak } : {}), ...(localTime ? { localTime } : {}) });
@@ -198,13 +198,44 @@ async function draftTurn(ctx: MutationCtx, userId: Id<"users">, clientId: string
  * Keep Jev's interjection for the draft `clientId`, unless its turn has already built its first
  * prompt (turns.begin closes the row). True when kept: only then does the phone say it.
  */
+/**
+ * Kept for the turn whose first words carry `clientId`, if that turn hasn't made its first model
+ * call: the opener said before its reply, and `route`, the model Jev picked for it while the words
+ * were transcribed (hear.ts). The turn then uses that model without asking Jev again (agent.ts).
+ */
 export const setOpener = internalMutation({
-  args: { userId: v.id("users"), clientId: v.string(), text: v.string() },
+  args: {
+    userId: v.id("users"),
+    clientId: v.string(),
+    text: v.optional(v.string()),
+    route: v.optional(v.object({ strong: v.boolean(), p: v.number() })),
+  },
   returns: v.boolean(),
-  handler: async (ctx, { userId, clientId, text }) => {
+  handler: async (ctx, { userId, clientId, text, route }) => {
     if (await ctx.db.query("openers").withIndex("by_client", (q) => q.eq("clientId", clientId)).first()) return false;
-    await ctx.db.insert("openers", { userId, clientId, text, closed: false });
+    await ctx.db.insert("openers", { userId, clientId, ...(text ? { text } : {}), ...(route ? { route } : {}), closed: false });
     return true;
+  },
+});
+
+/**
+ * What Jev's model pick reads before a turn starts (hear.ts): the user's model settings, the last
+ * chat lines, the app state as the coach's prompt shows it, and whether a routine is running
+ * (agent.ts gives every turn during a routine the strong model).
+ */
+export type RouteInputs = { settings: Settings; state: string; routine: boolean; lines: Turn[]; openers: string[] };
+export const routeInputs = internalQuery({
+  args: { userId: v.id("users") },
+  handler: async (ctx, { userId }): Promise<RouteInputs> => {
+    const [user, c, run, rows] = await Promise.all([
+      ctx.db.get(userId),
+      coachContextFor(ctx, userId),
+      activeRun(ctx, userId),
+      ctx.db.query("messages").withIndex("by_user_at", (q) => q.eq("userId", userId)).order("desc").take(14),
+    ]);
+    const lines = rows.filter((m) => !m.ack).slice(0, 6).reverse().map((m) => ({ role: m.role === "user" ? ("user" as const) : ("assistant" as const), text: m.text.slice(0, 300) }));
+    const openers = rows.filter((m) => m.opener).slice(0, 4).map((m) => m.text);
+    return { settings: settingsFor(user), state: currentState(c), routine: !!run, lines, openers };
   },
 });
 
@@ -329,7 +360,9 @@ export const recentLines = internalQuery({
   args: { userId: v.id("users") },
   returns: v.array(v.string()),
   handler: async (ctx, { userId }) => {
-    const rows = await ctx.db.query("messages").withIndex("by_user_at", (q) => q.eq("userId", userId)).order("desc").take(6);
+    // Acks ("Got it.", "Okay, let me look.") are left out: Jev picks the next one from these
+    // lines (router.ts, askFinished), and seeing its last pick, it chose it again every turn.
+    const rows = (await ctx.db.query("messages").withIndex("by_user_at", (q) => q.eq("userId", userId)).order("desc").take(14)).filter((m) => !m.ack).slice(0, 6);
     return rows.reverse().map((m) => `${m.role === "user" ? "user" : "coach"}: ${m.text.slice(0, 300)}`);
   },
 });

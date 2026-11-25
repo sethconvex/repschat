@@ -6,10 +6,12 @@
 
 import { getServiceToken } from "convex/server";
 import { ConvexError, v } from "convex/values";
-import { action } from "./_generated/server";
+import { action, type ActionCtx } from "./_generated/server";
+import type { RouteInputs } from "./conversation";
 import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { HEARING_NANOS_PER_SEC, isBudgetLimit, meterCost } from "./budget";
+import { askFinished, askJev, type Turn } from "./router";
 
 const STT_MODEL = process.env.COACH_STT_MODEL ?? "fish-audio/transcribe-1";
 
@@ -34,27 +36,120 @@ async function transcribeWithCost(audio: ArrayBuffer): Promise<{ text: string; c
   return { text: body.text ?? "", ...(typeof cost === "number" ? { costNanos: Math.round(cost * 1e9) } : {}) };
 }
 
+// `judge`: the words so far, at a pause (web/src/listen.ts). Jev is asked right after the
+// transcript, here, instead of by a second call from the page (agent.heardAll): that saves a
+// round trip before the opener plays, and the opener is kept for `clientId` before the page
+// sends the words, so the turn always has it (turns.ts, takeFirstOpener).
+type Judged = { p: number; sound: string | null; strong: boolean };
+type Heard = { text: string; ms: number; limited: boolean; judged?: Judged; started?: boolean };
+
+/**
+ * Jev's two calls on the words, made together: whether they're done and which opener fits
+ * (router.ts, askFinished), and whether the strong model should answer (askJev, the same call
+ * the turn would make, on the same chat lines and app state). Both are kept for the turn under
+ * `clientId` (conversation.setOpener), and the page paces the opener by the model (web/src/talk.ts).
+ */
+async function judged(ctx: ActionCtx, userId: Id<"users">, said: string, clientId: string, inputs: Promise<RouteInputs>): Promise<Judged> {
+  const { settings: S, state, routine, lines, openers } = await inputs;
+  const routes = !!S.strong && S.strong !== S.fast;
+  const turns: Turn[] = [...lines, { role: "user", text: `${said}\n<app_state>\n${state}\n</app_state>` }];
+  const [done, hard] = await Promise.all([
+    askFinished(lines.map((l) => `${l.role === "user" ? "user" : "coach"}: ${l.text}`), said, openers),
+    routes && !routine ? askJev(turns, { setup: S.jevSetup, abortSignal: AbortSignal.timeout(1500) }).catch(() => null) : null,
+  ]);
+  const strong = routes && (routine || (hard !== null && hard.p >= S.jevThreshold));
+  const route = routes && (routine || hard) ? { strong, p: routine ? 1 : hard!.p } : undefined;
+  const kept: boolean = await ctx.runMutation(internal.conversation.setOpener, { userId, clientId, ...(done.sound ? { text: done.sound } : {}), ...(route ? { route } : {}) });
+  return { p: done.p, sound: kept ? done.sound : null, strong };
+}
 export const hear = action({
-  args: { audio: v.bytes() },
-  returns: v.object({ text: v.string(), ms: v.number(), limited: v.boolean() }),
-  handler: async (ctx, { audio }): Promise<{ text: string; ms: number; limited: boolean }> => {
+  // `judge.start`: also start the reply now, held as a draft under `clientId` (agent.talk with
+  // `draft: true`), with these talk arguments. The page commits or drops it like one it sent
+  // (web/src/talk.ts); starting it here saves the round trip of the words to the page and back.
+  // `text` and `seconds` in place of `audio`: words the page already has from ElevenLabs'
+  // realtime transcription (web/src/live.ts, `liveToken` below), and how long they took to say.
+  args: {
+    audio: v.optional(v.bytes()),
+    text: v.optional(v.string()),
+    seconds: v.optional(v.number()),
+    judge: v.optional(
+      v.object({
+        clientId: v.string(),
+        start: v.optional(v.object({ speak: v.optional(v.boolean()), localTime: v.optional(v.string()), audio: v.optional(v.literal("phone")) })),
+      }),
+    ),
+  },
+  returns: v.object({
+    text: v.string(),
+    ms: v.number(),
+    limited: v.boolean(),
+    judged: v.optional(v.object({ p: v.number(), sound: v.union(v.string(), v.null()), strong: v.boolean() })),
+    started: v.optional(v.boolean()),
+  }),
+  handler: async (ctx, { audio, text: given, seconds: said, judge }): Promise<Heard> => {
     const userId: Id<"users"> | null = await ctx.runQuery(internal.users.currentId, {});
     if (!userId) throw new ConvexError("Not signed in");
-    if (audio.byteLength > 2_000_000) throw new ConvexError("Too long");
+    if (!audio && given === undefined) throw new ConvexError("No audio");
+    if (audio && audio.byteLength > 2_000_000) throw new ConvexError("Too long");
     const started = Date.now();
+    // What Jev reads, read while the audio is transcribed.
+    const inputs: Promise<RouteInputs> | undefined = judge ? ctx.runQuery(internal.conversation.routeInputs, { userId }) : undefined;
+    inputs?.catch(() => {});
     // 16kHz 16-bit mono WAV: 32,000 bytes a second after the 44-byte header.
-    const seconds = Math.max(1, (audio.byteLength - 44) / 32_000);
+    const seconds = Math.max(1, audio ? (audio.byteLength - 44) / 32_000 : Math.min(30, said ?? 1));
     try {
-      const r = await meterCost(
+      // The transcription starts at once and the budget is reserved and settled while it runs, as
+      // speech is (coach.ts, speechResponse): metering around the call put two mutations, about
+      // 150 ms, between the end of the audio and the words. It's charged at the per-second
+      // estimate the reservation uses. Over the cap meterCost throws and the words are dropped.
+      const call = audio ? transcribeWithCost(audio) : Promise.resolve({ text: given ?? "" });
+      call.catch(() => {});
+      await meterCost(
         ctx,
-        { userId, model: STT_MODEL, action: "hearing", what: `${seconds.toFixed(1)}s of speech`, costNanos: Math.ceil(seconds * HEARING_NANOS_PER_SEC) },
-        () => transcribeWithCost(audio),
-        (r) => r.costNanos,
+        { userId, model: audio ? STT_MODEL : LIVE_MODEL, action: "hearing", what: `${seconds.toFixed(1)}s of speech`, costNanos: Math.ceil(seconds * HEARING_NANOS_PER_SEC) },
+        async () => null,
       );
-      return { text: r.text.trim(), ms: Date.now() - started, limited: false };
+      const r = await call;
+      const text = r.text.trim();
+      if (!judge || !text) return { text, ms: Date.now() - started, limited: false };
+      // The held reply starts alongside Jev. Its first model call, which takes Jev's opener and
+      // model pick (turns.ts, takeFirstOpener), comes about 250 ms after it starts; Jev takes
+      // about 100 ms. If Jev is late, the turn goes on without its pick and asks Jev itself.
+      if (judge.start) await ctx.scheduler.runAfter(0, internal.agent.talkAs, { userId, text, clientId: judge.clientId, ...judge.start, draft: true });
+      const j = await judged(ctx, userId, text.slice(0, 400), judge.clientId, inputs!).catch(() => null);
+      return { text, ms: Date.now() - started, limited: false, ...(j ? { judged: j } : {}), ...(judge.start ? { started: true } : {}) };
     } catch (e) {
       if (isBudgetLimit(e)) return { text: "", ms: Date.now() - started, limited: true };
       throw e;
     }
+  },
+});
+
+const LIVE_MODEL = "elevenlabs/scribe_v2_realtime";
+
+/**
+ * A single-use token for ElevenLabs' realtime transcription, which the page streams each
+ * utterance to as it's spoken (web/src/live.ts), so the words are ready about when they stop
+ * talking instead of half a second after. Null without ELEVENLABS_API_KEY: the page then sends
+ * each utterance to `hear` as audio. The token is good for one connection, opened within 15
+ * minutes and closed after `max_session_duration_seconds`.
+ */
+export const liveToken = action({
+  args: {},
+  returns: v.union(v.string(), v.null()),
+  handler: async (ctx): Promise<string | null> => {
+    const key = process.env.ELEVENLABS_API_KEY;
+    if (!key) return null;
+    const userId: Id<"users"> | null = await ctx.runQuery(internal.users.currentId, {});
+    if (!userId) throw new ConvexError("Not signed in");
+    const r = await fetch("https://api.elevenlabs.io/v1/single-use-token/realtime_scribe?max_session_duration_seconds=900", {
+      method: "POST",
+      headers: { "xi-api-key": key },
+    });
+    if (!r.ok) {
+      console.warn(`ElevenLabs token failed (${r.status}): ${(await r.text()).slice(0, 200)}`);
+      return null;
+    }
+    return ((await r.json()) as { token?: string }).token ?? null;
   },
 });

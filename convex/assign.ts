@@ -1,7 +1,7 @@
 // A link the user sends their trainer, to set the week's assignments. The user asks the coach
 // ("make a link for my trainer"), and a button under its reply sends it. The trainer opens
 // /assign/<token> (web/src/Assign.tsx), types or pastes the week's work in any form, and sends
-// it. A model turns the text into a routine ("Trainer homework, week of Nov 23"), keeping the
+// it. A model turns the text into a routine named for what it works on ("Mobility", see homeworkName), keeping the
 // trainer's words as its notes and any step without a clear count as a note, not a made-up
 // number. The routine's card appears in the user's chat, and the coach sees it, with the
 // trainer's words, in its state every turn.
@@ -20,6 +20,7 @@ import { recordSpoken } from "./appLines";
 import { metered } from "./budget";
 import { vRoutineItem } from "./schema";
 import { pictureFor, vPicture, type Picture } from "./images";
+import { allExercises, matchExercise } from "./library";
 
 const SITE = process.env.SITE_URL ?? "https://reps.chat";
 const MODEL = "anthropic/claude-sonnet-5.5";
@@ -319,6 +320,24 @@ export const save = internalMutation({
   handler: async (ctx, { linkId, at, text, focus, items }) => await saveWeek(ctx, linkId, at, text, focus, items, false),
 });
 
+/**
+ * What a week's assignments work on, as a routine name: the library category most of its known
+ * steps share ("Mobility" for child's pose and cat-cow), else the `focus` the model read from the
+ * trainer's text (`build`), else "Trainer homework". The trainer's page sends checked steps with
+ * no focus (`send`), so the library is asked first.
+ */
+async function homeworkName(ctx: MutationCtx, userId: Id<"users">, items: Doc<"routines">["items"], focus: string | undefined) {
+  const library = await allExercises(ctx, userId);
+  const counts = new Map<string, number>();
+  for (const it of items) {
+    const c = matchExercise(library, it.exercise)?.category;
+    if (c) counts.set(c, (counts.get(c) ?? 0) + 1);
+  }
+  const [top] = [...counts].sort((a, b) => b[1] - a[1]);
+  const words = top && top[1] * 2 > [...counts.values()].reduce((a, b) => a + b, 0) ? top[0] : focus?.trim();
+  return words ? words[0].toUpperCase() + words.slice(1) : "Trainer homework";
+}
+
 async function saveWeek(
   ctx: MutationCtx,
   linkId: Id<"trainerLinks">,
@@ -334,10 +353,16 @@ async function saveWeek(
     const user = await ctx.db.get(l.userId);
     if (!user) return null;
     const who = l.trainerName ?? "Their trainer";
-    const name = `Trainer homework, week of ${weekOf(at, user.utcOffsetMin ?? -480)}`;
-    // The last week's routine becomes this one (its cards follow), unless the name is taken.
+    // Named for what the week works on ("Mobility"), so the user can ask for it by that name.
     const prev = l.routineId ? await ctx.db.get(l.routineId) : null;
-    const taken = await ctx.db.query("routines").withIndex("by_user_name", (q) => q.eq("userId", l.userId).eq("name", name)).first();
+    const byName = (n: string) => ctx.db.query("routines").withIndex("by_user_name", (q) => q.eq("userId", l.userId).eq("name", n)).first();
+    let name = await homeworkName(ctx, l.userId, items, focus);
+    // Another routine of theirs already has that name: this one gets the week too, and theirs stays.
+    let taken = await byName(name);
+    if (taken && taken._id !== prev?._id) {
+      name = `${name}, week of ${weekOf(at, user.utcOffsetMin ?? -480)}`;
+      taken = await byName(name);
+    }
     const fields = { userId: l.userId, name, items, notes: checked ? `${who} checked and sent this.` : `${who} wrote: ${text}`, ...(focus ? { focus } : {}) };
     // The routine the link last pointed at (the coach's draft, or last week's) becomes this
     // week's, so the cards already in the chat show it; another of the same name goes.

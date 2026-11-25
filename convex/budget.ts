@@ -18,7 +18,7 @@ import { internalAction, internalMutation, internalQuery, type ActionCtx, type M
 
 export const ai = new AIBudget(components.aiBudget);
 
-const DOLLAR = 1_000_000_000; // nanodollars
+export const DOLLAR = 1_000_000_000; // nanodollars
 // One person's coaching: a long workout is ~100 model calls at well under a cent each.
 // The dollar cap bounds spend. The per-minute and concurrency caps only stop a runaway loop, so
 // they sit well above normal use: every spoken line is its own speech call, and starting a

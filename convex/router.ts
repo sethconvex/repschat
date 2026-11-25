@@ -165,6 +165,16 @@ export const SETUPS: Record<string, Setup> = {
           false: "A clear, complete request that makes sense on its own: logging a set that fits the session, starting, extending or stopping a timer, what's next on a running routine, a greeting or thanks.",
         },
       },
+      // Jev scored "give me three exercises" 0.2 on `reason` (2026-11-23): one item in its long
+      // list. Haiku then skipped the plan and started a timer for the first exercise.
+      plan: {
+        type: "boolean",
+        instructions: "Is the user asking the coach to choose exercises for them: a workout, a plan, a routine, or some number of exercises or stretches?",
+        criteria: {
+          true: "They want the coach to pick what they'll do, even when they give the count or the time each.",
+          false: "They named the exercise themselves, or asked about something else.",
+        },
+      },
     },
   },
 };
@@ -202,23 +212,41 @@ export async function askJev(turns: Turn[], opts: { setup?: string; abortSignal?
  * kind of thing they said (Jev's questions below), each a cue clip in the coach's voice
  * (voices.ts, CUES). None for something answered in a word, where the reply comes fast anyway.
  */
-export async function askFinished(recent: string[], said: string): Promise<{ p: number; ms: number; sound: string | null; answers: Record<string, number> }> {
+/**
+ * The openers grouped by when they fit (voices.ts, INTERJECTIONS): Jev picks the kind, and the
+ * line is picked at random from that kind. Asked to pick a line, Jev chose the plainest one of
+ * the kind nearly every time ("Okay." and "Got it." were 80 of 200 on 2026-11-24).
+ */
+const KINDS = new Map<string, string[]>();
+for (const [line, when] of Object.entries(INTERJECTIONS)) KINDS.set(when, [...(KINDS.get(when) ?? []), line]);
+/** Each kind's name, the choice Jev answers with. */
+const KIND_NAMES: Record<string, string> = Object.fromEntries(
+  [...KINDS.keys()].map((when) => [
+    when,
+    /do something/.test(when) ? "request" : /question/.test(when) ? "question" : /tired|sore/.test(when) ? "struggle" : /proud|happy/.test(when) ? "win" : /told the coach/.test(when) ? "news" : when,
+  ]),
+);
+
+/** `avoid`: openers said lately, left out when the kind has others. */
+export async function askFinished(recent: string[], said: string, avoid: string[] = []): Promise<{ p: number; ms: number; sound: string | null; answers: Record<string, number> }> {
   const t0 = Date.now();
-  // A fresh order every call, so where a line sits in the list doesn't decide how often it's said.
-  const lines = Object.keys(INTERJECTIONS).sort(() => Math.random() - 0.5);
+  // A fresh order every call, so where a kind sits in the list doesn't decide how often it's picked.
+  const kinds = [...KINDS.keys()].sort(() => Math.random() - 0.5);
   const r = await decide({
     model: convexGateway.evaluationModel(JEV),
     state: { recent: recent.slice(-6), userJustSaid: said },
     questions: {
       quick: {
         type: "boolean",
-        instructions: "Can the coach answer this in a word or two: a greeting, a thanks, a yes or no to what it just asked?",
+        // About what they said, not the reply: asked "can the coach answer in a word or two?",
+        // Jev said yes to "Tell me I'm doing a good job", and the reply (two sentences, 3.3s) had no opener.
+        instructions: "Is what they just said only a greeting, a goodbye, a thanks, or a bare yes or no answering what the coach just asked?",
       },
       sound: {
         type: "choice",
         instructions:
-          "The coach says one short line the instant the user stops talking, before its real reply, so they know they were heard. Which fits what they just said best? Pick one that sounds natural after their words, and doesn't promise or judge anything the reply might not do.",
-        criteria: Object.fromEntries(lines.map((l) => [l, INTERJECTIONS[l]])),
+          "The coach says one short line the instant the user stops talking, before its real reply, so they know they were heard. Which kind of thing did they just say?",
+        criteria: Object.fromEntries(kinds.map((k) => [KIND_NAMES[k] ?? k, k])),
       },
       finished: {
         type: "boolean",
@@ -233,10 +261,15 @@ export async function askFinished(recent: string[], said: string): Promise<{ p: 
     maxRetries: 0,
   });
   const quick = r.answers.quick.probability;
-  const pick = r.answers.sound.choice;
+  const choice = r.answers.sound.choice;
+  const kind = kinds.find((k) => (KIND_NAMES[k] ?? k) === choice);
+  const lines = kind ? KINDS.get(kind)! : [];
+  const fresh = lines.filter((l) => !avoid.includes(l));
+  const pool = fresh.length ? fresh : lines;
+  const pick = pool.length ? pool[Math.floor(Math.random() * pool.length)] : null;
   // Nothing when a one-word answer is plainly coming: the reply itself comes fast.
-  const sound = quick >= 0.6 || !(pick in INTERJECTIONS) ? null : pick;
-  return { p: r.answers.finished.probability, ms: Date.now() - t0, sound, answers: { quick, [`sound: ${pick}`]: r.answers.sound.probabilities?.[pick] ?? 1 } };
+  const sound = quick >= 0.6 || !pick ? null : pick;
+  return { p: r.answers.finished.probability, ms: Date.now() - t0, sound, answers: { quick, [`kind: ${kind ?? choice}`]: r.answers.sound.probabilities?.[choice] ?? 1 } };
 }
 
 export type Route = {

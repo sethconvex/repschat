@@ -46,9 +46,9 @@ async function add(ctx: MutationCtx, t: Doc<"turns">, kind: "reply" | "after" | 
  * already replied.
  */
 export const streamPart = internalMutation({
-  args: { turnId: v.id("turns"), text: v.string(), speak: v.boolean() },
+  args: { turnId: v.id("turns"), text: v.string(), speak: v.boolean(), model: v.optional(v.string()) },
   returns: v.union(v.null(), v.object({ messageId: v.id("messages"), index: v.number(), byPhone: v.boolean() })),
-  handler: async (ctx, { turnId, text, speak }) => {
+  handler: async (ctx, { turnId, text, speak, model }) => {
     const t = await ctx.db.get(turnId);
     if (!t || t.replied || t.dropped || t.superseded) return null;
     // The app fetches this sentence's audio as soon as it sees it (http.ts, /speech). If it
@@ -65,7 +65,7 @@ export const streamPart = internalMutation({
       await ctx.db.patch(turnId, { streamed });
       where = { messageId: m._id, index: parts.length - 1 };
     } else {
-      const messageId = await ctx.db.insert("messages", { userId: t.userId, role: "coach", replyTo: t.replyTo, text, parts: [part], streaming: true, at: Date.now() });
+      const messageId = await ctx.db.insert("messages", { userId: t.userId, role: "coach", replyTo: t.replyTo, text, parts: [part], streaming: true, at: Date.now(), ...(model ? { model } : {}) });
       await ctx.db.patch(turnId, { streamMessageId: messageId, streamed });
       where = { messageId, index: 0 };
     }
@@ -86,8 +86,8 @@ export const claimPart = internalMutation({
   returns: v.union(
     v.null(),
     v.object({ kind: v.literal("go"), text: v.string(), userId: v.id("users"), voice: v.union(v.string(), v.null()), turnId: v.optional(v.id("turns")), t0: v.optional(v.number()), savedAt: v.optional(v.number()) }),
-    v.object({ kind: v.literal("ready"), audioUrl: v.optional(v.string()) }),
-    v.object({ kind: v.literal("wait") }),
+    v.object({ kind: v.literal("ready"), text: v.string(), audioUrl: v.optional(v.string()) }),
+    v.object({ kind: v.literal("wait"), text: v.string() }),
   ),
   handler: async (ctx, { messageId, index, userId }) => await claim(ctx, messageId, index, userId),
 });
@@ -99,8 +99,8 @@ async function claim(ctx: MutationCtx, messageId: string, index: number, userId?
     if (!m || m.role !== "coach" || (userId && m.userId !== userId)) return null;
     const p = m.parts?.[index];
     if (!p) return null;
-    if (p.ready) return { kind: "ready" as const, ...(p.audioUrl ? { audioUrl: p.audioUrl } : {}) };
-    if (p.claimed) return { kind: "wait" as const };
+    if (p.ready) return { kind: "ready" as const, text: p.text, ...(p.audioUrl ? { audioUrl: p.audioUrl } : {}) };
+    if (p.claimed) return { kind: "wait" as const, text: p.text };
     await ctx.db.patch(m._id, { parts: m.parts!.map((q, i) => (i === index ? { ...q, claimed: true } : q)) });
     // The words it answers, for the X-ray's timing; and the voice, read here to save a round trip.
     const asked = m.replyTo ? await ctx.db.get(m.replyTo) : null;

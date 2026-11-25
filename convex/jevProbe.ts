@@ -2,7 +2,9 @@
 // from one that needs a stronger model. Run: npx convex run jevProbe:run
 import { experimental_decide as decide } from "ai";
 import { convexGateway } from "@convex-dev/ai-sdk-provider";
+import { v } from "convex/values";
 import { internalAction } from "./_generated/server";
+import { askJev } from "./router";
 
 const CASES = [
   "fifteen",
@@ -35,6 +37,20 @@ export const run = internalAction({
         },
       });
       out.push(`${Date.now() - t0}ms  p=${r.answers.hard.probability.toFixed(2)}  "${said}"`);
+    }
+    return out;
+  },
+});
+
+/** The live router's verdict (router.ts, askJev) on each phrase, after a one-line coach turn.
+ * Run: npx convex run jevProbe:route '{"said":["plan me a quick stretch"]}' */
+export const route = internalAction({
+  args: { said: v.array(v.string()), coach: v.optional(v.string()) },
+  handler: async (_ctx, { said, coach }) => {
+    const out: string[] = [];
+    for (const s of said) {
+      const r = await askJev([{ role: "assistant", text: coach ?? "Tap the button and talk." }, { role: "user", text: s }]);
+      out.push(`p=${r.p.toFixed(2)}  "${s}"`);
     }
     return out;
   },

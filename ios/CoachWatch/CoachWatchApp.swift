@@ -16,6 +16,13 @@ struct CoachWatchApp: App {
         .environmentObject(heart)
         .environmentObject(talk)
         .onAppear {
+          // App Store screenshots on the simulator, which has no phone to relay a screen:
+          // `-shotScreen <base64 JSON of ui:screen "watch">` and `-shotServerNow <ms>` (the
+          // server's time when that screen was fetched, so its clocks read as they did then).
+          if let b64 = UserDefaults.standard.string(forKey: "shotScreen"), let data = Data(base64Encoded: b64) {
+            link.show(screen: data, serverNowMs: UserDefaults.standard.double(forKey: "shotServerNow"))
+            return
+          }
           talk.send = { [weak link] data in link?.sendAudio(data) }
           link.start()
           heart.onReading = { [weak link] bpm, at in link?.send(["bpm": bpm, "at": at]) }

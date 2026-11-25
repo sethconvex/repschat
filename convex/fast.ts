@@ -103,6 +103,12 @@ export const apply = internalMutation({
       return await trace("⚡ Fast path: the coach got there first", "The coach already started the clock, so there's nothing to mark.");
     }
     const markId = await ctx.runMutation(internal.training.startMark, { userId: t.userId });
+    // "Starting." is said only before the reply has begun: after it, it comes out of order
+    // ("Can do." → the reply → "Starting."), and the reply already says what's starting.
+    if (t.streamed?.length) {
+      await ctx.db.patch(turnId, { markId });
+      return await trace("⚡ Fast path marked the start (unsaid)", "The reply had already begun, so the start is marked without saying \"Starting.\"");
+    }
     const ackId = await ctx.db.insert("messages", { userId: t.userId, role: "coach", text: ACK, ack: true, replyTo: t.replyTo, at: Date.now() });
     await ctx.db.patch(turnId, { markId, ackId });
     await trace(

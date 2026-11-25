@@ -16,6 +16,12 @@ final class PhoneLink: NSObject, ObservableObject, WCSessionDelegate {
     WCSession.default.activate()
   }
 
+  /// A screen given at launch for screenshots (CoachWatchApp, -shotScreen), with no phone.
+  func show(screen data: Data, serverNowMs: Double) {
+    screen = try? JSONDecoder().decode(WJSON.self, from: data)
+    if serverNowMs > 0 { offsetMs = serverNowMs - Date().timeIntervalSince1970 * 1000 }
+  }
+
   func send(_ message: [String: Any]) {
     let s = WCSession.default
     guard s.activationState == .activated else { return }

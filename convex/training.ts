@@ -14,7 +14,7 @@ import {
 import { Doc, Id } from "./_generated/dataModel";
 import { components, internal } from "./_generated/api";
 import { saveMessages } from "@convex-dev/agent";
-import { setFields } from "./schema";
+import { setFields, vRoutineItem } from "./schema";
 import { requireUserId } from "./users";
 import { routineCards } from "./library";
 import { planStartTone, startTimerFlow, stopTimerFlow } from "./timerFlow";
@@ -193,9 +193,11 @@ async function logTimedSet(ctx: MutationCtx, timer: Doc<"timers">, seconds: numb
   if (!timer.exercise || seconds < 1) return null;
   if (timer.perSideSec) {
     // One set per side held: the first side, then whatever of the second.
-    const first = Math.min(seconds, timer.perSideSec);
+    // A first side ended early (switchSides) keeps what it held; the second counts from the switch.
+    const first = timer.firstSideSec ?? Math.min(seconds, timer.perSideSec);
+    const second = seconds - timer.perSideSec;
     const done = [await addSets(ctx, timer.userId, { exercise: timer.exercise, durationSec: first, side: "left" })];
-    if (seconds - first >= 1) done.push(await addSets(ctx, timer.userId, { exercise: timer.exercise, durationSec: seconds - first, side: "right" }));
+    if (second >= 1) done.push(await addSets(ctx, timer.userId, { exercise: timer.exercise, durationSec: second, side: "right" }));
     return done.join("; ");
   }
   const workout = await openWorkout(ctx, timer.userId);
@@ -575,6 +577,33 @@ async function extendTimerRow(ctx: MutationCtx, t: Doc<"timers">, seconds: numbe
   await startTimerFlow(ctx, t._id, { isNew: false });
   return endsAt;
 }
+
+/**
+ * "That's it on this side": end the first side of a per-side countdown now. It keeps what it held,
+ * and the countdown moves so the second side gets its full time from now.
+ */
+async function switchSidesRow(ctx: MutationCtx, t: Doc<"timers">) {
+  if (t.status !== "running" || !t.perSideSec) return null;
+  const now = Date.now();
+  const held = Math.round((now - t.startedAt) / 1000);
+  if (held >= t.perSideSec) return null;
+  await stopTimerFlow(ctx, t);
+  await ctx.db.patch(t._id, { startedAt: now - t.perSideSec * 1000, endsAt: now + t.perSideSec * 1000, durationSec: t.perSideSec * 2, firstSideSec: held });
+  await startTimerFlow(ctx, t._id, { isNew: false });
+  return held;
+}
+
+export const toolSwitchSides = internalMutation({
+  args: { userId: v.id("users") },
+  returns: v.string(),
+  handler: async (ctx, { userId }) => {
+    const t = (await runningTimers(ctx, userId)).filter((x) => x.perSideSec).sort((a, b) => b.startedAt - a.startedAt)[0];
+    if (!t) return "Failed: no per-side countdown is running.";
+    const held = await switchSidesRow(ctx, t);
+    if (held === null) return `${t.label} is already on its second side.`;
+    return `${t.label}: the first side ends at ${formatDuration(held)}, and the second side's ${formatDuration(t.perSideSec!)} starts now. Say "Switch sides." in your reply; the app won't.`;
+  },
+});
 
 export const extendTimer = mutation({
   args: { timerId: v.id("timers"), seconds: v.number() },
@@ -1143,38 +1172,71 @@ export const coachContext = internalQuery({
 /** The state the coach is shown before each model call (coachPrompt.ts, currentState). */
 export async function coachContextFor(ctx: QueryCtx, userId: Id<"users">, since?: number) {
   {
-    const user = await ctx.db.get(userId);
-    const workout = await openWorkout(ctx, userId);
-    const routine = workout?.routineId ? await ctx.db.get(workout.routineId) : null;
-    const sets = workout ? await workoutSets(ctx, workout._id) : [];
     const now = Date.now();
-    const timers = (await runningTimers(ctx, userId)).filter((t) => t.endsAt > now);
-    const activities = await openActivities(ctx, userId);
-    const recentSets = await ctx.db
-      .query("sets")
-      .withIndex("by_user_at", (q) => q.eq("userId", userId).gte("at", now - 14 * DAY))
-      .order("desc")
-      .take(300);
+    // Every read runs at once except the three that need the open workout, which follow it. One
+    // after another they took 80-300 ms, inside conversation.sayAndBegin, before each turn's
+    // first model call.
+    const workoutReads = openWorkout(ctx, userId).then(async (workout) => {
+      const [routine, sets] = await Promise.all([
+        workout?.routineId ? ctx.db.get(workout.routineId) : null,
+        workout ? workoutSets(ctx, workout._id) : ([] as Doc<"sets">[]),
+      ]);
+      return { workout, routine, sets, cameraSets: await describeRepSets(ctx, userId, workout, sets) };
+    });
+    const [
+      { workout, routine, sets, cameraSets },
+      user,
+      allTimers,
+      activities,
+      recentSets,
+      offset,
+      routines,
+      lastWeight,
+      messages,
+      run,
+      pose,
+      camera,
+      hr,
+      display,
+      goals,
+    ] = await Promise.all([
+      workoutReads,
+      ctx.db.get(userId),
+      runningTimers(ctx, userId),
+      openActivities(ctx, userId),
+      ctx.db
+        .query("sets")
+        .withIndex("by_user_at", (q) => q.eq("userId", userId).gte("at", now - 14 * DAY))
+        .order("desc")
+        .take(300),
+      offsetOf(ctx, userId),
+      ctx.db
+        .query("routines")
+        .withIndex("by_user_name", (q) => q.eq("userId", userId))
+        .collect(),
+      ctx.db
+        .query("bodyWeights")
+        .withIndex("by_user_live", (q) => q.eq("userId", userId).eq("removedAt", undefined))
+        .order("desc")
+        .first(),
+      ctx.db
+        .query("messages")
+        .withIndex("by_user_at", (q) => q.eq("userId", userId))
+        .order("desc")
+        .take(16),
+      describeRun(ctx, userId, now),
+      describePose(ctx, userId, now),
+      ctx.db.query("cameraWish").withIndex("by_user", (q) => q.eq("userId", userId)).unique(),
+      latestHeartRate(ctx, userId),
+      displayOf(ctx, userId),
+      describeGoals(ctx, userId, now),
+    ]);
+    const timers = allTimers.filter((t) => t.endsAt > now);
     const byDay = new Map<string, Doc<"sets">[]>();
-    const offset = await offsetOf(ctx, userId);
     for (const s of recentSets.filter((s) => s.workoutId !== workout?._id)) {
       const day = localDay(s.at, offset);
       byDay.set(day, [...(byDay.get(day) ?? []), s]);
     }
-    const routines = await ctx.db
-      .query("routines")
-      .withIndex("by_user_name", (q) => q.eq("userId", userId))
-      .collect();
-    const lastWeight = await ctx.db
-      .query("bodyWeights")
-      .withIndex("by_user_live", (q) => q.eq("userId", userId).eq("removedAt", undefined))
-      .order("desc")
-      .first();
-    const messages = await ctx.db
-      .query("messages")
-      .withIndex("by_user_at", (q) => q.eq("userId", userId))
-      .order("desc")
-      .take(16);
     const lastSet = sets.length ? sets[sets.length - 1] : null;
     return {
       userId,
@@ -1198,16 +1260,13 @@ export async function coachContextFor(ctx: QueryCtx, userId: Id<"users">, since?
         const sideLeft = side === 1 ? t.perSideSec - into : left;
         return `${t.label}: side ${side} of 2, ${sideLeft} seconds remaining on this side (${left} seconds total)`;
       }),
-      run: await describeRun(ctx, userId, now),
-      pose: await describePose(ctx, userId, now),
-      camera: await ctx.db.query("cameraWish").withIndex("by_user", (q) => q.eq("userId", userId)).unique(),
-      heartRate: await (async () => {
-        const hr = await latestHeartRate(ctx, userId);
-        return hr && now - hr.at < 120_000 ? describeHeartRate(hr, now) : null;
-      })(),
-      display: await displayOf(ctx, userId),
-      goals: await describeGoals(ctx, userId, now),
-      cameraSets: await describeRepSets(ctx, userId, workout, sets),
+      run,
+      pose,
+      camera,
+      heartRate: hr && now - hr.at < 120_000 ? describeHeartRate(hr, now) : null,
+      display,
+      goals,
+      cameraSets,
       stopwatches: activities.map((a) => `${a.exercise}, running ${Math.round((now - a.startedAt) / 1000)}s`),
       recentDays: [...byDay].map(([day, rows]) => `${day}: ${summarizeSets(rows.reverse()).join("; ")}`),
       routines: routines.map(describeRoutine),
@@ -1235,9 +1294,16 @@ export const replyFor = internalQuery({
 // ---------- the routine runner's tools (convex/routineRun.ts) ----------
 
 export const toolRunRoutine = internalMutation({
-  args: { ...vUser, routineName: v.string(), turnId: v.optional(v.id("turns")) },
+  args: { ...vUser, routineName: v.optional(v.string()), steps: v.optional(v.array(vRoutineItem)), turnId: v.optional(v.id("turns")) },
   returns: v.string(),
-  handler: async (ctx, { userId, routineName, turnId }) => {
+  handler: async (ctx, { userId, routineName, steps, turnId }) => {
+    if (steps?.length) {
+      const items = steps.map((s) => ({ ...s, exercise: s.exercise.trim() })).filter((s) => s.exercise);
+      if (!items.length) return "Failed: the steps have no exercises.";
+      await startRun(ctx, userId, { name: routineName?.trim() || items.map((s) => s.exercise).join(", then "), items }, turnId);
+      return `Running ${items.length} steps back to back: the app is recording its lines and will announce and start the first step in a few seconds. Keep your reply to one short sentence; don't describe the first step, the app says it.`;
+    }
+    if (!routineName) return "Failed: give a saved routine's name or the steps to run.";
     const all = await ctx.db
       .query("routines")
       .withIndex("by_user_name", (q) => q.eq("userId", userId))

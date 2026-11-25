@@ -243,3 +243,40 @@ export const lastModelRequest = internalQuery({
     return m ? m.detail : null;
   },
 });
+
+/** Debugging: a user's chat as it shows in the app, newest `n` lines, with what each turn did. */
+export const chatDump = internalQuery({
+  args: { userId: v.id("users"), n: v.optional(v.number()), before: v.optional(v.number()) },
+  handler: async (ctx, { userId, n, before }) => {
+    const ms = await ctx.db.query("messages").withIndex("by_user_at", (q) => q.eq("userId", userId).lt("at", before ?? Date.now() + 1)).order("desc").take(n ?? 60);
+    return ms.reverse().map((m) => `${m._id} ${new Date(m.at - 8 * 3600e3).toISOString().slice(5, 19)} ${m.role}${m.ack ? "(ack)" : ""}${m.opener ? "(opener)" : ""}: ${m.text}${m.actions?.length ? `  [${m.actions.join("; ")}]` : ""}`);
+  },
+});
+
+/** Debugging: timers that overlapped another of the same user's, newest first, since `since`. */
+export const overlappingTimers = internalQuery({
+  args: { since: v.number() },
+  handler: async (ctx, { since }) => {
+    const ts = (await ctx.db.query("timers").order("desc").take(800)).filter((t) => t.startedAt >= since);
+    const out: string[] = [];
+    for (const t of ts) {
+      const other = ts.find((o) => o._id !== t._id && o.userId === t.userId && o.startedAt <= t.startedAt && o.endsAt > t.startedAt && o.status !== "cancelled");
+      if (other) out.push(`${t.userId} ${new Date(t.startedAt - 8 * 3600e3).toISOString().slice(5, 19)} "${t.label}" ${t.durationSec}s ${t.status}${t.runId ? " (routine)" : ""} while "${other.label}" ${other.durationSec}s ${other.status}${other.runId ? " (routine)" : ""}`);
+    }
+    return out;
+  },
+});
+
+/** Debugging: a user's timers and routine runs since `since`, in order. */
+export const clockDump = internalQuery({
+  args: { userId: v.id("users"), since: v.number() },
+  handler: async (ctx, { userId, since }) => {
+    const t = (s: number) => new Date(s - 8 * 3600e3).toISOString().slice(11, 19);
+    const timers = (await ctx.db.query("timers").withIndex("by_user_status", (q) => q.eq("userId", userId)).collect()).filter((x) => x.startedAt >= since);
+    const runs = (await ctx.db.query("routineRuns").order("desc").take(50)).filter((r) => r.userId === userId && r.startedAt >= since);
+    return [
+      ...timers.map((x) => [x.startedAt, `timer ${t(x.startedAt)}–${t(x.endsAt)} "${x.label}" ${x.durationSec}s ${x.status}${x.runId ? " (routine)" : ""}${x.perSideSec ? ` perSide ${x.perSideSec}` : ""}`] as const),
+      ...runs.map((r) => [r.startedAt, `run ${t(r.startedAt)} "${r.name}" status=${r.status} item=${r.item} set=${r.set} ${JSON.stringify(r.items.map((i) => [i.exercise, i.durationSec, i.perSide, i.sets]))}`] as const),
+    ].sort((a, b) => a[0] - b[0]).map((x) => x[1]);
+  },
+});

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """
-Replace the 6.9" iPhone screenshots on the version being prepared with the PNGs in
-ios/AppStore/screenshots (sorted by name). The CoachShots UI test makes them on the
-iPhone 17 Pro Max simulator (see ios/CoachShots/Shots.swift).
+Replace a screenshot set on the version being prepared with the PNGs in a folder (sorted by
+name). The iPhone set (6.9", ios/AppStore/screenshots) comes from the CoachShots UI test on the
+iPhone 17 Pro Max simulator (ios/CoachShots/Shots.swift). The Apple Watch set
+(ios/AppStore/screenshots-watch, 422x514) comes from the watch app on the Ultra 3 simulator,
+launched with -shotScreen (ios/CoachWatch/CoachWatchApp.swift).
 
-    ASC_ISSUER_ID=... python3 ios/AppStore/screenshots.py
+    ASC_ISSUER_ID=... python3 ios/AppStore/screenshots.py            # iPhone
+    ASC_ISSUER_ID=... python3 ios/AppStore/screenshots.py --watch    # Apple Watch
 """
 import hashlib
 import sys
@@ -15,8 +18,9 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 from listing import LOCALE, call, editable_version  # noqa: E402
 
-DISPLAY = "APP_IPHONE_67"  # 1320x2868 (6.9") goes in this set
-FILES = sorted((Path(__file__).parent / "screenshots").glob("*.png"))
+WATCH = "--watch" in sys.argv
+DISPLAY = "APP_WATCH_ULTRA" if WATCH else "APP_IPHONE_67"  # 422x514 Ultra 3; 1320x2868 (6.9")
+FILES = sorted((Path(__file__).parent / ("screenshots-watch" if WATCH else "screenshots")).glob("*.png"))
 
 
 def main():

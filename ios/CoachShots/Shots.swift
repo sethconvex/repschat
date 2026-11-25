@@ -44,7 +44,7 @@ final class Shots: XCTestCase {
     launchDemo()
     allowPrompts()
     sleep(2)
-    say("I'm doing a quick stretch. Give me two stretches, twenty seconds each.")
+    say("Plan me a quick stretch: two stretches, twenty seconds each.")
     waitForReply()
     say("Save that as a routine called Stretch and start it.")
     waitForReply()
@@ -91,7 +91,7 @@ final class Shots: XCTestCase {
     allowPrompts()
     sleep(2)
 
-    say("I'm doing a quick stretch. Give me two stretches, twenty seconds each.")
+    say("Plan me a quick stretch: two stretches, twenty seconds each.")
     waitForReply()
     say("Save that as a routine called Stretch and start it.")
     waitForReply()

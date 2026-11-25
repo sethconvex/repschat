@@ -53,10 +53,35 @@ http.route({
 // signed-in user's own reply can be spoken, and each is made once: a second request gets the
 // stored recording. So this is never a way to speak arbitrary text. 204 with x-end: there is no
 // sentence n (the reply was shorter); 204 without: no audio, read it in the phone's own voice.
+// The web app fetches /speech too (web/src/audio.ts, speakFetched). On reps.chat it's the same
+// origin; the dev server (localhost) needs CORS, and the page reads x-end, x-message and x-part.
+const SPEECH_ORIGINS = /^(https:\/\/(www\.)?reps\.chat|http:\/\/localhost(:\d+)?|http:\/\/127\.0\.0\.1(:\d+)?)$/;
+function speechCors(req: Request, res: Response) {
+  const origin = req.headers.get("origin");
+  if (!origin || !SPEECH_ORIGINS.test(origin)) return res;
+  const out = new Response(res.body, res);
+  out.headers.set("access-control-allow-origin", origin);
+  out.headers.set("access-control-expose-headers", "x-end, x-message, x-part, x-text, x-audio, x-path, server-timing");
+  out.headers.set("vary", "origin");
+  return out;
+}
+http.route({
+  path: "/speech",
+  method: "OPTIONS",
+  handler: httpAction(async (_ctx, req) => {
+    const res = new Response(null, { status: 204, headers: { "access-control-allow-headers": "authorization", "access-control-allow-methods": "GET", "access-control-max-age": "86400" } });
+    return speechCors(req, res);
+  }),
+});
+
 http.route({
   path: "/speech",
   method: "GET",
-  handler: httpAction(async (ctx, req) => {
+  handler: httpAction(async (ctx, req) => speechCors(req, await speech(ctx as unknown as ActionCtx, req))),
+});
+
+async function speech(ctx: ActionCtx, req: Request): Promise<Response> {
+  {
     const asked = Date.now();
     const userId = (await getAuthUserId(ctx as any)) as Id<"users"> | null;
     if (!userId) return new Response("Not signed in", { status: 401 });
@@ -67,7 +92,12 @@ http.route({
     if ((!clientId && !m) || !Number.isInteger(index) || index < 0 || index > 100) return new Response("Bad request", { status: 400 });
     const timing: string[] = [`auth;dur=${Date.now() - asked}`];
     const mark = (name: string) => timing.push(`${name};dur=${Date.now() - asked}`);
-    const headers = (messageId: string) => ({ "x-message": messageId, "x-part": String(index), "cache-control": "no-store" });
+    // `x-text`: the sentence, for the web app's echo filter and its browser voice. `web=1`: a
+    // stored recording comes back as its URL in `x-audio` instead of a redirect, since a
+    // cross-origin redirect would hide these headers from the page.
+    const web = url.searchParams.get("web") === "1";
+    let said = "";
+    const headers = (messageId: string) => ({ "x-message": messageId, "x-part": String(index), "x-text": encodeURIComponent(said), "cache-control": "no-store" });
     // Wait for the sentence to be saved. Polled with a query (about 1 ms each); claiming it is a
     // mutation that can be retried while the agent keeps adding sentences to the same message,
     // so the recording starts alongside the claim instead of after it.
@@ -98,8 +128,15 @@ http.route({
     mark("claim");
     const mid = messageId as Id<"messages">;
     // No audio (the recording failed, or the user turned the voice off): the app's own voice.
+    said = c.text;
+    // How this request was answered, for the web app's console (talk.ts logs it).
+    let path: string = c.kind;
     const stored = (audioUrl?: string) =>
-      audioUrl ? new Response(null, { status: 302, headers: { ...headers(mid), location: audioUrl } }) : new Response(null, { status: 204, headers: headers(mid) });
+      !audioUrl
+        ? new Response(null, { status: 204, headers: headers(mid) })
+        : web
+          ? new Response(null, { status: 200, headers: { ...headers(mid), "x-audio": audioUrl, "x-path": encodeURIComponent(path) } })
+          : new Response(null, { status: 302, headers: { ...headers(mid), location: audioUrl } });
     if (c.kind === "ready") return stored(c.audioUrl);
     if (c.kind === "wait") {
       // The server is recording it (the app asked late): hand over that recording.
@@ -118,6 +155,7 @@ http.route({
     } catch (e) {
       // Over the spend cap: the phone's voice. Otherwise speakText tries again.
       console.error("Streamed speech failed, recording instead", e);
+      path = `fallback: ${String(e).slice(0, 80)}`;
       const audioUrl = isBudgetLimit(e) ? null : await speakText(ctx as unknown as ActionCtx, c.text, c.voice, userId);
       await ctx.runMutation(internal.turnSpeech.partRecorded, { messageId: mid, index, ...(audioUrl ? { audioUrl } : {}) });
       return stored(audioUrl ?? undefined);
@@ -159,8 +197,8 @@ http.route({
     return new Response(body, {
       headers: { ...headers(mid), "content-type": res.headers.get("content-type") ?? "audio/mpeg", "server-timing": timing.join(", ") },
     });
-  }),
-});
+  }
+}
 
 // Gift and trainer links (convex/gifts.ts, convex/assign.ts): the site's page, with the link
 // preview's title and description filled in from the link. Link previews (iMessage, WhatsApp,

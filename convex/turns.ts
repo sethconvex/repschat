@@ -13,7 +13,6 @@
 
 import { LIMIT_AGAIN, LIMIT_REPLY, VOICES } from "./voices";
 import { listMessages, pendingToolCalls, saveMessages, saveToolResult, type MessageDoc, type PendingToolCall } from "@convex-dev/agent";
-import { coachContextFor } from "./training";
 import { cleanup, vWorkflowId, WorkflowManager } from "@convex-dev/workflow";
 import { vResultValidator } from "@convex-dev/workpool";
 import { v, type Infer } from "convex/values";
@@ -23,8 +22,10 @@ import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, internalQuery, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { STEP_TOOLS, WAIT_TOOLS, type WriteTool } from "./agent";
 import { recordTrace } from "./xray";
+import { activeRun } from "./routineRun";
 import { setCamera } from "./pose";
 import { patchDisplay } from "./ui";
+import { fixPicture } from "./images";
 import { APP_AGENT, spokenSince } from "./appLines";
 import { addAfterLine, addCaseLine, bestLine, postIfReady } from "./turnSpeech";
 import { settingsFor, vSettings } from "./settings";
@@ -125,7 +126,9 @@ export async function computeState(ctx: QueryCtx | MutationCtx, t: Doc<"turns">)
   // A sayIf case matched what the tools came to: that's the reply, with no second model call.
   if (!t.replied && (await matchedCase(ctx, mine))) return { kind: "done" };
   const lastSaid = mine.filter((m) => m.message?.role === "assistant").at(-1);
-  if (lastSaid && saysSomething(lastSaid) && mine.at(-1)?.message?.role === "tool" && !t.routineLine) {
+  // The fast path can hand a routine step's line to the reply (routineRun.ts, announce) before
+  // the writes show the reply was already said with them; then the routine says it (release).
+  if (lastSaid && saysSomething(lastSaid) && mine.at(-1)?.message?.role === "tool" && (!t.routineLine || t.spokeWithTools)) {
     const its = partsOf(lastSaid).filter((p) => p.type === "tool-call");
     const ok = its.every((p) => STEP_TOOLS.has(p.toolName) && !WAIT_TOOLS.has(p.toolName) && !results.get(p.toolCallId)?.startsWith("Failed"));
     if (its.length && ok) return { kind: "done" };
@@ -206,8 +209,6 @@ export const vBegan = v.union(
       settings: vSettings,
       // Say the reply a sentence at a time as it's written.
       streams: v.boolean(),
-      // The state for the first model call, read here to save a round trip (training.coachContextFor).
-      context: v.any(),
       // How many thread messages the model sees (historySize).
       history: v.number(),
     }),
@@ -224,24 +225,44 @@ export const beginGeneration = internalMutation({
 });
 
 /**
+ * The first model call's opener, taken later than the turn's start: agent.ts calls this when its
+ * action begins the call, after saving the words, so Jev's pick (sent alongside the words)
+ * usually gets here first. See takeOpener.
+ */
+const vRoute = v.union(v.object({ strong: v.boolean(), p: v.number() }), v.null());
+export const takeFirstOpener = internalMutation({
+  args: { turnId: v.id("turns") },
+  returns: v.object({ text: v.union(v.string(), v.null()), route: vRoute }),
+  handler: async (ctx, { turnId }) => {
+    const t = await ctx.db.get(turnId);
+    return t ? await opening(ctx, t) : { text: null, route: null };
+  },
+});
+
+/**
  * The interjection the phone says for this turn's words, if Jev's pick got here first. The first
  * model call closes the door: a pick arriving after that isn't said (agent.setOpener), since the
  * reply couldn't know about it. The line goes in the chat (an ack, so the phone doesn't speak it
  * again; dropping the draft deletes it with its other replies).
  */
-async function takeOpener(ctx: MutationCtx, t: Doc<"turns">): Promise<string | null> {
+type Opening = { text: string | null; route: { strong: boolean; p: number } | null };
+async function opening(ctx: MutationCtx, t: Doc<"turns">): Promise<Opening> {
+  const none = { text: null, route: null };
   const first = await ctx.db.get(t.firstMessageId);
-  if (!first?.clientId) return null;
+  if (!first?.clientId) return none;
   const row = await ctx.db.query("openers").withIndex("by_client", (q) => q.eq("clientId", first.clientId!)).first();
   if (!row) {
     await ctx.db.insert("openers", { userId: t.userId, clientId: first.clientId, closed: true });
-    return null;
+    return none;
   }
   if (!row.closed) {
     await ctx.db.patch(row._id, { closed: true });
     if (row.text) await ctx.db.insert("messages", { userId: t.userId, role: "coach", text: row.text, ack: true, opener: true, replyTo: first._id, at: Date.now() });
   }
-  return row.text ?? null;
+  return { text: row.text ?? null, route: row.route ?? null };
+}
+async function takeOpener(ctx: MutationCtx, t: Doc<"turns">): Promise<string | null> {
+  return (await opening(ctx, t)).text;
 }
 
 /** beginGeneration, inside another mutation (conversation.sayAndBegin saves a round trip with it). */
@@ -253,21 +274,30 @@ export async function begin(ctx: MutationCtx, turnId: Id<"turns">) {
     if (t.generating && t.generating > Date.now()) return { busy: true as const };
     await ctx.db.patch(turnId, { generating: Date.now() + 60_000 });
     if (t.injected || t.superseded) await ctx.db.patch(turnId, { injected: false, superseded: undefined });
-    const { mine } = await turnMessages(ctx, t.threadId, t.promptMessageId, t.joinedIds);
+    // These reads don't depend on each other, so they run together.
+    // The coach's state (training.coachContext) isn't read here: it's the slowest read, and the
+    // model needs it only after agent.streamText has read the thread, so agent.ts reads it then.
+    const [{ mine }, mark, said, user, history] = await Promise.all([
+      turnMessages(ctx, t.threadId, t.promptMessageId, t.joinedIds),
+      t.markId ? ctx.db.get(t.markId) : null,
+      spokenSince(ctx, t.threadId, t.promptMessageId),
+      ctx.db.get(t.userId),
+      historySize(ctx, t.threadId, anchorOf(t)),
+    ]);
     const generation = mine.filter((m) => m.message?.role === "assistant").length;
-    const mark = t.markId ? await ctx.db.get(t.markId) : null;
     const markedAt = mark?.status === "pending" ? mark.startedAt : null;
-    const opener = await takeOpener(ctx, t);
-    const spoken = [...(opener ? [opener] : []), ...(await spokenSince(ctx, t.threadId, t.promptMessageId))];
+    // The first call takes its opener just before it's sent (takeFirstOpener); later calls only
+    // read the one it took.
+    const opener = generation === 0 ? null : await takeOpener(ctx, t);
+    const spoken = [...(opener ? [opener] : []), ...said];
     // Nothing a turn writes is heard until it posts its reply, so before that, every earlier
     // word of this turn went unsaid (a write failed, or something was said meanwhile).
     // Streamed sentences were heard as they were written (convex/turnSpeech.ts).
     const norm = (x: string) => x.replace(/\s+/g, " ").trim();
     const heard = norm((t.streamed ?? []).join(" "));
     const unsaid = t.replied ? [] : mine.filter(saysSomething).map((m) => norm(m.text ?? "")).filter((x) => x && !heard.includes(x));
-    const user = await ctx.db.get(t.userId);
     const settings = settingsFor(user);
-    return { userId: t.userId, threadId: t.threadId, promptMessageId: anchorOf(t), generation, markedAt, spoken, startedAt: t._creationTime, unsaid, settings, streams: !!t.streams, context: await coachContextFor(ctx, t.userId, t._creationTime), history: await historySize(ctx, t.threadId, anchorOf(t)) };
+    return { userId: t.userId, threadId: t.threadId, promptMessageId: anchorOf(t), generation, markedAt, spoken, startedAt: t._creationTime, unsaid, settings, streams: !!t.streams, history };
 }
 
 
@@ -326,6 +356,14 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
   },
   stopStopwatch: (ctx, t, i) => ctx.runMutation(internal.training.toolStopActivity, { userId: t.userId, ...i }),
   startTimer: async (ctx, t, i) => {
+    // A routine times its own steps and rests. A second clock beside it ran out of step with it
+    // (2026-11-24: a separate bridge timer, then the paused routine woke and timed it again).
+    const run = await activeRun(ctx, t.userId);
+    const name = i.exercise?.toLowerCase().trim();
+    if (run && (!name || run.items.some((it) => it.exercise.toLowerCase().includes(name) || name.includes(it.exercise.toLowerCase())))) {
+      const step = run.items[run.item]?.exercise ?? "this step";
+      return `Failed: ${run.name} is running (step ${run.item + 1}, ${step}, ${run.status}) and times its own steps and rests. Use routine instead: restart to start ${step} over from when they said they began, resume if it's paused, goTo for another step, adjustRoutineStep to change its time.`;
+    }
     await ctx.db.patch(t._id, { timerStarted: true });
     const args = {
       // The screen shows what's being timed; a countdown with no exercise is a rest.
@@ -343,6 +381,7 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
     return "Noted: the app says the case that matches.";
   },
   keepGoing: (ctx, t) => ctx.runMutation(internal.training.toolKeepGoing, { userId: t.userId }),
+  switchSides: (ctx, t) => ctx.runMutation(internal.training.toolSwitchSides, { userId: t.userId }),
   extendTimer: (ctx, t, i) => ctx.runMutation(internal.training.toolExtendTimer, { userId: t.userId, seconds: i.seconds }),
   cancelTimers: (ctx, t) => ctx.runMutation(internal.training.toolCancelTimers, { userId: t.userId }),
   logSet: (ctx, t, i) => ctx.runMutation(internal.training.toolLogSet, { userId: t.userId, ...i }),
@@ -371,7 +410,7 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
   },
   runRoutine: async (ctx, t, i) => {
     await ctx.db.patch(t._id, { timerStarted: true }); // the run's countdowns replace any mark
-    return ctx.runMutation(internal.training.toolRunRoutine, { userId: t.userId, routineName: i.routineName, turnId: t._id });
+    return ctx.runMutation(internal.training.toolRunRoutine, { userId: t.userId, ...(i.routineName ? { routineName: i.routineName } : {}), ...(i.steps?.length ? { steps: i.steps } : {}), turnId: t._id });
   },
   routine: async (ctx, t, i) => {
     // "Wait, I'm starting now": the set counts from the moment they said it.
@@ -389,6 +428,7 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
   },
   adjustRoutineStep: (ctx, t, i) => ctx.runMutation(internal.training.toolAdjustRoutineStep, { userId: t.userId, ...i }),
   logBodyWeight: (ctx, t, i) => ctx.runMutation(internal.training.toolLogBodyWeight, { userId: t.userId, ...i }),
+  fixPicture: (ctx, t, i) => fixPicture(ctx, t.userId, i.exercise, i.problem),
   remember: (ctx, t, i) => ctx.runMutation(internal.training.toolRemember, { userId: t.userId, ...i }),
   forget: (ctx, t, i) => ctx.runMutation(internal.training.toolForget, { userId: t.userId, ...i }),
   removeBodyWeight: (ctx, t, i) => ctx.runMutation(internal.training.toolRemoveBodyWeight, { userId: t.userId, ...i }),
@@ -646,6 +686,31 @@ export const outcome = internalQuery({
 });
 
 const vTurnArgs = { turnId: v.id("turns"), speak: v.optional(v.boolean()), localTime: v.optional(v.string()) };
+
+/**
+ * Start a turn's workflow. conversation.sayFor schedules this instead of starting the workflow
+ * itself, because workflow.start is the slowest write in that mutation and the turn's first model
+ * call (agent.talk) waits for the mutation; the workflow isn't needed until that call is done.
+ * A draft dropped meanwhile needs no workflow. One committed meanwhile has `held` unset already,
+ * so the workflow never waits for the "commit" event it missed (commit sends it only with a
+ * workflowId).
+ */
+export const startWorkflow = internalMutation({
+  args: vTurnArgs,
+  returns: v.null(),
+  handler: async (ctx, { turnId, speak, localTime }) => {
+    const t = await ctx.db.get(turnId);
+    if (!t || t.dropped || t.workflowId) return null;
+    const workflowId = await workflow.start(
+      ctx,
+      internal.turns.turn,
+      { turnId, ...(speak !== undefined ? { speak } : {}), ...(localTime ? { localTime } : {}) },
+      { startAsync: true, onComplete: internal.turns.finished, context: { turnId } },
+    );
+    await ctx.db.patch(turnId, { workflowId });
+    return null;
+  },
+});
 
 export const turn = workflow
   .define({ args: vTurnArgs, returns: v.null() })

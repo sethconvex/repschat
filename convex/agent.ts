@@ -45,7 +45,7 @@ function sentenceEnd(text: string, first = false): number {
   // first clause break, so its audio is made (and heard) sooner.
   if (first) {
     const clause = /[,;:—–]\s+/g;
-    while ((m = clause.exec(text))) if (m.index >= 24) return m.index + m[0].length;
+    while ((m = clause.exec(text))) if (m.index >= 12) return m.index + m[0].length;
   }
   return -1;
 }
@@ -66,6 +66,22 @@ const setFields = {
   side: z.enum(["left", "right"]).optional(),
   notes: z.string().optional(),
 };
+
+/** One step of a routine (schema.ts, vRoutineItem), for saveRoutine and runRoutine. */
+const zRoutineItem = z.object({
+  exercise: z.string().describe("Any movement, in the library or not."),
+  sets: z.number().optional(),
+  reps: z.number().optional(),
+  weight: z.number().optional(),
+  weightUnit: z.string().optional(),
+  durationSec: z.number().optional(),
+  distance: z.number().optional(),
+  distanceUnit: z.string().optional(),
+  restSec: z.number().optional(),
+  perSide: z.boolean().optional().describe("\"One minute per side\": durationSec is one side (or reps per side). Don't double the sets for sides."),
+  notes: z.string().optional(),
+  cues: z.array(z.string()).optional().describe("How to do it, a few words each (\"Ribs down.\"), as their trainer or they said it. Said during the step."),
+});
 
 const done = z.string();
 /** Which logged set: as "Done so far" or "Previous 14 days" lists them. Leave all out for the most recent set. */
@@ -96,7 +112,7 @@ const writeTools = {
     outputSchema: done,
   }),
   startTimer: createTool({
-    description: "Start a countdown timer on the user's phone.",
+    description: "Start a countdown timer on the user's phone: one at a time. Exercises done back to back go to runRoutine as steps, which times each after the one before.",
     inputSchema: z.object({
       seconds: z.number(),
       exercise: z
@@ -110,7 +126,7 @@ const writeTools = {
       perSide: z
         .boolean()
         .optional()
-        .describe("For \"X per side\": `seconds` is one side. One countdown runs both sides, says \"Switch sides.\" halfway, and logs a set per side."),
+        .describe("For \"X per side\": `seconds` is one side. One countdown runs both sides, says \"Switch sides.\" halfway, and logs a set per side. For one side alone (\"now my other side\"), leave it out: `seconds` is that side's time."),
     }),
     outputSchema: done,
   }),
@@ -141,6 +157,12 @@ const writeTools = {
   extendTimer: createTool({
     description: "Add time to (or take time off) the running countdown: 'add fifteen seconds', 'ten more seconds'. Negative to shorten.",
     inputSchema: z.object({ seconds: z.number() }),
+    outputSchema: done,
+  }),
+  switchSides: createTool({
+    description:
+      "End this side of the running per-side countdown now and start the other side's full time (\"that's it on this side\", \"I only did a minute on that side\"). The side ended keeps the time they held. In a routine, this is how the step's first side ends early; routine next would end both sides.",
+    inputSchema: z.object({}),
     outputSchema: done,
   }),
   cancelTimers: createTool({
@@ -210,20 +232,7 @@ const writeTools = {
       replaces: z.string().optional().describe("The name of a saved routine this one replaces, when the name changes (a rename, a misspelled name fixed). That routine is removed."),
       focus: z.string().optional(),
       items: z.array(
-        z.object({
-          exercise: z.string().describe("Any movement, in the library or not."),
-          sets: z.number().optional(),
-          reps: z.number().optional(),
-          weight: z.number().optional(),
-          weightUnit: z.string().optional(),
-          durationSec: z.number().optional(),
-          distance: z.number().optional(),
-          distanceUnit: z.string().optional(),
-          restSec: z.number().optional(),
-          perSide: z.boolean().optional().describe("\"One minute per side\": durationSec is one side (or reps per side). Don't double the sets for sides."),
-          notes: z.string().optional(),
-          cues: z.array(z.string()).optional().describe("How to do it, a few words each (\"Ribs down.\"), as their trainer or they said it. Said during the step."),
-        }),
+        zRoutineItem,
       ),
     }),
     outputSchema: done,
@@ -258,8 +267,11 @@ const writeTools = {
   }),
   runRoutine: createTool({
     description:
-      "Run a saved routine start to finish. The app announces each step, runs its countdown (switching sides), logs it, and moves on by itself. Steps with no time wait for the user to say done.",
-    inputSchema: z.object({ routineName: z.string() }),
+      "Run a routine start to finish: a saved one by name, or steps given here for exercises done back to back (\"hollow body for ten seconds, then side lunges for two minutes\"), which aren't saved. The app announces each step, runs its countdown (switching sides), logs it, and moves on by itself. Steps with no time wait for the user to say done.",
+    inputSchema: z.object({
+      routineName: z.string().optional().describe("A saved routine; leave out when giving steps"),
+      steps: z.array(zRoutineItem).optional().describe("Steps to run without saving them, in order"),
+    }),
     outputSchema: done,
   }),
   routine: createTool({
@@ -289,6 +301,14 @@ const writeTools = {
       weight: z.number(),
       unit: z.enum(["lb", "kg"]),
       confirmed: z.boolean().optional().describe("They confirmed a weight far from their last one"),
+    }),
+    outputSchema: done,
+  }),
+  fixPicture: createTool({
+    description: "Draw a new picture of an exercise when the user says the one on their screen is wrong. It replaces that picture for everyone, in about half a minute.",
+    inputSchema: z.object({
+      exercise: z.string(),
+      problem: z.string().describe("What's wrong with the picture, as the user put it: \"that's a side plank, not a plank\""),
     }),
     outputSchema: done,
   }),
@@ -619,9 +639,10 @@ export const heardAllAs = internalAction({
   handler: async (ctx, { userId, text, clientId }): Promise<{ p: number; ms: number; sound: string | null }> => judgeFor(ctx, userId, text, clientId),
 });
 
-async function judgeFor(ctx: ActionCtx, userId: Id<"users">, text: string, clientId?: string): Promise<{ p: number; ms: number; sound: string | null }> {
+/** `lines`: the recent chat lines Jev reads, if the caller started reading them already (hear.ts). */
+export async function judgeFor(ctx: ActionCtx, userId: Id<"users">, text: string, clientId?: string, lines?: Promise<string[]>): Promise<{ p: number; ms: number; sound: string | null }> {
   {
-    const recent: string[] = await ctx.runQuery(internal.conversation.recentLines, { userId });
+    const recent: string[] = await (lines ?? ctx.runQuery(internal.conversation.recentLines, { userId }));
     const { p, ms, sound } = await askFinished(recent, text.slice(0, 400));
     if (!sound || !clientId) return { p, ms, sound };
     const kept: boolean = await ctx.runMutation(internal.conversation.setOpener, { userId, clientId, text: sound });
@@ -664,7 +685,6 @@ type Began = {
   unsaid: string[];
   settings: Settings;
   streams: boolean;
-  context: any;
   history: number;
 };
 
@@ -687,6 +707,11 @@ async function generateOnce(
     const log: CallLog = [];
     // Fast model first, Jev picks the strong one for hard turns (convex/router.ts).
     const route: Route | null = S.strong && S.strong !== MODEL ? { fast: MODEL, strong: S.strong, strongThinkingOff: S.strongThinkingOff, setup: S.jevSetup, threshold: S.jevThreshold } : null;
+    // While a routine runs, every reply has to fit its clock: which step, paused or not, when they
+    // really started. Haiku got those wrong on 2026-11-24 (started a second timer beside the
+    // routine's, answered "I'm starting now" with words and no restart), so the strong model
+    // answers. "Done" on a step still moves on at once through the fast path (fast.ts).
+    if (route && (await ctx.runQuery(internal.routineRun.activeRunOf, { userId }))) route.chosen = route.strong;
     const modelNow = () => route?.chosen ?? MODEL;
     const agent = new Agent(components.agent, {
       ...agentOptions,
@@ -730,7 +755,26 @@ async function generateOnce(
     });
     // Each sentence is said as soon as it's written (convex/turnSpeech.ts, streamPart). The
     // workflow reads the thread when this returns, so it waits for every step to be saved.
-    let prefetched = t.context;
+    // The state for the first model call, read while agent.streamText reads the thread
+    // (turns.begin leaves it out); contextMessage waits for it. Later steps read it again.
+    let prefetched: Promise<any> | null = ctx.runQuery(internal.training.coachContext, { userId, since: t.startedAt });
+    prefetched.catch(() => {});
+    // What the app said since the user spoke; the first call adds its opener (contextMessage).
+    let spoken = t.spoken;
+    // The first call's opener (turns.ts, takeFirstOpener), claimed here rather than when the
+    // words were saved, so Jev's pick, sent alongside the words, has longer to arrive. It runs
+    // while agent.streamText reads the thread, and contextMessage waits for it.
+    const claim = t.generation === 0 ? ctx.runMutation(internal.turns.takeFirstOpener, { turnId }).catch(() => null) : null;
+    // Jev's model pick, made while the words were transcribed (hear.ts), is this turn's model:
+    // the page paces the opener by it, so the turn mustn't pick again. A routine's rule (above)
+    // still wins. contextMessage waits for the claim, so this is set before the first model call.
+    void claim?.then((o) => {
+      if (!route || route.chosen || !o?.route) return;
+      route.chosen = o.route.strong ? route.strong : route.fast;
+      route.p = o.route.p;
+      route.jevMs = 0;
+    });
+    let firstOpener: Promise<string | null> | null = claim ? claim.then((o) => o?.text ?? null) : null;
     let stepsSaved = 0;
     let firstWordsAt: number | null = null;
     const voice = speak === false ? null : await ctx.runQuery(internal.users.voiceOf, { userId });
@@ -767,9 +811,13 @@ async function generateOnce(
           // it always shows what they did. The prompt above stays the same and can be cached.
           contextMessage: async () => {
             const c0 = Date.now();
+            const opening = firstOpener;
+            firstOpener = null;
             // The first call's state came with beginGeneration; later steps read it again.
-            const c = prefetched ?? (await ctx.runQuery(internal.training.coachContext, { userId, since: t.startedAt }));
+            const c = await (prefetched ?? ctx.runQuery(internal.training.coachContext, { userId, since: t.startedAt }));
             prefetched = null;
+            const opener = opening ? await opening : null;
+            if (opener) spoken = [opener, ...spoken];
             // Where the time before the first model call went.
             if (!timed && t.generation === 0) {
               timed = true;
@@ -788,7 +836,7 @@ async function generateOnce(
             const body = [
               currentState(c, localTime),
               t.markedAt === null ? "" : markNote(Date.now() - t.markedAt),
-              t.spoken.length ? `Since they spoke, the app has said aloud: "${t.spoken.join(" ")}"` : "",
+              spoken.length ? `Since they spoke, the app has said aloud: "${spoken.join(" ")}"` : "",
               t.unsaid.length ? `Never said aloud, so they haven't heard it: your earlier words in this reply ("${t.unsaid.join(" ")}"). Say what they need to hear now.` : "",
             ].filter(Boolean).join("\n");
             return `<app_state>\n${body}\n</app_state>`;
@@ -810,7 +858,7 @@ async function generateOnce(
           buffer = buffer.slice(end);
           if (!text) continue;
           spokeAny = true;
-          const next = said.then(() => ctx.runMutation(internal.turnSpeech.streamPart, { turnId, text, speak: speak !== false }));
+          const next = said.then(() => ctx.runMutation(internal.turnSpeech.streamPart, { turnId, text, speak: speak !== false, model: modelNow() }));
           said = next.then(() => {});
           // Recordings run side by side; the parts' order is set by streamPart above.
           pending.push(
@@ -909,6 +957,52 @@ export const strongCalled = internalMutation({
   },
 });
 
+/**
+ * One output token from the strong model, sent exactly as a turn would send it (same prompt,
+ * tools, options and history), so it reads and refreshes the same prompt cache.
+ */
+async function warmStrong(ctx: ActionCtx, userId: Id<"users">, threadId: string, settings: Settings) {
+  const STRONG_MODEL = settings.strong!;
+  const history = await ctx.runMutation(internal.turns.historyNow, { threadId });
+  const started = Date.now();
+  let usage: any;
+  try {
+    const agent = new Agent(components.agent, {
+      ...agentOptions,
+      contextOptions: { ...agentOptions.contextOptions, recentMessages: history },
+      languageModel: convexGateway.messages(STRONG_MODEL),
+      languageModelMiddleware: [cachedHistory, metered(ctx, { userId, model: STRONG_MODEL, action: "keep cache warm" })],
+      callSettings: { maxOutputTokens: 1 },
+    });
+    const r = await agent.generateText(
+      ctx,
+      { userId, threadId },
+      {
+        // The strong model's options in a turn (router.ts, forStrong).
+        providerOptions: { anthropic: { effort: settings.effort, ...(settings.strongThinkingOff ? thinkingOff : {}) } },
+        instructions: { role: "system", content: INSTRUCTIONS, providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } } },
+        contextMessage: "<app_state>\nKeeping the cache warm; no reply is used.\n</app_state>",
+        stopWhen: isStepCount(1),
+        // Never run a tool: the same definitions, without execute.
+        tools: replayTools as any,
+      },
+      { storageOptions: { saveMessages: "none" } },
+    );
+    usage = { ...tokenCounts(r.usage), sdk: r.usage, meta: (r as any).providerMetadata };
+  } catch (e) {
+    console.warn("warmStrong failed", e);
+  }
+  await ctx.runMutation(internal.xray.record, {
+    userId,
+    key: `warm:${userId}`,
+    kind: "model",
+    label: `Model → keep ${STRONG_MODEL.split("/").pop()} cache warm`,
+    ms: Date.now() - started,
+    detail: JSON.stringify({ model: STRONG_MODEL, usage, history }),
+  });
+  return usage;
+}
+
 export const keepWarm = internalAction({
   args: { userId: v.id("users"), threadId: v.string(), at: v.number() },
   returns: v.null(),
@@ -918,44 +1012,7 @@ export const keepWarm = internalAction({
     const s = await ctx.runMutation(internal.agent.strongCalled, { userId, at });
     // A later strong call refreshed the cache and planned its own warm-up; or the workout is over.
     if (!s?.settings.strong || s.calledAt > at || Date.now() - s.lastTurnAt > ACTIVE_MS) return null;
-    const STRONG_MODEL = s.settings.strong;
-    const history = await ctx.runMutation(internal.turns.historyNow, { threadId });
-    const started = Date.now();
-    let usage: any;
-    try {
-      const agent = new Agent(components.agent, {
-        ...agentOptions,
-        contextOptions: { ...agentOptions.contextOptions, recentMessages: history },
-        languageModel: convexGateway.messages(STRONG_MODEL),
-        languageModelMiddleware: [cachedHistory, metered(ctx, { userId, model: STRONG_MODEL, action: "keep cache warm" })],
-        callSettings: { maxOutputTokens: 1 },
-      });
-      const r = await agent.generateText(
-        ctx,
-        { userId, threadId },
-        {
-          // The strong model's options in a turn (router.ts, forStrong).
-          providerOptions: { anthropic: { effort: s.settings.effort, ...(s.settings.strongThinkingOff ? thinkingOff : {}) } },
-          instructions: { role: "system", content: INSTRUCTIONS, providerOptions: { anthropic: { cacheControl: { type: "ephemeral" } } } },
-          contextMessage: "<app_state>\nKeeping the cache warm; no reply is used.\n</app_state>",
-          stopWhen: isStepCount(1),
-          // Never run a tool: the same definitions, without execute.
-          tools: replayTools as any,
-        },
-        { storageOptions: { saveMessages: "none" } },
-      );
-      usage = { ...tokenCounts(r.usage), sdk: r.usage, meta: (r as any).providerMetadata };
-    } catch (e) {
-      console.warn("keepWarm failed", e);
-    }
-    await ctx.runMutation(internal.xray.record, {
-      userId,
-      key: `warm:${userId}`,
-      kind: "model",
-      label: `Model → keep ${STRONG_MODEL.split("/").pop()} cache warm`,
-      ms: Date.now() - started,
-      detail: JSON.stringify({ model: STRONG_MODEL, usage, history }),
-    });
+    await warmStrong(ctx, userId, threadId, s.settings);
     await scheduleWarm(ctx, userId, threadId);
     return null;
   },

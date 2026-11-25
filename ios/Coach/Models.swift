@@ -118,7 +118,8 @@ struct RoutineItem: Decodable, Hashable {
   var target: String {
     var parts: [String] = []
     if let sets, let reps { parts.append("\(sets.clean) × \(reps.clean)") }
-    else if let sets { parts.append("\(sets.clean) sets") }
+    // One set is the usual case, so only more than one is worth saying.
+    else if let sets, sets > 1 { parts.append("\(sets.clean) sets") }
     else if let reps { parts.append("\(reps.clean) reps") }
     if let weight { parts.append("\(weight.clean) \(weightUnit ?? "")".trimmed) }
     if let durationSec { parts.append(formatDuration(durationSec) + (perSide == true ? " per side" : "")) }

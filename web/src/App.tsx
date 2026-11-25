@@ -12,9 +12,11 @@ import {
   scheduleCue,
   speak,
   unlockAudio,
+  playMicTone,
 } from "./audio";
 import { keepClockSynced, serverToPerf } from "./clock";
 import { canListen, useListener } from "./listen";
+import { useTalk, type Timing } from "./talk";
 import { Landing } from "./Landing";
 import { RoutineCard as SavedRoutineCard } from "./RoutineCard";
 import { fmtMs, Xray } from "./Xray";
@@ -51,11 +53,6 @@ function useNow(ms = 250) {
   return now;
 }
 
-function localTime() {
-  const d = new Date();
-  return `${d.toLocaleString()} (${d.toLocaleDateString(undefined, { weekday: "long" })})`;
-}
-
 function notify(title: string, body: string) {
   if (
     !document.hidden ||
@@ -75,7 +72,6 @@ function Coach() {
   const requests = useQuery(api.device.pending);
   const me = useQuery(api.users.me);
   const run = useQuery(api.routineRun.current);
-  const say = useMutation(api.conversation.say);
   const cameraWish = useQuery(api.pose.wish);
   const setCameraWish = useMutation(api.pose.setWish);
   const cueClips = useAction(api.coach.cueClips);
@@ -113,18 +109,104 @@ function Coach() {
       cueClips({}).then(loadCueClips, (e) => console.warn("cue clips", e));
   }, [me?.voiceId]);
 
-  const send = async (t: string) => {
-    const words = t.trim();
-    if (!words) return;
-    unlockAudio();
+  // Drafts, openers and streamed replies (talk.ts): the iPhone app's voice path.
+  const talker = useTalk(messages as any, { speak: true });
+  // An opener ("Ah.") is its own message, saved before the reply. Once the reply to the same
+  // user message arrives, the opener is shown at the start of that reply's text instead.
+  // Spoken words the coach hasn't started answering out loud yet (talk.ts, Timing.shown): shown
+  // as the hearing dots, and their replies held back, until the opener or reply starts playing.
+  const waitingWords = new Set(
+    (messages ?? [])
+      .filter(
+        (m) =>
+          m.role === "user" &&
+          m.clientId &&
+          talker.timings[m.clientId]?.shown === false,
+      )
+      .map((m) => m._id as string),
+  );
+  // Spoken words sent but not in the chat yet: the dots stay up from the mic to the message.
+  const listed = new Set((messages ?? []).map((m) => m.clientId));
+  const sending = Object.entries(talker.timings).some(
+    ([id, t]) =>
+      !t.typed && !listed.has(id) && performance.now() - t.spoke < 10_000,
+  );
+  // X-ray: the model that wrote each user message's reply (turnSpeech.streamPart).
+  const replyModel = new Map<string, string>();
+  for (const m of messages ?? [])
+    if (m.replyTo && m.model && !replyModel.has(m.replyTo))
+      replyModel.set(m.replyTo, m.model);
+  // Each reply right after the message it answers. A held draft's opener is saved when its first
+  // model call starts, which can be before the user's words are (conversation.ts, commitDraft),
+  // so ordering by time alone put the opener above the words.
+  const ordered = useMemo(() => {
+    const list = messages ?? [];
+    const ids = new Set(list.map((m) => m._id as string));
+    const replies = new Map<string, Msg[]>();
+    for (const m of list)
+      if (m.replyTo && ids.has(m.replyTo))
+        replies.set(m.replyTo, [...(replies.get(m.replyTo) ?? []), m]);
+    const out: Msg[] = [];
+    for (const m of list) {
+      if (m.replyTo && ids.has(m.replyTo)) continue;
+      out.push(m, ...(replies.get(m._id) ?? []));
+    }
+    return out;
+  }, [messages]);
+  // An opener this page will play shows when it plays (talk.ts marks `opener`), not when it's
+  // saved, which is earlier. Once the reply arrives it's shown at the reply's start anyway.
+  const spokenBy = new Map(
+    (messages ?? [])
+      .filter((m) => m.role === "user" && m.clientId)
+      .map((m) => [m._id as string, talker.timings[m.clientId!]]),
+  );
+  const unplayed = new Set(
+    (messages ?? [])
+      .filter(
+        (m) =>
+          m.ack &&
+          m.opener &&
+          m.replyTo &&
+          (() => {
+            const t = spokenBy.get(m.replyTo);
+            return (
+              !!t &&
+              !t.typed &&
+              t.opener === undefined &&
+              performance.now() - t.words < 3000
+            );
+          })(),
+      )
+      .map((m) => m._id as string),
+  );
+  const openers = useMemo(() => {
+    const lead = new Map<string, string>();
+    const hidden = new Set<string>();
+    const waiting = new Map<string, { id: string; text: string }>();
+    for (const m of messages ?? []) {
+      if (!m.replyTo) continue;
+      if (m.ack) waiting.set(m.replyTo, { id: m._id, text: m.text });
+      else {
+        const a = waiting.get(m.replyTo);
+        if (!a) continue;
+        waiting.delete(m.replyTo);
+        lead.set(m._id, a.text);
+        hidden.add(a.id);
+      }
+    }
+    return { lead, hidden };
+  }, [messages]);
+  // `spokeAt`: when their voice stopped (listen.ts); none for typed words.
+  const send = async (t: string, spokeAt?: number) => {
+    if (!t.trim()) return;
     setSendError(null);
     try {
-      await say({ text: words, speak: true, localTime: localTime() });
+      await talker.send(t, spokeAt);
     } catch (e) {
       setSendError("Couldn't send. Check your connection and try again.");
     }
   };
-  const mic = useListener(send);
+  const mic = useListener(send, talker.drafts);
   useEffect(() => {
     if (me?.outOfCredit && mic.on) mic.toggle();
   }, [me?.outOfCredit]);
@@ -153,6 +235,8 @@ function Coach() {
       if (m.role !== "coach") continue;
       // An ack ("Starting.") is played by the cue scheduler, right after the start tone.
       if (m.ack) continue;
+      // A streamed reply this page is fetching sentence by sentence already (talk.ts).
+      if (talker.isFetched(m)) continue;
       else {
         speak(m.text, m.audioUrl);
         if (!m.replyTo) notify("Coach", m.text);
@@ -296,8 +380,15 @@ function Coach() {
       {/* What's running now sits outside the scrolling cards, so it's never cut off. */}
       <section className="live">
         {cameraWish?.on && (
-          <Suspense fallback={<div className="camera-panel fine">Loading the camera…</div>}>
-            <CameraPanel facing={cameraWish.camera} onClose={() => void setCameraWish({ on: false })} />
+          <Suspense
+            fallback={
+              <div className="camera-panel fine">Loading the camera…</div>
+            }
+          >
+            <CameraPanel
+              facing={cameraWish.camera}
+              onClose={() => void setCameraWish({ on: false })}
+            />
           </Suspense>
         )}
         {current?.activities.map((a) => (
@@ -314,20 +405,44 @@ function Coach() {
             canListen={canListen}
             on={mic.on}
             onMic={() => {
-              unlockAudio();
+              if (!mic.on) playMicTone();
+              else unlockAudio();
               mic.toggle();
             }}
           />
         )}
-        {messages?.map((m) => (
-          <Message
-            key={m._id}
-            m={m}
-            xray={xrayOn}
-            onXray={() => setXrayFor(m._id)}
-          />
-        ))}
-        {mic.hearing && (
+        {ordered.map((m) =>
+          openers.hidden.has(m._id) ||
+          (m.replyTo && waitingWords.has(m.replyTo)) ||
+          unplayed.has(m._id) ? null : waitingWords.has(m._id) ? (
+            <div
+              key={m._id}
+              className="msg user hearing"
+              aria-label="Hearing you"
+            >
+              <span className="dots" aria-hidden>
+                <i />
+                <i />
+                <i />
+              </span>
+            </div>
+          ) : (
+            <Message
+              key={m._id}
+              m={m}
+              opener={openers.lead.get(m._id)}
+              xray={xrayOn}
+              timing={
+                m.role === "user" && m.clientId
+                  ? talker.timings[m.clientId]
+                  : undefined
+              }
+              model={m.role === "user" ? replyModel.get(m._id) : undefined}
+              onXray={() => setXrayFor(m._id)}
+            />
+          ),
+        )}
+        {(mic.hearing || sending) && !waitingWords.size && (
           <div className="msg user hearing" aria-label="Hearing you">
             <span className="dots" aria-hidden>
               <i />
@@ -386,7 +501,8 @@ function Coach() {
               type="button"
               className={mic.on ? "mic on" : "mic"}
               onClick={() => {
-                unlockAudio();
+                if (!mic.on) playMicTone();
+                else unlockAudio();
                 mic.toggle();
               }}
               aria-pressed={mic.on}
@@ -467,21 +583,50 @@ function Welcome({
 function Message({
   m,
   xray,
+  timing,
+  opener,
+  model,
   onXray,
 }: {
   m: Msg;
+  model?: string;
+  opener?: string;
   xray: boolean;
+  timing?: Timing;
   onXray: () => void;
 }) {
+  // An opener waiting for its reply looks like the start of that reply (App's `openers` joins
+  // them), so nothing moves when the reply arrives. Other acks ("Starting.") stay small.
+  if (m.ack && m.opener)
+    return (
+      <div className="msg coach">
+        <div>{m.text}</div>
+        {xray && (
+          <button
+            className="xray-btn"
+            style={{ visibility: "hidden" }}
+            tabIndex={-1}
+            aria-hidden
+          >
+            X-ray
+          </button>
+        )}
+      </div>
+    );
   if (m.ack) return <div className="ack">⚡ {m.text}</div>;
   return (
     <div className={`msg ${m.role}`}>
-      <div>{m.text}</div>
+      <div>
+        {opener && <span className="opener">{opener} </span>}
+        {m.text}
+      </div>
       {m.shows?.map((name) => (
         <ExercisePicture key={name} name={name} />
       ))}
-      {"routineCards" in m && m.routineCards?.map((c) => <SavedRoutineCard key={c._id} card={c} />)}
+      {"routineCards" in m &&
+        m.routineCards?.map((c) => <SavedRoutineCard key={c._id} card={c} />)}
       {m.share && <ShareButton url={m.share.url} label={m.share.label} />}
+      {xray && (timing || model) && <Latency t={timing} model={model} />}
       {xray && m.actions?.length ? (
         <div className="actions">{m.actions.join(" · ")}</div>
       ) : null}
@@ -490,6 +635,29 @@ function Message({
           X-ray
         </button>
       )}
+    </div>
+  );
+}
+
+/**
+ * X-ray: how long after their voice stopped (or they pressed send) each step happened on this
+ * page: the words came back, the opener started, the reply's first sentence started playing.
+ * Timed when the browser starts each sound, so the speakers' own delay isn't included.
+ */
+function Latency({ t, model }: { t?: Timing; model?: string }) {
+  const name = model
+    ? (model.split("/").pop() ?? model).replace(/^claude-/, "")
+    : null;
+  if (!t) return <div className="latency">{name}</div>;
+  const s = (at?: number) =>
+    at === undefined ? "…" : `${((at - t.spoke) / 1000).toFixed(2)}s`;
+  return (
+    <div className="latency">
+      {name ? `${name} · ` : ""}
+      {t.typed ? "sent" : "voice stopped"} →{" "}
+      {t.typed ? "" : `words ${s(t.words)} · `}
+      {t.opener !== undefined ? `opener ${s(t.opener)} · ` : ""}reply sound{" "}
+      {s(t.reply)}
     </div>
   );
 }
@@ -522,8 +690,20 @@ function ShareButton({ url, label }: { url: string; label: string }) {
       <button className="primary small" onClick={share}>
         {label}
       </button>
-      {copied === "yes" && <span className="muted">Link copied. Paste it in a text to send it.</span>}
-      {copied === "no" && <input className="share-url" readOnly value={url} onFocus={(e) => e.currentTarget.select()} aria-label="Link to send" />}
+      {copied === "yes" && (
+        <span className="muted">
+          Link copied. Paste it in a text to send it.
+        </span>
+      )}
+      {copied === "no" && (
+        <input
+          className="share-url"
+          readOnly
+          value={url}
+          onFocus={(e) => e.currentTarget.select()}
+          aria-label="Link to send"
+        />
+      )}
     </div>
   );
 }
@@ -552,26 +732,40 @@ function RoutineCard({ run }: { run: Run }) {
             `Step ${Math.min(run.item + 1, run.items.length)} of ${run.items.length}`}
         </span>
       </div>
-      <ol className="steps-list">
-        {run.items.map((it, i) => {
-          const state = i < run.item ? "done" : i === run.item ? "now" : "next";
-          const sets = Math.max(1, it.sets ?? 1);
-          return (
-            <li key={i} className={state}>
-              <span className="mark">{state === "done" ? "✓" : i + 1}</span>
-              <span className="what">{it.label}</span>
-              {state === "now" && sets > 1 && (
-                <span className="fine">
-                  set {run.set + 1} of {sets}
-                </span>
-              )}
-            </li>
-          );
-        })}
-      </ol>
-      {run.status === "waiting" && run.items[run.item] && (
-        <ExercisePicture name={run.items[run.item].label} />
-      )}
+      <div className="routine-body">
+        <ol className="steps-list">
+          {run.items.map((it, i) => {
+            const state =
+              i < run.item ? "done" : i === run.item ? "now" : "next";
+            const sets = Math.max(1, it.sets ?? 1);
+            return (
+              <li key={i} className={state}>
+                <span className="mark">{state === "done" ? "✓" : i + 1}</span>
+                <span className="what">{it.label}</span>
+                {/* By the exercise's name: the label adds the count ("…, five reps"), which no picture is saved under. */}
+                <div className="rpic small">
+                  <ExercisePicture name={it.canonical ?? it.exercise} />
+                </div>
+                {state === "now" && sets > 1 && (
+                  <span className="fine">
+                    set {run.set + 1} of {sets}
+                  </span>
+                )}
+              </li>
+            );
+          })}
+        </ol>
+        {/* Beside the list, not under it: the card sits in the top area, which is a third of the screen at most. */}
+        {run.status === "waiting" && run.items[run.item] && (
+          <div className="routine-now">
+            <ExercisePicture
+              name={
+                run.items[run.item].canonical ?? run.items[run.item].exercise
+              }
+            />
+          </div>
+        )}
+      </div>
       <div className="row end">
         {run.status === "waiting" && (
           <button className="primary" onClick={() => go("next")}>
@@ -663,37 +857,57 @@ function Stopwatch({ a }: { a: Doc<"activities"> }) {
 export type Picture = { urls: string[]; credit: string | null } | null;
 const pictures = new Map<string, Promise<Picture>>(); // one request per exercise per page load
 
-/** What the exercise looks like: a GIF, photos shown in turn, or a drawing. Nothing until it's ready. */
-export function ExercisePicture({ name, lookup }: { name: string; lookup?: (name: string) => Promise<Picture> }) {
-  const signedIn = useAction(api.images.forExercise);
-  // Pages without sign-in (the trainer's) pass their own lookup.
-  const get = useRef(lookup ? ({ name }: { name: string }) => lookup(name) : signedIn);
-  const [pic, setPic] = useState<Picture>(null);
+/**
+ * What the exercise looks like: a GIF, photos shown in turn, or a drawing. Nothing until it's
+ * ready. Signed in, it follows `images.current`, so a redraw the user asked the coach for
+ * (convex/images.ts, fixPicture) replaces it here; `images.forExercise` is called only to make
+ * the first one. Pages without sign-in (the trainer's) pass their own `lookup`.
+ */
+export function ExercisePicture({
+  name,
+  lookup,
+}: {
+  name: string;
+  lookup?: (name: string) => Promise<Picture>;
+}) {
+  const make = useAction(api.images.forExercise);
+  const live = useQuery(api.images.current, lookup ? "skip" : { name });
+  const [looked, setLooked] = useState<Picture>(null);
   const [frame, setFrame] = useState(0);
+  const key = name.trim().toLowerCase();
+  const needed = lookup ? true : live?.made === false;
   useEffect(() => {
-    let live = true;
-    const key = name.trim().toLowerCase();
+    if (!needed) return;
+    let on = true;
     let p = pictures.get(key);
     if (!p) {
-      p = get.current({ name }).catch(() => null);
+      p = (lookup ? lookup(name) : make({ name })).catch(() => null);
       pictures.set(key, p);
     }
-    void p.then((r) => live && setPic(r));
+    void p.then((r) => on && setLooked(r));
     return () => {
-      live = false;
+      on = false;
     };
-  }, [name]);
+  }, [key, needed]);
+  const pic = lookup ? looked : (live?.picture ?? null);
   useEffect(() => {
     if (!pic || pic.urls.length < 2) return;
     const t = setInterval(() => setFrame((f) => f + 1), 1000);
     return () => clearInterval(t);
   }, [pic]);
+  if (!pic && live?.fixing)
+    return (
+      <figure className="exercise-pic">
+        <figcaption>Drawing a new picture…</figcaption>
+      </figure>
+    );
   if (!pic) return null;
   // Credits look like "© Gym visual — https://gymvisual.com/".
   const [who, link] = pic.credit?.split(" — ") ?? [];
   return (
     <figure className="exercise-pic">
       <img src={pic.urls[frame % pic.urls.length]} alt={name} />
+      {live?.fixing && <figcaption>Drawing a new picture…</figcaption>}
       {who && (
         <figcaption>
           {link ? (
@@ -746,12 +960,12 @@ function Timer({ t }: { t: Doc<"timers"> }) {
               {resting
                 ? "Rest"
                 : waiting
-                ? "Get ready"
-                : per !== null
-                  ? secondSide
-                    ? "Side 2 of 2"
-                    : "Side 1 of 2"
-                  : t.label}
+                  ? "Get ready"
+                  : per !== null
+                    ? secondSide
+                      ? "Side 2 of 2"
+                      : "Side 1 of 2"
+                    : t.label}
             </div>
             <div className="num">
               {Math.floor(s / 60)}:{String(s % 60).padStart(2, "0")}

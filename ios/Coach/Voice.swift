@@ -160,10 +160,12 @@ final class Listener: ObservableObject {
     let req = SFSpeechAudioBufferRecognitionRequest()
     req.shouldReportPartialResults = true
     if recognizer.supportsOnDeviceRecognition { req.requiresOnDeviceRecognition = true }
-    req.contextualStrings = [
+    // The running routine's exercises come first: without them "glute bridge" was heard as
+    // "Blue Ridge" mid-routine (2026-11-24). Apple suggests at most 100 phrases.
+    req.contextualStrings = Array((SpeechHints.exercises + [
       "plank", "squat", "deadlift", "Romanian deadlift", "bench press", "overhead press", "RPE",
       "kettlebell", "burpee", "superset", "AMRAP", "reps", "sets", "what's next",
-    ]
+    ]).prefix(100))
     request = req
 
     let input = engine.inputNode
@@ -310,42 +312,15 @@ final class Listener: ObservableObject {
   }
 
   /// The same words, whatever the recognizer did to their spelling or punctuation since.
-  static func sameWords(_ a: String, _ b: String) -> Bool { words(a) == words(b) }
+  static func sameWords(_ a: String, _ b: String) -> Bool { EchoText.words(a) == EchoText.words(b) }
 
-  private static func words(_ s: String) -> [String] {
-    s.lowercased().replacingOccurrences(of: "\u{2019}", with: "'")
-      .split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "'" }).map { root(String($0)) }
-  }
-
-  /// One spelling per word, so the mic's copy of the coach matches its text: the reply says
-  /// "yesterday's" and "14th" where the recognizer hears "yesterday" and "14". Drops a possessive,
-  /// a plural s, and an ordinal ending on a number.
-  private static func root(_ w: String) -> String {
-    var w = w
-    if w.hasSuffix("'s") { w.removeLast(2) }
-    w = w.trimmingCharacters(in: CharacterSet(charactersIn: "'"))
-    if let r = w.range(of: #"^\d+(st|nd|rd|th)$"#, options: .regularExpression), r.lowerBound == w.startIndex {
-      w = String(w.prefix(while: \.isNumber))
-    } else if w.count > 3, w.hasSuffix("s"), !w.hasSuffix("ss") {
-      w.removeLast()
-    }
-    return w
-  }
-
-  /// What's left of `heard` after dropping the leading words that are the coach's echo.
-  static func userPart(_ heard: String, echo: String) -> String {
-    guard !echo.isEmpty else { return heard.trimmed }
-    let said = Set(words(echo))
-    let parts = heard.split(separator: " ").map(String.init)
-    var i = 0
-    while i < parts.count, words(parts[i]).allSatisfy({ said.contains($0) }) { i += 1 }
-    return parts[i...].joined(separator: " ")
-  }
+  /// What's left of `heard` after the leading part that is the coach's echo (EchoText.swift).
+  static func userPart(_ heard: String, echo: String) -> String { EchoText.userPart(heard, echo: echo) }
 
   private static let cutInWords: Set<String> = ["stop", "wait", "pause", "hold", "hang", "shh", "quiet", "enough", "no"]
   /// Enough of the user to stop the coach: two words, or one like "stop" or "wait".
   static func isCutIn(_ s: String) -> Bool {
-    let w = words(s)
+    let w = EchoText.words(s)
     return w.count >= 2 || (w.count == 1 && cutInWords.contains(w[0]))
   }
 
@@ -357,6 +332,12 @@ final class Listener: ObservableObject {
     for i in 0..<n { sum += data[i] * data[i] }
     return min(1, sqrt(sum / Float(n)) * 8)
   }
+}
+
+/// Exercise names the recognizer should expect, set by LiveWorkout from the running routine.
+@MainActor
+enum SpeechHints {
+  static var exercises: [String] = []
 }
 
 /// Plays the coach's voice: the ElevenLabs clip when there is one, else the on-device voice.

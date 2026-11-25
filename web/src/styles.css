@@ -72,6 +72,7 @@ button.icon:hover { color: var(--fg); background: #ffffff0d; }
 .dots i:nth-child(2) { animation-delay: 0.15s; } .dots i:nth-child(3) { animation-delay: 0.3s; }
 @keyframes dot { 0%, 100% { opacity: 0.3; transform: none; } 50% { opacity: 1; transform: translateY(-2px); } }
 .msg .actions { font-size: 12px; color: var(--muted); margin-top: 4px; }
+.msg .latency { font-size: 12px; margin-top: 4px; opacity: 0.75; font-variant-numeric: tabular-nums; }
 .xray-btn { font-size: 11px; padding: 1px 7px; margin-top: 5px; border-radius: 6px; background: transparent; color: var(--muted); }
 .ack { align-self: flex-start; font-size: 13px; color: var(--muted); }
 .ack::first-letter { color: var(--accent); }
@@ -273,6 +274,12 @@ button.xl:hover:not(:disabled) { transform: translateY(-2px); box-shadow: 0 18px
 .routine li.done .mark { background: var(--ok); border-color: var(--ok); color: #fff; }
 .routine li.done .what { text-decoration: line-through; }
 .routine li.now { color: var(--fg); font-weight: 600; }
+.routine-body { display: flex; gap: 12px; align-items: flex-start; }
+.routine-body .steps-list { flex: 1; min-width: 0; }
+.routine-now .exercise-pic img { width: min(120px, 28vw); }
+.routine li .rpic .exercise-pic img { width: 28px; border-radius: 6px; }
+.routine li .rpic figcaption { display: none; }
+.routine li.done .rpic { opacity: 0.5; }
 .routine li.now .mark { background: var(--accent); border-color: var(--accent); color: #fff; }
 
 /* exercise pictures. Gym visual's GIFs may be shown no larger than 180x180, with their credit. */
@@ -353,3 +360,14 @@ button.xl:hover:not(:disabled) { transform: translateY(-2px); box-shadow: 0 18px
 .gift-steps li:has(.rpic) { display: grid; grid-template-columns: auto 1fr; column-gap: 10px; align-items: center; }
 .gift-steps li .rpic { grid-row: span 3; }
 .rpic:empty, .rpic:not(:has(figure)) { display: none; }
+.rcard .rstep { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
+.rcard .rstep .rpic figcaption { display: none; }
+
+.rpic-edit { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 6px 10px; }
+.rpic-edit .rpic-ask, .rpic-edit .rpic-status { grid-column: 1 / -1; }
+.rpic-edit .exercise-pic img { width: 96px; border-radius: 10px; }
+.rpic-edit .exercise-pic figcaption { display: none; }
+.rpic-btns { display: flex; gap: 6px; }
+.rpic-ask { display: flex; gap: 6px; width: 100%; }
+.rpic-ask input { flex: 1; min-width: 0; }
+.rpic-status { color: var(--muted); font-size: 13px; }

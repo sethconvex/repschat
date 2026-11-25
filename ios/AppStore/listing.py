@@ -48,6 +48,9 @@ REVIEW_NOTES = """\
 Purpose and audience
 Coach is a workout coach you talk to, for people who train at home or at the gym and don't want to keep touching their phone between sets. You say what you're doing ("ten squats at 135", "starting my plank") and Coach logs the set, runs timers, tells you what's next and how long to rest, and remembers what you lifted before. It replaces a notebook, a timer app and a workout plan with one hands-free conversation.
 
+Screen recording
+A screen recording of the app in use is attached (about 3 minutes, with the coach's voice). It starts on a fresh install: signing up with an email code, planning two stretches, saving and running them as a routine, asking about form, the Today, History and Library tabs, and deleting the account from Settings (gear icon, then Delete account).
+
 Setup and main features
 No login is needed. On the first screen tap "Try it without an account". Then type in the "Tap the mic, or type…" box, or tap the orange mic button and speak:
 - "I'm doing core today. Give me three exercises." Coach plans a short workout.

@@ -156,6 +156,8 @@ export default defineSchema({
     userId: v.id("users"),
     clientId: v.string(),
     text: v.optional(v.string()),
+    // The model Jev picked while the words were transcribed (hear.ts); the turn uses it.
+    route: v.optional(v.object({ strong: v.boolean(), p: v.number() })),
     closed: v.boolean(),
   }).index("by_client", ["clientId"]),
 
@@ -247,6 +249,10 @@ export default defineSchema({
     files: v.array(v.id("_storage")),
     source: v.string(),
     credit: v.optional(v.string()),
+    /** What users said was wrong with earlier pictures (images.ts, fixPicture); every redraw avoids them all. */
+    complaints: v.optional(v.array(v.string())),
+    /** When a redraw started; cleared when it ends. One at a time per exercise. */
+    fixing: v.optional(v.number()),
   }).index("by_key", ["key"]),
 
   /** Exercise media libraries we can draw from, by name (see convex/images.ts). */
@@ -268,7 +274,8 @@ export default defineSchema({
   // A routine being run (convex/routineRun.ts): where it is, and its spoken transitions.
   routineRuns: defineTable({
     userId: v.id("users"),
-    routineId: v.id("routines"),
+    // None for steps the coach ran without saving (runRoutine with steps).
+    routineId: v.optional(v.id("routines")),
     name: v.string(),
     items: v.array(vRoutineItem),
     status: v.union(
@@ -394,6 +401,9 @@ export default defineSchema({
     // "One minute per side": the countdown covers both sides, says "Switch sides." after this
     // many seconds, and logs a set per side.
     perSideSec: v.optional(v.number()),
+    // The first side was ended early (switchSides): what it held. The countdown was moved so the
+    // second side has its full time from then.
+    firstSideSec: v.optional(v.number()),
     // A routine run's step (convex/routineRun.ts): when it ends, the run moves on.
     runId: v.optional(v.id("routineRuns")),
     // The follow-up line, written and recorded before the end (convex/timerFlow.ts). Used only
@@ -562,6 +572,8 @@ export default defineSchema({
     // made only once.
     parts: v.optional(v.array(v.object({ text: v.string(), audioUrl: v.optional(v.string()), ready: v.boolean(), claimed: v.optional(v.boolean()) }))),
     streaming: v.optional(v.boolean()),
+    // The model that wrote a streamed reply (turnSpeech.streamPart), for the X-ray.
+    model: v.optional(v.string()),
     at: v.number(),
   })
     .index("by_user_at", ["userId", "at"])

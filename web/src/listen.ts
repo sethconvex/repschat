@@ -1,7 +1,13 @@
 // The microphone. The page records the mic itself (with the browser's echo cancellation), finds
-// where each utterance starts and ends from its loudness, and sends the utterance as a WAV to
-// `hear.hear`, which transcribes it through the AI Gateway. The browser's own recognizer is
+// where each utterance starts and ends from its loudness, and streams it to ElevenLabs' realtime
+// transcription as it's spoken (live.ts) when the deployment has a key; otherwise, or when that
+// fails, it sends the utterance as a WAV to `hear.hear`, which transcribes it through the AI Gateway. The browser's own recognizer is
 // not used: its quality and speed vary by browser and it gave poor results.
+//
+// At a short pause (DRAFT_MS) the words so far are transcribed and handed to `onDraft`, which
+// starts the turn held on the server and asks Jev whether they're done (App.tsx). If Jev is sure,
+// the utterance ends right there, so the reply starts about half a second sooner than waiting
+// out END_MS; and when the pause does run out, those words are already transcribed.
 //
 // The mic stays open while the coach talks, so the user can cut in. The moment they start
 // talking, the coach's voice drops (duckSpeech). Through a speaker the mic can still hear the
@@ -13,22 +19,8 @@ import { useAction } from "convex/react";
 import { api } from "../../convex/_generated/api";
 import { audio, duckSpeech, isSpeaking, nowSaying, stopSpeech } from "./audio";
 
-const words = (s: string) => s.toLowerCase().replace(/[^a-z0-9' ]+/g, " ").split(/\s+/).filter(Boolean);
-const CUT_IN = new Set(["stop", "wait", "pause", "hold", "hang", "shh", "quiet", "enough", "no"]);
-
-/** What's left of `heard` after dropping the leading words that are the coach's own echo. */
-export function userPart(heard: string, echo: string): string {
-  const said = new Set(words(echo));
-  const parts = heard.trim().split(/\s+/);
-  let i = 0;
-  while (i < parts.length && words(parts[i]).every((w) => said.has(w))) i++;
-  return parts.slice(i).join(" ");
-}
-/** Enough of the user to stop the coach: two words, or one like "stop" or "wait". */
-const isCutIn = (part: string) => {
-  const w = words(part);
-  return w.length >= 2 || (w.length === 1 && CUT_IN.has(w[0]));
-};
+import { isCutIn, userPart } from "./echo";
+import { LivePool, type LiveUtterance } from "./live";
 
 export const canListen =
   typeof navigator !== "undefined" && !!navigator.mediaDevices?.getUserMedia && typeof AudioWorkletNode !== "undefined";
@@ -39,6 +31,10 @@ export const canListen =
 const FRAME_MS = 20;
 const START_FRAMES = 3;
 const END_MS = 800;
+// A pause this long sends a draft (see the top). Jev's probability that they're done at or above
+// DONE_P ends the utterance at once.
+const DRAFT_MS = 200;
+const DONE_P = 0.8;
 const PREROLL_MS = 400;
 const MIN_VOICED_MS = 240;
 const MAX_MS = 25_000;
@@ -101,13 +97,33 @@ function toWav(chunks: Float32Array[], rate: number): ArrayBuffer {
   return buf;
 }
 
-export function useListener(onFinal: (text: string) => void) {
+/** Jev's verdict on a draft, made by the transcription call itself (convex/hear.ts, `judge`). */
+/** `started`: the transcription call also started the held reply under `clientId` (`Drafts.startArgs`). */
+export type Judged = { clientId: string; p: number; sound: string | null; strong: boolean; started: boolean };
+
+export type Drafts = {
+  /** The words so far, at a short pause: Jev's probability they're done, or null for no draft. */
+  onDraft: (text: string, judged?: Judged) => Promise<number | null>;
+  /** They kept talking after a draft: it wasn't what they meant. */
+  onDraftStale: () => void;
+  /** The talk arguments for the transcription call to start a held reply with, or null for none (a reply is still due). */
+  startArgs: () => StartArgs | null;
+  /** Drop a held reply the transcription call started whose words went unused. */
+  dropStarted: (clientId: string) => void;
+};
+export type StartArgs = { speak?: boolean; localTime?: string; audio?: "phone" };
+
+/** `endedAt`: performance.now() when their voice stopped (the last loud frame), for the X-ray's timing. */
+export function useListener(onFinal: (text: string, endedAt: number) => void, drafts?: Drafts) {
   const [on, setOn] = useState(false); // the user wants the mic open
   const [hearing, setHearing] = useState(""); // shown while they talk and while it's transcribed
   const [error, setError] = useState<string | null>(null);
   const hear = useAction(api.hear.hear);
+  const liveToken = useAction(api.hear.liveToken);
   const final = useRef(onFinal);
   final.current = onFinal;
+  const draftsRef = useRef(drafts);
+  draftsRef.current = drafts;
   const stopRef = useRef<(() => void) | null>(null);
   const queue = useRef<Promise<void>>(Promise.resolve()); // transcripts are sent in the order spoken
   const inFlight = useRef(0);
@@ -126,6 +142,10 @@ export function useListener(onFinal: (text: string) => void) {
       src.connect(tap);
 
       const rate = c.sampleRate;
+      // Realtime transcription when the deployment has it (live.ts); each utterance takes a
+      // connection opened ahead, and its words come from there instead of an upload.
+      const pool = new LivePool(() => liveToken({}), rate);
+      let live: LiveUtterance | null = null;
       const frameLen = Math.round((rate * FRAME_MS) / 1000);
       let frame = new Float32Array(frameLen);
       let fill = 0;
@@ -136,33 +156,91 @@ export function useListener(onFinal: (text: string) => void) {
       let silentMs = 0;
       let voicedMs = 0;
       let ducked = false;
+      let lastVoiceAt = 0; // performance.now() of the last loud frame
+
+      // The draft for the current pause, with its transcript. Talking again clears it, so one
+      // that's still here when the pause runs out holds exactly these words.
+      // `stale`: they talked again after it. A draft whose utterance ended meanwhile still goes
+      // to Jev: the transcript usually takes longer than END_MS, and Jev's opener is still wanted.
+      let draft: { text: Promise<string>; stale: boolean } | null = null;
+      // `judge`: also ask Jev about these words, under this draft's clientId (convex/hear.ts).
+      // `stream`: the utterance's realtime connection: its words so far, sent as text. Without
+      // one, or when it fails or is late, the audio is uploaded and transcribed (convex/hear.ts).
+      const transcribe = (chunks: Float32Array[], quietMs: number, judge?: { clientId: string; start?: StartArgs }, stream?: LiveUtterance | null) => {
+        const endedAt = performance.now();
+        const seconds = chunks.reduce((n, x) => n + x.length, 0) / rate;
+        const upload = () => hear({ audio: toWav(chunks, rate), ...(judge ? { judge } : {}) });
+        const sent = stream
+          ? stream.commit().then(
+              (text) => {
+                console.info(`[live] words ${Math.round(performance.now() - endedAt + quietMs)}ms after speech ended: ${text}`);
+                return hear({ text, seconds, ...(judge ? { judge } : {}) });
+              },
+              (e) => {
+                console.warn("[live] no words, uploading instead:", e?.message ?? e);
+                return upload();
+              },
+            )
+          : upload();
+        return sent.then(
+          (r) => {
+            // How long after they stopped talking the words arrived (the model's share in brackets).
+            console.info(`[hear] ${Math.round(performance.now() - endedAt + quietMs)}ms after speech ended (model ${r.ms}ms): ${r.text}`);
+            return { text: r.text, started: !!r.started, judged: r.judged && judge ? { clientId: judge.clientId, ...r.judged, started: !!r.started } : undefined };
+          },
+          (e) => {
+            console.warn("transcription failed", e);
+            return { text: "", started: false, judged: undefined };
+          },
+        );
+      };
+      const sendDraft = () => {
+        console.info(`[draft] pause after ${voicedMs}ms of speech`);
+        // While the coach is talking the transcript may hold its echo, which Jev mustn't judge:
+        // then the words are filtered first and Jev asked after (talk.ts, startDraft).
+        const start = nowSaying() ? null : (draftsRef.current?.startArgs() ?? null);
+        const judge = nowSaying() ? undefined : { clientId: crypto.randomUUID(), ...(start ? { start } : {}) };
+        const heard = transcribe([...speech!], DRAFT_MS, judge, live);
+        const mine = { text: heard.then((h) => h.text), stale: false };
+        draft = mine;
+        void heard.then(async ({ text, judged, started }) => {
+          const echo = nowSaying();
+          const words = echo ? userPart(text, echo) : text;
+          // The held reply was started on these exact words: drop it if they aren't what's used.
+          const unused = !words || mine.stale || !draftsRef.current || !!echo;
+          if (started && unused && judge) draftsRef.current?.dropStarted(judge.clientId);
+          if (!words || mine.stale || !draftsRef.current) return;
+          const p = await draftsRef.current.onDraft(words, echo ? undefined : judged);
+          // Still the same pause, and Jev is sure they're done: end it now.
+          if (p !== null && p >= DONE_P && draft === mine && speech) {
+            console.info(`[draft] done at p=${p.toFixed(2)}, ${silentMs}ms into the pause`);
+            finish();
+          }
+        });
+      };
 
       const finish = () => {
         const chunks = speech;
         const voiced = voicedMs;
         const wasDucked = ducked;
+        const reuse = draft?.text ?? null;
+        const endedAt = lastVoiceAt || performance.now();
+        const stream = live;
+        live = null;
+        draft = null;
         speech = null;
         silentMs = 0;
         voicedMs = 0;
         ducked = false;
         if (!chunks || voiced < MIN_VOICED_MS) {
+          stream?.close();
           if (wasDucked) duckSpeech(false);
           if (!inFlight.current) setHearing("");
           return;
         }
         inFlight.current++;
-        const endedAt = performance.now();
-        const pending = hear({ audio: toWav(chunks, rate) }).then(
-          (r) => {
-            // How long after they stopped talking the words arrived (the model's share in brackets).
-            console.info(`[hear] ${Math.round(performance.now() - endedAt + END_MS)}ms after speech ended (model ${r.ms}ms): ${r.text}`);
-            return r.text;
-          },
-          (e) => {
-            console.warn("transcription failed", e);
-            return "";
-          },
-        );
+        const pending = reuse ?? transcribe(chunks, END_MS, undefined, stream).then((h) => h.text);
+        void pending.finally(() => stream?.close());
         queue.current = queue.current.then(async () => {
           const heard = await pending;
           inFlight.current--;
@@ -171,7 +249,7 @@ export function useListener(onFinal: (text: string) => void) {
           const text = echo ? userPart(heard, echo) : heard;
           if (text && (isCutIn(text) || !echo)) {
             if (isSpeaking()) stopSpeech();
-            final.current(text);
+            final.current(text, endedAt);
           } else if (wasDucked) duckSpeech(false); // only the coach's own echo: carry on
         });
       };
@@ -189,9 +267,11 @@ export function useListener(onFinal: (text: string) => void) {
           if (above >= START_FRAMES) {
             speech = [...preroll];
             preroll.length = 0;
+            live = pool.take();
+            for (const p of speech) live?.push(p);
             voicedMs = above * FRAME_MS;
+            lastVoiceAt = performance.now();
             above = 0;
-            setHearing("…");
             if (isSpeaking()) {
               duckSpeech(true);
               ducked = true;
@@ -200,10 +280,22 @@ export function useListener(onFinal: (text: string) => void) {
           return;
         }
         speech.push(f);
+        live?.push(f);
         if (level > Math.max(floor * 2, 0.008)) {
           voicedMs += FRAME_MS;
+          // The dots show once it's clearly speech, and not while the coach talks (it's usually
+          // the coach's own voice, which comes and goes): a cough or an echo doesn't flash them.
+          if (voicedMs >= MIN_VOICED_MS && voicedMs - FRAME_MS < MIN_VOICED_MS && !isSpeaking()) setHearing("…");
           silentMs = 0;
+          lastVoiceAt = performance.now();
+          // Talking again after a draft: it wasn't what they meant.
+          if (draft) {
+            draft.stale = true;
+            draft = null;
+            draftsRef.current?.onDraftStale();
+          }
         } else silentMs += FRAME_MS;
+        if (silentMs === DRAFT_MS && !draft && voicedMs >= MIN_VOICED_MS && draftsRef.current) sendDraft();
         if (silentMs >= END_MS || speech.length * FRAME_MS >= MAX_MS) finish();
       };
 
@@ -224,6 +316,9 @@ export function useListener(onFinal: (text: string) => void) {
       };
 
       stopRef.current = () => {
+        pool.stop();
+        live?.close();
+        live = null;
         tap.port.onmessage = null;
         src.disconnect();
         tap.disconnect();

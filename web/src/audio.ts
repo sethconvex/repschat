@@ -54,7 +54,10 @@ function finishedSaying(text: string) {
   audible.splice(audible.indexOf(text), 1);
   recent.push({ text, until: Date.now() + 2500 });
 }
-export const isSpeaking = () => speech.size > 0 || (typeof speechSynthesis !== "undefined" && speechSynthesis.speaking);
+const streaming = new Set<HTMLAudioElement>(); // fetched replies playing as they download
+export const isSpeaking = () => speech.size > 0 || streaming.size > 0 || (typeof speechSynthesis !== "undefined" && speechSynthesis.speaking);
+/** Changes when the user cuts in (stopSpeech): a reply fetched before then is dropped. */
+export const speechGeneration = () => generation;
 
 /** The user cut in: stop the reply that's playing and drop any queued behind it. Cues keep going. */
 export function stopSpeech() {
@@ -63,6 +66,10 @@ export function stopSpeech() {
     try {
       src.stop();
     } catch {}
+  });
+  streaming.forEach((el) => {
+    el.pause();
+    el.dispatchEvent(new Event("ended"));
   });
   if (typeof speechSynthesis !== "undefined") speechSynthesis.cancel();
   duckSpeech(false);
@@ -180,6 +187,28 @@ export function playCue(text: string) {
   return browserSay(text);
 }
 
+/**
+ * A soft tick when they turn the mic on. Browsers keep a page silent until it makes a sound in
+ * response to a tap: a tab whose first sound comes later, from a reply, can be muted. Played from
+ * the mic button's click, this is that first sound, and it tells them the mic is listening.
+ */
+export function playMicTone() {
+  unlockAudio();
+  const c = audio();
+  const t = c.currentTime + 0.01;
+  const o = c.createOscillator();
+  const g = c.createGain();
+  o.type = "sine";
+  o.frequency.setValueAtTime(880, t);
+  o.frequency.exponentialRampToValueAtTime(1320, t + 0.08);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(0.12, t + 0.01);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + 0.12);
+  o.connect(g).connect(c.destination);
+  o.start(t);
+  o.stop(t + 0.13);
+}
+
 /** Two short rising beeps: the timer started. */
 export function playStartTone() {
   toneAt(audio().currentTime + 0.02);
@@ -245,4 +274,110 @@ function browserSay(text: string): Promise<void> {
     u.onerror = done;
     speechSynthesis.speak(u);
   });
+}
+
+// ---------- replies fetched as they're made ----------
+// A reply's sentences come from the server's /speech route (convex/http.ts), each streamed from
+// the voice model as it's made. Where the browser can (MediaSource with MP3), a sentence starts
+// playing with its first bytes instead of after the whole clip has downloaded.
+const canStream = typeof MediaSource !== "undefined" && MediaSource.isTypeSupported("audio/mpeg");
+
+/**
+ * Queue one fetched sentence. `res` is the /speech response (null: nothing to say). Its x-text
+ * header holds the words, for the echo filter and for the browser's voice when there's no audio.
+ */
+export function speakFetched(res: Promise<Response | null>, onStart?: () => void) {
+  const gen = generation;
+  queue = queue.then(async () => {
+    const r = await res.catch(() => null);
+    if (!r) return;
+    if (gen !== generation) return void r.body?.cancel().catch(() => {});
+    const text = decodeURIComponent(r.headers.get("x-text") ?? "");
+    const wait = Math.max(0, busyUntil - audio().currentTime);
+    if (wait) await new Promise((ok) => setTimeout(ok, wait * 1000 + 150));
+    if (gen !== generation) return void r.body?.cancel().catch(() => {});
+    // Recorded already: /speech sends its URL (x-audio) rather than the audio.
+    const stored = r.headers.get("x-audio");
+    if (stored) {
+      const b = await load(stored);
+      if (gen !== generation) return;
+      onStart?.();
+      if (b) await play(b, 0, text, true);
+      else if (text) await browserSay(text);
+      return;
+    }
+    if (r.status === 204 || !r.body) {
+      onStart?.();
+      if (text) await browserSay(text);
+      return;
+    }
+    if (canStream) await playStream(r, text, onStart);
+    else {
+      const b = await audio().decodeAudioData(await r.arrayBuffer()).catch(() => null);
+      onStart?.();
+      if (b && gen === generation) await play(b, 0, text, true);
+    }
+  });
+  return queue;
+}
+
+async function playStream(r: Response, text: string, onStart?: () => void) {
+  const ms = new MediaSource();
+  const el = new Audio();
+  el.src = URL.createObjectURL(ms);
+  // Through the speech gain node, so the voice drops when the user starts talking (duckSpeech).
+  audio().createMediaElementSource(el).connect(speechNode());
+  await new Promise((ok) => ms.addEventListener("sourceopen", ok, { once: true }));
+  const sb = ms.addSourceBuffer("audio/mpeg");
+  const append = (b: Uint8Array) =>
+    new Promise<void>((ok) => {
+      sb.addEventListener("updateend", () => ok(), { once: true });
+      sb.appendBuffer(b as Uint8Array<ArrayBuffer>);
+    });
+  let began = false;
+  let stopped = false;
+  const ended = new Promise<void>((ok) =>
+    el.addEventListener(
+      "ended",
+      () => {
+        stopped = true;
+        streaming.delete(el);
+        if (began) {
+          finishedSaying(text);
+          if (--playing === 0) listeners.forEach((f) => f(false));
+        }
+        URL.revokeObjectURL(el.src);
+        ok();
+      },
+      { once: true },
+    ),
+  );
+  streaming.add(el);
+  const reader = r.body!.getReader();
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (stopped) {
+        reader.cancel().catch(() => {});
+        break;
+      }
+      if (value?.length) await append(value);
+      if (!began && (value?.length || done)) {
+        console.info(`[speech] playing as it streams: "${text.slice(0, 40)}"`);
+        began = true;
+        audible.push(text);
+        if (playing++ === 0) listeners.forEach((f) => f(true));
+        el.play().then(
+          () => onStart?.(),
+          () => el.dispatchEvent(new Event("ended")),
+        );
+      }
+      if (done) break;
+    }
+    if (!stopped && ms.readyState === "open") ms.endOfStream();
+  } catch (e) {
+    console.warn("streamed speech", e);
+    el.dispatchEvent(new Event("ended"));
+  }
+  await ended;
 }

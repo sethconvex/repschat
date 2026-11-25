@@ -170,7 +170,8 @@ export const release = internalMutation({
       return null;
     }
     // The reply said the step's line if a tool gave it the line; otherwise the routine says it now.
-    await playStep(ctx, run, run, { quiet: !!turn?.routineLine });
+    // A reply already said with its tool calls didn't carry the step's line (turns.ts, state).
+    await playStep(ctx, run, run, { quiet: !!turn?.routineLine && !turn.spokeWithTools });
     return null;
   },
 });
@@ -218,14 +219,15 @@ async function logUntimed(ctx: MutationCtx, run: Doc<"routineRuns">) {
 
 // ---------- starting ----------
 
-export async function startRun(ctx: MutationCtx, userId: Id<"users">, routine: Doc<"routines">, turnId?: Id<"turns">) {
+/** Run a saved routine, or steps with a name and no saved routine (`_id` left out). */
+export async function startRun(ctx: MutationCtx, userId: Id<"users">, routine: Pick<Doc<"routines">, "name" | "items" | "focus"> & { _id?: Id<"routines"> }, turnId?: Id<"turns">) {
   const old = await activeRun(ctx, userId);
   if (old) await stopRun(ctx, old);
   const workoutId = await ensureWorkout(ctx, userId);
-  await ctx.db.patch(workoutId, { routineId: routine._id, ...(routine.focus ? { focus: routine.focus } : {}) });
+  await ctx.db.patch(workoutId, { ...(routine._id ? { routineId: routine._id } : {}), ...(routine.focus ? { focus: routine.focus } : {}) });
   const runId = await ctx.db.insert("routineRuns", {
     userId,
-    routineId: routine._id,
+    ...(routine._id ? { routineId: routine._id } : {}),
     name: routine.name,
     items: routine.items,
     status: "preparing",
