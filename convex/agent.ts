@@ -282,17 +282,18 @@ const writeTools = {
       step: z.number().optional().describe("For next and skip: the step number they're on now, from the current state"),
       to: z.number().optional().describe("For goTo: the step number to go to"),
       set: z.number().optional().describe("For goTo: which set of that step, from 1; leave out for its first set"),
+      did: z
+        .object({ durationSec: z.number().optional(), reps: z.number().optional() })
+        .optional()
+        .describe("For next: what they said they did on this set (\"a minute on each side\": durationSec 60), logged in place of the countdown's time. Per side for a per-side step. Leave out when they didn't say."),
     }),
     outputSchema: done,
   }),
   adjustRoutineStep: createTool({
-    description: "Change the current routine step for this run (\"make it thirty seconds a side\", \"just two sets\"). The set starts over with the change.",
-    inputSchema: z.object({
-      durationSec: z.number().optional().describe("Per side if the step is per side"),
-      reps: z.number().optional(),
-      sets: z.number().optional(),
-      perSide: z.boolean().optional(),
-    }),
+    description:
+      "Change the routine step they're on, for this run: its time, reps, sets, sides, cues, or the rest between its sets (\"make it thirty seconds a side\", \"just two sets\", \"no rest between these\"). A new time or rep count starts the set over; a new rest applies from the next set.",
+    // Every field of a step but the exercise, so a change the user asks for always has a field.
+    inputSchema: zRoutineItem.omit({ exercise: true }),
     outputSchema: done,
   }),
   logBodyWeight: createTool({
@@ -538,6 +539,33 @@ function stepOutput(result: any, responseMessages: any[]) {
 const markNote = (agoMs: number) =>
   `The app marked the moment they spoke (${Math.round(agoMs / 1000)}s ago), in case they're starting something. startTimer and startStopwatch both count from that mark. If they aren't starting anything, ignore it.`;
 
+/**
+ * The context with each tool result moved up to just after the assistant message that called
+ * the tool. Something said while a turn runs is saved when it's said, which can be between a
+ * call and its result (turns.ts, beginGeneration). The provider wants the result right after the
+ * call, and the model should read the line as said after what the tools did.
+ */
+export function toolResultsAfterCalls<M extends { role: string; content: unknown }>(messages: M[]): M[] {
+  type Part = { type?: string; toolCallId?: string };
+  const parts = (m: M): Part[] => (Array.isArray(m.content) ? (m.content as Part[]) : []);
+  const callIds = (m: M) => (m.role === "assistant" ? parts(m).flatMap((p) => (p.type === "tool-call" && p.toolCallId ? [p.toolCallId] : [])) : []);
+  const answers = (m: M, ids: Set<string>) => m.role === "tool" && parts(m).some((p) => p.type === "tool-result" && ids.has(p.toolCallId ?? ""));
+  const out = [...messages];
+  for (let i = 0; i < out.length; i++) {
+    const ids = new Set(callIds(out[i]!));
+    if (!ids.size) continue;
+    // Results already right after the call stay; any found further on move up behind them.
+    let at = i + 1;
+    while (at < out.length && answers(out[at]!, ids)) at++;
+    for (let j = at + 1; j < out.length; j++) {
+      if (!answers(out[j]!, ids)) continue;
+      const [result] = out.splice(j, 1);
+      out.splice(at++, 0, result!);
+    }
+  }
+  return out;
+}
+
 export const generate = internalAction({
   args: { turnId: v.id("turns"), speak: v.optional(v.boolean()), localTime: v.optional(v.string()) },
   returns: v.null(),
@@ -717,6 +745,7 @@ async function generateOnce(
       ...agentOptions,
       // A window that starts at the same message for several turns, so it stays cached (turns.ts, historySize).
       contextOptions: { ...agentOptions.contextOptions, recentMessages: t.history },
+      contextHandler: async (_ctx, { allMessages }) => toolResultsAfterCalls(allMessages),
       languageModel: convexGateway.messages(MODEL),
       // Built for each step. Saved answers first: a reused answer is never metered (or charged) again.
       languageModelMiddleware: (_ctx, call) => [

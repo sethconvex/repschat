@@ -284,6 +284,12 @@ export async function begin(ctx: MutationCtx, turnId: Id<"turns">) {
       ctx.db.get(t.userId),
       historySize(ctx, t.threadId, anchorOf(t)),
     ]);
+    // The call reads the thread up to the turn's latest message. Anchored on the last line said
+    // during the turn instead, it lost the tool results saved after that line, and the agent then
+    // dropped their tool calls as unanswered: on 2026-11-26 the model was told "No" after it had
+    // stopped the routine, couldn't see that it had, and said "I won't change anything yet".
+    // agent.ts (`toolResultsAfterCalls`) puts the line back after those results.
+    const anchor = mine.at(-1)?._id ?? anchorOf(t);
     const generation = mine.filter((m) => m.message?.role === "assistant").length;
     const markedAt = mark?.status === "pending" ? mark.startedAt : null;
     // The first call takes its opener just before it's sent (takeFirstOpener); later calls only
@@ -297,7 +303,7 @@ export async function begin(ctx: MutationCtx, turnId: Id<"turns">) {
     const heard = norm((t.streamed ?? []).join(" "));
     const unsaid = t.replied ? [] : mine.filter(saysSomething).map((m) => norm(m.text ?? "")).filter((x) => x && !heard.includes(x));
     const settings = settingsFor(user);
-    return { userId: t.userId, threadId: t.threadId, promptMessageId: anchorOf(t), generation, markedAt, spoken, startedAt: t._creationTime, unsaid, settings, streams: !!t.streams, history };
+    return { userId: t.userId, threadId: t.threadId, promptMessageId: anchor, generation, markedAt, spoken, startedAt: t._creationTime, unsaid, settings, streams: !!t.streams, history };
 }
 
 
@@ -422,6 +428,7 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
       action: i.action,
       ...(i.step !== undefined ? { step: i.step } : {}),
       ...(i.to !== undefined ? { to: i.to } : {}),
+      ...(i.did ? { did: i.did } : {}),
       turnId: t._id,
       ...(mark?.status === "pending" ? { startsAt: mark.startedAt } : {}),
     });
