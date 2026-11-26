@@ -33,6 +33,17 @@ export function localDay(at: number, utcOffsetMin?: number) {
   return new Date(at + (utcOffsetMin ?? 0) * 60_000).toISOString().slice(0, 10);
 }
 
+/**
+ * A logged day as the coach reads it: the date (what editSet's `day` takes) with how long ago it
+ * was, "2026-11-25 (yesterday, Wednesday)". Bare dates left the model to work out which day was
+ * yesterday, and it once told the user yesterday's sessions were today's.
+ */
+export function dayLabel(day: string, now: number, utcOffsetMin?: number) {
+  const ago = Math.round((Date.parse(localDay(now, utcOffsetMin)) - Date.parse(day)) / DAY);
+  const weekday = new Date(`${day}T12:00:00Z`).toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" });
+  return `${day} (${ago === 0 ? "today" : ago === 1 ? "yesterday" : `${ago} days ago`}, ${weekday})`;
+}
+
 /** When the user's calendar day `day` begins, as a time. */
 function dayStart(day: string, utcOffsetMin?: number) {
   return Date.parse(`${day}T00:00:00Z`) - (utcOffsetMin ?? 0) * 60_000;
@@ -1061,7 +1072,8 @@ export const toolHistory = internalQuery({
       const day = localDay(s.at, offset);
       byDay.set(day, [...(byDay.get(day) ?? []), s]);
     }
-    return [...byDay].map(([day, rows]) => `${day}: ${summarizeSets(rows.reverse()).join("; ")}`).join("\n");
+    const now = Date.now();
+    return [...byDay].map(([day, rows]) => `${dayLabel(day, now, offset)}: ${summarizeSets(rows.reverse()).join("; ")}`).join("\n");
   },
 });
 
@@ -1206,7 +1218,7 @@ export async function coachContextFor(ctx: QueryCtx, userId: Id<"users">, since?
       goals,
       cameraSets,
       stopwatches: activities.map((a) => `${a.exercise}, running ${Math.round((now - a.startedAt) / 1000)}s`),
-      recentDays: [...byDay].map(([day, rows]) => `${day}: ${summarizeSets(rows.reverse()).join("; ")}`),
+      recentDays: [...byDay].map(([day, rows]) => `${dayLabel(day, now, offset)}: ${summarizeSets(rows.reverse()).join("; ")}`),
       routines: routines.map(describeRoutine),
       thisTurn: since === undefined ? [] : summarizeSets(recentSets.filter((s) => s.at >= since).reverse()),
       lastBodyWeight: lastWeight
@@ -1263,10 +1275,15 @@ export const toolRoutine = internalMutation({
     set: v.optional(v.number()),
     startsAt: v.optional(v.number()),
     turnId: v.optional(v.id("turns")),
+    did: v.optional(v.object({ durationSec: v.optional(v.number()), reps: v.optional(v.number()) })),
+    // When the words with `did` were said, for a caller with no turn (convex/inbox/tools.ts).
+    saidAt: v.optional(v.number()),
   },
   returns: v.string(),
-  handler: async (ctx, { userId, action, step, to, set, startsAt, turnId }) =>
+  handler: async (ctx, { userId, action, step, to, set, startsAt, turnId, did, saidAt }) =>
     await routineControl(ctx, userId, action, {
+      ...(did ? { did } : {}),
+      ...(saidAt !== undefined ? { saidAt } : {}),
       ...(turnId ? { turnId } : {}),
       ...(step !== undefined ? { item: step } : {}),
       ...(to !== undefined ? { to } : {}),
@@ -1276,7 +1293,9 @@ export const toolRoutine = internalMutation({
 });
 
 export const toolAdjustRoutineStep = internalMutation({
-  args: { ...vUser, durationSec: v.optional(v.number()), reps: v.optional(v.number()), sets: v.optional(v.number()), perSide: v.optional(v.boolean()) },
+  // Every field a routine step has but its exercise (schema.ts, vRoutineItem), so the coach can
+  // change anything about the step it's on, rest included.
+  args: { ...vUser, ...vRoutineItem.omit("exercise").fields },
   returns: v.string(),
   handler: async (ctx, { userId, ...change }) => await adjustRoutine(ctx, userId, change),
 });

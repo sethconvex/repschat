@@ -67,6 +67,7 @@ import type * as reps from "../reps.js";
 import type * as review from "../review.js";
 import type * as router from "../router.js";
 import type * as routineRun from "../routineRun.js";
+import type * as sessionShare from "../sessionShare.js";
 import type * as settings from "../settings.js";
 import type * as speechProbe from "../speechProbe.js";
 import type * as talk from "../talk.js";
@@ -148,6 +149,7 @@ declare const fullApi: ApiFromModules<{
   review: typeof review;
   router: typeof router;
   routineRun: typeof routineRun;
+  sessionShare: typeof sessionShare;
   settings: typeof settings;
   speechProbe: typeof speechProbe;
   talk: typeof talk;
@@ -204,4 +206,5 @@ export declare const components: {
   agentReview: import("../agentReview/_generated/component.js").ComponentApi<"agentReview">;
   agentLog: import("@convex-dev/agent/log/_generated/component.js").ComponentApi<"agentLog">;
   agentLogPool: import("@convex-dev/workpool/_generated/component.js").ComponentApi<"agentLogPool">;
+  agatha: import("@convex-marketplace/agatha/_generated/component.js").ComponentApi<"agatha">;
 };

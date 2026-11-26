@@ -74,6 +74,7 @@ const WRITES: Record<Exclude<WriteTool, "startTimer" | "startStopwatch" | "sayIf
     await ctx.runMutation(internal.library.toolAddExercise, { userId, ...i });
     return `Added ${i.name} to the library.`;
   },
+  shareWorkout: (ctx, userId, i, c) => ctx.runMutation(internal.sessionShare.toolShareWorkout, { userId, toolCallId: c.toolCallId, ...i }),
   trainerLink: (ctx, userId, i, c) => ctx.runMutation(internal.assign.toolTrainerLink, { userId, toolCallId: c.toolCallId, ...i }),
   shareRoutine: (ctx, userId, i, c) => ctx.runMutation(internal.gifts.toolShareRoutine, { userId, toolCallId: c.toolCallId, ...i }),
   saveRoutine: async (ctx, userId, i, c) => {
@@ -90,13 +91,16 @@ const WRITES: Record<Exclude<WriteTool, "startTimer" | "startStopwatch" | "sayIf
   },
   runRoutine: (ctx, userId, i) =>
     ctx.runMutation(internal.training.toolRunRoutine, { userId, ...(i.routineName ? { routineName: i.routineName } : {}), ...(i.steps?.length ? { steps: i.steps } : {}) }),
-  routine: (ctx, userId, i) =>
+  routine: async (ctx, userId, i, c) =>
     ctx.runMutation(internal.training.toolRoutine, {
       userId,
+      // When the words this reply answers arrived: `did` corrects sets logged since then.
+      ...(i.did ? { saidAt: (await ctx.db.query("coachTurns").withIndex("by_thread", (q) => q.eq("threadId", c.threadId)).unique())?.at } : {}),
       action: i.action,
       ...(i.set !== undefined ? { set: i.set } : {}),
       ...(i.step !== undefined ? { step: i.step } : {}),
       ...(i.to !== undefined ? { to: i.to } : {}),
+      ...(i.did ? { did: i.did } : {}),
     }),
   adjustRoutineStep: (ctx, userId, i) => ctx.runMutation(internal.training.toolAdjustRoutineStep, { userId, ...i }),
   logBodyWeight: (ctx, userId, i) => ctx.runMutation(internal.training.toolLogBodyWeight, { userId, ...i }),
@@ -155,6 +159,7 @@ export const removeSet = writeTool("removeSet");
 export const startWorkout = writeTool("startWorkout");
 export const endWorkout = writeTool("endWorkout");
 export const addExercise = writeTool("addExercise");
+export const shareWorkout = writeTool("shareWorkout");
 export const trainerLink = writeTool("trainerLink");
 export const shareRoutine = writeTool("shareRoutine");
 export const saveRoutine = writeTool("saveRoutine");

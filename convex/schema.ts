@@ -492,6 +492,24 @@ export default defineSchema({
   }).index("by_token", ["tokenHash"]),
   // A link the user sends their trainer (convex/assign.ts): the trainer writes the week's
   // assignments on /assign/<token>, and they become a routine in the user's chat.
+  // A workout overview sent by link (sessionShare.ts): a copy of the workout as it was when shared.
+  workoutShares: defineTable({
+    userId: v.id("users"),
+    workoutId: v.id("workouts"),
+    tokenHash: v.string(),
+    expiresAt: v.number(),
+    fromName: v.optional(v.string()),
+    toName: v.optional(v.string()),
+    // What the user asked to tell them, in their words.
+    note: v.optional(v.string()),
+    // "Thursday, November 26", by the user's clock.
+    day: v.string(),
+    focus: v.optional(v.string()),
+    routineName: v.optional(v.string()),
+    length: v.optional(v.string()),
+    exercises: v.array(v.object({ exercise: v.string(), sets: v.array(v.string()) })),
+  }).index("by_token", ["tokenHash"]),
+
   trainerLinks: defineTable({
     userId: v.id("users"),
     tokenHash: v.string(),
@@ -770,6 +788,9 @@ export default defineSchema({
     clientId: v.string(),
     pick: v.optional(v.union(v.literal("fast"), v.literal("strong"))),
     kept: v.optional(v.boolean()),
+    // When these words became the turn's: a routine "next" with what they did corrects sets
+    // logged since then (routineRun.ts, correctLoggedSince).
+    at: v.optional(v.number()),
   }).index("by_thread", ["threadId"]),
   followUpHolds: defineTable({
     threadId: v.string(),

@@ -203,6 +203,31 @@ function nextPos(run: Doc<"routineRuns">, pos: Pos): Pos {
   return it && pos.set + 1 < setsOf(it) ? { item: pos.item, set: pos.set + 1 } : { item: pos.item + 1, set: 0 };
 }
 
+/** What the user said they did on a step (`routine next`), per side when the step is per side. */
+export type Did = { durationSec?: number; reps?: number };
+
+/** Log a set of `it` as the user described it: one set per side for a per-side step. */
+async function logDid(ctx: MutationCtx, run: Doc<"routineRuns">, it: Item, did: Did) {
+  const fields = {
+    exercise: it.exercise,
+    ...(did.durationSec ? { durationSec: did.durationSec } : {}),
+    ...(did.reps ? { reps: did.reps } : !did.durationSec && it.reps ? { reps: it.reps } : {}),
+    ...(it.weight ? { weight: it.weight, weightUnit: it.weightUnit } : {}),
+  };
+  if (!it.perSide) return void (await addSets(ctx, run.userId, fields));
+  await addSets(ctx, run.userId, { ...fields, side: "left" });
+  await addSets(ctx, run.userId, { ...fields, side: "right" });
+}
+
+/** The routine's sets logged since `since`, changed to what they said they did. Returns how many. */
+async function correctLoggedSince(ctx: MutationCtx, run: Doc<"routineRuns">, since: number, did: Did) {
+  const rows = await ctx.db.query("sets").withIndex("by_user_at", (q) => q.eq("userId", run.userId).gte("at", since)).collect();
+  const names = new Set(run.items.map((i) => i.exercise));
+  const mine = rows.filter((r) => names.has(r.exercise));
+  for (const r of mine) await ctx.db.patch(r._id, { ...(did.durationSec ? { durationSec: did.durationSec } : {}), ...(did.reps ? { reps: did.reps } : {}) });
+  return mine.length;
+}
+
 /** Log a step with no countdown (reps) as done. */
 async function logUntimed(ctx: MutationCtx, run: Doc<"routineRuns">) {
   const it = run.items[run.item];
@@ -321,7 +346,7 @@ export async function control(
   ctx: MutationCtx,
   userId: Id<"users">,
   action: Action,
-  opts: { item?: number; startsAt?: number; to?: number; set?: number; turnId?: Id<"turns"> } = {},
+  opts: { item?: number; startsAt?: number; to?: number; set?: number; turnId?: Id<"turns">; did?: Did; saidAt?: number } = {},
 ): Promise<string> {
   const run = await activeRun(ctx, userId);
   if (!run) return "No routine is running.";
@@ -337,8 +362,22 @@ export async function control(
   switch (action) {
     case "next":
     case "skip": {
-      if (run.status === "waiting" && action === "next") await logUntimed(ctx, run);
-      await stopCurrentTimer(ctx, run, action === "next"); // "next" keeps the time held
+      if (action === "next" && opts.did && here) {
+        // The set they described ended and logged itself after they spoke (the reply's write
+        // can come seconds later): correct those sets and stay on the set that's running. Moving
+        // on would log their words against a set they haven't done and skip it.
+        // Since the words with `did` were said: the turn's start, or `saidAt` from the engine.
+        const turn = opts.turnId ? await ctx.db.get(opts.turnId) : null;
+        const since = turn?.startedAt ?? opts.saidAt;
+        const fixed = since !== undefined ? await correctLoggedSince(ctx, run, since, opts.did) : 0;
+        if (fixed) return `Their set had already ended and logged itself; changed its ${fixed} logged side${fixed === 1 ? "" : "s"} to what they said. The routine carries on with ${describePos(run)}.`;
+        // They said what they did: log that, not the countdown's time so far.
+        await stopCurrentTimer(ctx, run, false);
+        await logDid(ctx, run, here, opts.did);
+      } else {
+        if (run.status === "waiting" && action === "next") await logUntimed(ctx, run);
+        await stopCurrentTimer(ctx, run, action === "next"); // "next" keeps the time held
+      }
       await playStep(ctx, run, nextPos(run, run), { turnId: opts.turnId });
       const after = (await ctx.db.get(run._id))!;
       if (opts.turnId && after.heldFor === opts.turnId) return await announce(ctx, after, opts.turnId);
@@ -372,20 +411,28 @@ export async function control(
   }
 }
 
-/** Change the current step ("make it thirty seconds a side") and start it over. */
-export async function adjust(
-  ctx: MutationCtx,
-  userId: Id<"users">,
-  change: { durationSec?: number; reps?: number; sets?: number; perSide?: boolean },
-): Promise<string> {
+/** Change any field of the step the run is on ("make it thirty seconds a side", "no rest between these"), for this run. */
+export async function adjust(ctx: MutationCtx, userId: Id<"users">, change: Partial<Omit<Item, "exercise">>): Promise<string> {
   const run = await activeRun(ctx, userId);
   if (!run || run.status === "preparing") return "No routine is running.";
-  const items = run.items.map((it, i) => (i === run.item ? { ...it, ...change } : it));
+  const before = run.items[run.item];
+  if (!before) return "The routine is at its end; nothing to change.";
+  const after = { ...before, ...change };
+  const items = run.items.map((it, i) => (i === run.item ? after : it));
   await ctx.db.patch(run._id, { items });
   const updated = { ...run, items };
+  const what = `Changed ${before.exercise} to ${phrase(after)}${after.restSec !== undefined ? `, ${after.restSec ? `${spokenDuration(after.restSec)} rest` : "no rest"} between sets` : ""} for this run`;
+  if (run.status === "paused") return `${what}.`;
+  // A new time, rep count or side split changes the countdown, so the set starts over. A new rest
+  // (or sets, notes, cues) leaves a set under way alone; during the rest before a set, the
+  // set is timed again from now with the new rest (`playStep`, `restMs`).
+  const timer = run.timerId ? await ctx.db.get(run.timerId) : null;
+  const resting = !!timer && timer.startedAt > Date.now();
+  const countdown = (["durationSec", "reps", "perSide"] as const).some((k) => k in change && change[k] !== before[k]);
+  if (!countdown && !resting) return `${what}; it applies from the next set.`;
   await stopCurrentTimer(ctx, run, false);
-  if (run.status !== "paused") await playStep(ctx, updated, run, { quiet: true });
-  return `Changed ${run.items[run.item]?.exercise} to ${phrase(items[run.item]!)} for this run${run.status === "paused" ? "" : "; this set starts over"}.`;
+  await playStep(ctx, updated, run, { quiet: true });
+  return `${what}; ${countdown ? "this set starts over" : "the next set is timed from now with the new rest"}.`;
 }
 
 function describePos(run: Doc<"routineRuns">) {

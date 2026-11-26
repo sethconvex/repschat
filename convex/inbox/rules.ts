@@ -49,10 +49,12 @@ export function replyOptionsFrom(user: Doc<"users"> | null, inRoutine: boolean, 
  */
 export async function writeTurn(mctx: MutationCtx, threadId: string, next: { clientId: string; kept?: boolean }) {
   const turn = await mctx.db.query("coachTurns").withIndex("by_thread", (q) => q.eq("threadId", threadId)).unique();
-  const pick = turn?.clientId === next.clientId ? turn.pick : undefined;
+  const same = turn?.clientId === next.clientId;
+  const pick = same ? turn.pick : undefined;
+  const at = same && turn.at !== undefined ? turn.at : Date.now();
   // `patch` removes a field set to undefined; `insert` gets only the fields that are set.
-  if (turn) await mctx.db.patch(turn._id, { clientId: next.clientId, kept: next.kept, pick });
-  else await mctx.db.insert("coachTurns", { threadId, clientId: next.clientId, ...(next.kept === undefined ? {} : { kept: next.kept }) });
+  if (turn) await mctx.db.patch(turn._id, { clientId: next.clientId, kept: next.kept, pick, at });
+  else await mctx.db.insert("coachTurns", { threadId, clientId: next.clientId, at, ...(next.kept === undefined ? {} : { kept: next.kept }) });
 }
 
 export function coachOn(toolNames: () => string[]) {

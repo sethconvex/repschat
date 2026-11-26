@@ -178,6 +178,15 @@ export const writeTools = {
       names: z.array(z.string()).optional().describe("The routines to show; leave out for all of them"),
     }),
   }),
+  shareWorkout: spec({
+    description:
+      "Make a link to an overview of a workout they did (each exercise and its sets as logged, the routine and how long it took), when they want to send it to their trainer or anyone (\"send my trainer an overview of today's session\"). A button to send it appears under your reply; the user sends it. For a routine for someone to do, use shareRoutine instead.",
+    inputSchema: z.object({
+      toName: z.string().optional().describe("Who it's for, by first name, only if they said it"),
+      note: z.string().optional().describe("Anything they asked to tell them with it, in their words (\"the side plank felt hard on my left shoulder\")"),
+      day: z.string().optional().describe("The workout's day (YYYY-MM-DD) as \"Previous 14 days\" lists it; leave out for the latest workout"),
+    }),
+  }),
   trainerLink: spec({
     description:
       "A link for the user's own trainer or physical therapist to set the week's assignments, or turn such links off. The trainer writes the assignments on the page, and they arrive in this chat as a routine. A button to send it appears under your reply; the user sends it.",
@@ -213,16 +222,17 @@ export const writeTools = {
       step: z.number().optional().describe("For next and skip: the step number they're on now, from the current state"),
       to: z.number().optional().describe("For goTo: the step number to go to"),
       set: z.number().optional().describe("For goTo: which set of that step, from 1; leave out for its first set"),
+      did: z
+        .object({ durationSec: z.number().optional(), reps: z.number().optional() })
+        .optional()
+        .describe("For next: what they said they did on this set (\"a minute on each side\": durationSec 60), logged in place of the countdown's time. Per side for a per-side step. Leave out when they didn't say."),
     }),
   }),
   adjustRoutineStep: spec({
-    description: "Change the current routine step for this run (\"make it thirty seconds a side\", \"just two sets\"). The set starts over with the change.",
-    inputSchema: z.object({
-      durationSec: z.number().optional().describe("Per side if the step is per side"),
-      reps: z.number().optional(),
-      sets: z.number().optional(),
-      perSide: z.boolean().optional(),
-    }),
+    description:
+      "Change the routine step they're on, for this run: its time, reps, sets, sides, cues, or the rest between its sets (\"make it thirty seconds a side\", \"just two sets\", \"no rest between these\"). A new time or rep count starts the set over; a new rest applies from the next set.",
+    // Every field of a step but the exercise, so a change the user asks for always has a field.
+    inputSchema: zRoutineItem.omit({ exercise: true }),
   }),
   logBodyWeight: spec({
     description: "Record the user's body weight. Also saved to Apple Health.",
@@ -297,7 +307,7 @@ export const writeTools = {
 export const waitTools = {
   lookAtCamera: spec({
     description:
-      "Look at one picture from the phone's camera, from now or up to a minute ago, when the joint numbers in the state can't answer: form details like a rounded back or head position, what's in view, equipment. The phone asks the user first and sends nothing unless they say yes or tap Allow, so in the same reply say what you'd like to look at and that they can say yes. Returns the picture, or that they said no.",
+      "Look at one picture from the phone's camera, from now or up to a minute ago, when the joint numbers in the state can't answer: form details like a rounded back or head position, what's in view, equipment. The phone asks the user out loud and with an Allow card, and sends nothing unless they say yes, so your reply only says what you'd like to look at, in a few words. Returns the picture, or that they said no.",
     inputSchema: z.object({
       secondsAgo: z.number().min(0).max(60).optional().describe("When to look, in seconds before the user's last words; leave out for the moment they spoke"),
       question: z.string().describe("What you're looking for, e.g. \"Does their lower back round at the bottom of the squat?\""),

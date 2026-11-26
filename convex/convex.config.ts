@@ -13,6 +13,7 @@ import aiBudget from "@convex-dev/ai-budget/convex.config";
 import agentReview from "./agentReview/convex.config";
 import agentLog from "@convex-dev/agent/log/convex.config";
 import workpool from "@convex-dev/workpool/convex.config";
+import agatha from "@convex-marketplace/agatha/convex.config.js";
 
 const app = defineApp({
   env: {
@@ -50,5 +51,7 @@ app.use(agentReview);
 // the pool its model calls and action tools run on.
 app.use(agentLog);
 app.use(workpool, { name: "agentLogPool" });
+// Agatha's deploy-time code review: no tables, one action (`npx agatha-push`).
+app.use(agatha);
 
 export default app;

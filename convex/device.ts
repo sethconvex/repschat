@@ -7,7 +7,10 @@
 import { v, type Infer } from "convex/values";
 import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
-import { internalMutation, internalQuery, mutation, query, type MutationCtx } from "./_generated/server";
+import { internalAction, internalMutation, internalQuery, mutation, query, type MutationCtx } from "./_generated/server";
+import { postAppLine } from "./appLines";
+import { cueClip } from "./coach";
+import { LOOK_ASK } from "./voices";
 import { requireUserId } from "./users";
 import { recordTrace } from "./xray";
 import { describe as describeHeartRate, FRESH_MS, latestHeartRate } from "./heartRate";
@@ -45,11 +48,11 @@ export const request = internalMutation({
     // call: drafts, a held turn and the model's own time put the call seconds after they spoke,
     // and the phone then sent a picture of them already moving on.
     if (kind === "lookAtCamera") {
-      const said = (await ctx.db.query("messages").withIndex("by_user_at", (q) => q.eq("userId", t.userId).gte("at", at - 120_000)).collect())
-        .filter((m) => m.role === "user")
-        .at(-1);
+      // When the words this reply answers arrived (inbox/rules.ts, writeTurn).
+      const turn = threadId ? await ctx.db.query("coachTurns").withIndex("by_thread", (q) => q.eq("threadId", threadId)).unique() : null;
+      const saidAt = turn?.at !== undefined && turn.at > at - 120_000 ? turn.at : at;
       const ago = typeof input?.secondsAgo === "number" ? Math.min(60, Math.max(0, input.secondsAgo)) : 0;
-      input = { ...(input ?? {}), atMs: (said?.at ?? at) - ago * 1000 };
+      input = { ...(input ?? {}), atMs: saidAt - ago * 1000 };
     }
     const requestId = await ctx.db.insert("deviceRequests", {
       userId: t.userId,
@@ -66,6 +69,9 @@ export const request = internalMutation({
       await settle(ctx, r, "answered", "Looking at camera pictures isn't turned on for this user. Coach from the joint numbers in the state instead.");
       return at;
     }
+    // The app asks out loud, beside the Allow card, so the model's reply only says it'd like
+    // to look. When the model asked itself, the ask and what it saw ran together in one reply.
+    if (kind === "lookAtCamera") await ctx.scheduler.runAfter(0, internal.device.askToLook, { requestId });
     // A fresh reading from the watch answers now; the workflow keeps the event until it waits.
     const hr = kind === "readHeartRate" ? await latestHeartRate(ctx, t.userId) : null;
     if (hr && at - hr.at < FRESH_MS) {
@@ -217,5 +223,41 @@ export const pending = query({
       .withIndex("by_user_status", (q) => q.eq("userId", userId).eq("status", "waiting"))
       .take(10);
     return rows.map(({ _id, kind, at, expiresAt, input }) => ({ _id, kind, at, expiresAt, ...(input !== undefined ? { input } : {}) }));
+  },
+});
+
+/** Say the camera ask (`LOOK_ASK`) in the user's voice while the look still waits for an answer. */
+export const askToLook = internalAction({
+  args: { requestId: v.id("deviceRequests") },
+  returns: v.null(),
+  handler: async (ctx, { requestId }) => {
+    const userId = await ctx.runQuery(internal.device.waitingFor, { requestId });
+    if (!userId) return null;
+    const voiceId: string | null = await ctx.runQuery(internal.users.voiceOf, { userId });
+    const audioUrl = await cueClip(ctx, voiceId, LOOK_ASK).catch(() => null);
+    await ctx.runMutation(internal.device.postAsk, { requestId, ...(audioUrl ? { audioUrl } : {}) });
+    return null;
+  },
+});
+
+/** The user of a camera look still waiting for their yes, or null once it's answered. */
+export const waitingFor = internalQuery({
+  args: { requestId: v.id("deviceRequests") },
+  returns: v.union(v.id("users"), v.null()),
+  handler: async (ctx, { requestId }) => {
+    const r = await ctx.db.get(requestId);
+    return r?.status === "waiting" ? r.userId : null;
+  },
+});
+
+export const postAsk = internalMutation({
+  args: { requestId: v.id("deviceRequests"), audioUrl: v.optional(v.string()) },
+  returns: v.null(),
+  handler: async (ctx, { requestId, audioUrl }) => {
+    const r = await ctx.db.get(requestId);
+    // Answered while the clip was made (they tapped Allow): nothing to ask.
+    if (r?.status !== "waiting") return null;
+    await postAppLine(ctx, r.userId, { text: LOOK_ASK, ...(audioUrl ? { audioUrl } : {}) });
+    return null;
   },
 });

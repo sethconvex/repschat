@@ -175,6 +175,7 @@ const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/"/g, "&quot;").repl
 type Card = { title: string; description: string; image?: string } | null;
 const cards: Record<string, (ctx: ActionCtx, token: string) => Promise<Card>> = {
   "/gift/": (ctx, token) => ctx.runQuery(internal.gifts.card, { token }),
+  "/session/": (ctx, token) => ctx.runQuery(internal.sessionShare.card, { token }),
   "/assign/": async (ctx, token) => {
     const c = await ctx.runQuery(internal.assign.card, { token });
     if (!c) return null;
