@@ -11,6 +11,7 @@ import cloudflare from "@convex-marketplace/cloudflare/convex.config.js";
 import staticHosting from "@convex-dev/static-hosting/convex.config";
 import aiBudget from "@convex-dev/ai-budget/convex.config";
 import agentReview from "./agentReview/convex.config";
+import agatha from "@convex-marketplace/agatha/convex.config.js";
 
 const app = defineApp({
   env: {
@@ -44,5 +45,7 @@ app.use(staticHosting);
 app.use(aiBudget);
 // A model reviews recent turns for mistakes and slow spots (convex/review.ts).
 app.use(agentReview);
+// Agatha's deploy-time code review: no tables, one action (`npx agatha-push`).
+app.use(agatha);
 
 export default app;

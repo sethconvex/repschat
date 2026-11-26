@@ -17,6 +17,7 @@
     "@convex-dev/static-hosting": "^0.2.1",
     "@convex-dev/workflow": "^0.4.10",
     "@convex-dev/workpool": "^0.4.15",
+    "@convex-marketplace/agatha": "github:get-convex/marketplace#dist/agatha-component",
     "@convex-marketplace/cloudflare": "github:get-convex/marketplace#dist/cloudflare",
     "@convex-marketplace/elevenlabs": "github:get-convex/marketplace#dist/elevenlabs",
     "@convex-marketplace/resend": "github:get-convex/marketplace#dist/resend",
