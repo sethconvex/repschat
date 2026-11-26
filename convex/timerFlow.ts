@@ -11,7 +11,8 @@
 import { cancel, cleanup, vWorkflowId, WorkflowManager } from "@convex-dev/workflow";
 import { vResultValidator } from "@convex-dev/workpool";
 import { convexGateway } from "@convex-dev/ai-sdk-provider";
-import { generateText, wrapLanguageModel } from "ai";
+import { generateText, Output, wrapLanguageModel } from "ai";
+import { z } from "zod";
 import { v } from "convex/values";
 import { components, internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -444,6 +445,8 @@ export const followUpContext = internalQuery({
   },
 });
 
+const FollowUpLine = z.object({ say: z.string().describe("The one sentence said aloud, and nothing else") });
+
 /** The follow-up line: one short sentence from the model, then its speech. */
 async function composeFollowUp(
   ctx: ActionCtx,
@@ -469,6 +472,9 @@ async function composeFollowUp(
       }),
       providerOptions: { anthropic: { effort: "low" } },
       include: { requestBody: true },
+      // The line in a field of its own. As plain text, a confused call wrote its deliberation
+      // ("wait, check the state...") and all of it was spoken and shown (2026-11-26).
+      output: Output.object({ schema: FollowUpLine }),
       instructions:
         // The conversation too: with only the state, a breathing countdown at bedtime ended with
         // "get set for your next high plank".
@@ -484,7 +490,7 @@ async function composeFollowUp(
     throw e;
   }
   const modelMs = Date.now() - t0;
-  const text = result.text.trim() || "Nice work.";
+  const text = result.output?.say?.trim() || "Nice work.";
   const t1 = Date.now();
   const audioUrl = await speakText(ctx, text, c.voiceId, f.userId);
   return { text, audioUrl, modelMs, ttsMs: Date.now() - t1, voiceId: c.voiceId, model: followUpModel, result };

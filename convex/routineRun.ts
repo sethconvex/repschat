@@ -219,6 +219,15 @@ async function logDid(ctx: MutationCtx, run: Doc<"routineRuns">, it: Item, did: 
   await addSets(ctx, run.userId, { ...fields, side: "right" });
 }
 
+/** The routine's sets logged since `since`, changed to what they said they did. Returns how many. */
+async function correctLoggedSince(ctx: MutationCtx, run: Doc<"routineRuns">, since: number, did: Did) {
+  const rows = await ctx.db.query("sets").withIndex("by_user_at", (q) => q.eq("userId", run.userId).gte("at", since)).collect();
+  const names = new Set(run.items.map((i) => i.exercise));
+  const mine = rows.filter((r) => names.has(r.exercise));
+  for (const r of mine) await ctx.db.patch(r._id, { ...(did.durationSec ? { durationSec: did.durationSec } : {}), ...(did.reps ? { reps: did.reps } : {}) });
+  return mine.length;
+}
+
 /** Log a step with no countdown (reps) as done. */
 async function logUntimed(ctx: MutationCtx, run: Doc<"routineRuns">) {
   const it = run.items[run.item];
@@ -354,6 +363,12 @@ export async function control(
     case "next":
     case "skip": {
       if (action === "next" && opts.did && here) {
+        // The set they described ended and logged itself after they spoke (the reply's write
+        // can come seconds later): correct those sets and stay on the set that's running. Moving
+        // on would log their words against a set they haven't done and skip it.
+        const turn = opts.turnId ? await ctx.db.get(opts.turnId) : null;
+        const fixed = turn ? await correctLoggedSince(ctx, run, turn.startedAt, opts.did) : 0;
+        if (fixed) return `Their set had already ended and logged itself; changed its ${fixed} logged side${fixed === 1 ? "" : "s"} to what they said. The routine carries on with ${describePos(run)}.`;
         // They said what they did: log that, not the countdown's time so far.
         await stopCurrentTimer(ctx, run, false);
         await logDid(ctx, run, here, opts.did);

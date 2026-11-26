@@ -401,6 +401,7 @@ const WRITES: Record<WriteTool, (ctx: MutationCtx, t: Doc<"turns">, input: any) 
     return `Added ${i.name} to the library.`;
   },
   trainerLink: (ctx, t, i) => ctx.runMutation(internal.assign.toolTrainerLink, { userId: t.userId, turnId: t._id, ...i }),
+  shareWorkout: (ctx, t, i) => ctx.runMutation(internal.sessionShare.toolShareWorkout, { userId: t.userId, turnId: t._id, ...i }),
   shareRoutine: (ctx, t, i) => ctx.runMutation(internal.gifts.toolShareRoutine, { userId: t.userId, turnId: t._id, ...i }),
   saveRoutine: async (ctx, t, i) => {
     const id = await ctx.runMutation(internal.library.toolSaveRoutine, { userId: t.userId, ...i });

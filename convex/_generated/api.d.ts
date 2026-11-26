@@ -55,6 +55,7 @@ import type * as reps from "../reps.js";
 import type * as review from "../review.js";
 import type * as router from "../router.js";
 import type * as routineRun from "../routineRun.js";
+import type * as sessionShare from "../sessionShare.js";
 import type * as settings from "../settings.js";
 import type * as timerFlow from "../timerFlow.js";
 import type * as training from "../training.js";
@@ -123,6 +124,7 @@ declare const fullApi: ApiFromModules<{
   review: typeof review;
   router: typeof router;
   routineRun: typeof routineRun;
+  sessionShare: typeof sessionShare;
   settings: typeof settings;
   timerFlow: typeof timerFlow;
   training: typeof training;

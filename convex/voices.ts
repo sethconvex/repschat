@@ -80,9 +80,14 @@ export const INTERJECTIONS: Record<string, string> = {
   "Okay, so.": "When they told the coach something (a fact, a plan, an update).",
 };
 
+/** The app's spoken ask for a camera picture; the phone shows the Allow card with it. */
+export const LOOK_ASK = "Say yes or tap Allow, and I'll take a look.";
+
 export const CUES = [LIMIT_REPLY, LIMIT_AGAIN, "Ten seconds.", "Five.", "Four.", "Three.", "Two.", "One.", "Time!", "Rest's over. Let's go.", "Starting.", "Switch sides.",
   // The phone-on-back sensor's form calls (ios/Coach/BackSensor.swift).
   "Hips up.", "Lower your hips a little.", "That's it, hold that line.",
+  // Said by the app when the coach asks to look at a camera picture (device.ts, askToLook).
+  LOOK_ASK,
   // Said the moment the user stops talking, while the reply is made (INTERJECTIONS below).
   ...Object.keys(INTERJECTIONS)];
 

@@ -254,6 +254,16 @@ const writeTools = {
     }),
     outputSchema: done,
   }),
+  shareWorkout: createTool({
+    description:
+      "Make a link to an overview of a workout they did (each exercise and its sets as logged, the routine and how long it took), when they want to send it to their trainer or anyone (\"send my trainer an overview of today's session\"). A button to send it appears under your reply; the user sends it. For a routine for someone to do, use shareRoutine instead.",
+    inputSchema: z.object({
+      toName: z.string().optional().describe("Who it's for, by first name, only if they said it"),
+      note: z.string().optional().describe("Anything they asked to tell them with it, in their words (\"the side plank felt hard on my left shoulder\")"),
+      day: z.string().optional().describe("The workout's day (YYYY-MM-DD) as \"Previous 14 days\" lists it; leave out for the latest workout"),
+    }),
+    outputSchema: done,
+  }),
   shareRoutine: createTool({
     description:
       "Make a link to a routine for a friend to do, when they want to send or share one. For a new routine, call saveRoutine and then this in the same response. The friend opens the link, sees who it's from, and their coach greets them by name and runs it. A button to send it appears under your reply; the user sends it.",
@@ -378,7 +388,7 @@ const writeTools = {
 const waitTools = {
   lookAtCamera: createTool({
     description:
-      "Look at one picture from the phone's camera, from now or up to a minute ago, when the joint numbers in the state can't answer: form details like a rounded back or head position, what's in view, equipment. The phone asks the user first and sends nothing unless they say yes or tap Allow, so in the same reply say what you'd like to look at and that they can say yes. Returns the picture, or that they said no.",
+      "Look at one picture from the phone's camera, from now or up to a minute ago, when the joint numbers in the state can't answer: form details like a rounded back or head position, what's in view, equipment. The phone asks the user out loud and with an Allow card, and sends nothing unless they say yes, so your reply only says what you'd like to look at, in a few words. Returns the picture, or that they said no.",
     inputSchema: z.object({
       secondsAgo: z.number().min(0).max(60).optional().describe("When to look, in seconds before the user's last words; leave out for the moment they spoke"),
       question: z.string().describe("What you're looking for, e.g. \"Does their lower back round at the bottom of the squat?\""),

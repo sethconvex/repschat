@@ -304,6 +304,7 @@ button.xl:hover:not(:disabled) { transform: translateY(-2px); box-shadow: 0 18px
 .gift-steps { text-align: left; margin: 0; padding: 14px 16px 14px 36px; background: var(--card); border: 1px solid var(--line); border-radius: 16px; display: grid; gap: 8px; }
 .gift-card .muted { color: var(--muted); margin: 0; }
 .gift-card .fine { color: var(--muted); font-size: 13px; margin: 0; }
+.session-note { margin: 0; font-style: italic; }
 /* Camera form check (web/src/pose/CameraPanel.tsx) */
 .pill.camera.on { border-color: var(--accent); color: var(--accent); }
 .camera-panel { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 10px; display: grid; gap: 8px; }
