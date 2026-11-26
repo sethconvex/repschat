@@ -32,9 +32,12 @@ const FRAME_MS = 20;
 const START_FRAMES = 3;
 const END_MS = 800;
 // A pause this long sends a draft (see the top). Jev's probability that they're done at or above
-// DONE_P ends the utterance at once.
+// DONE_P ends the utterance at once. Measured on 2026-11-26 (convex/jevProbe.ts, `finished`):
+// words that stop partway score 0.04-0.13 ("I want to", "Start a timer for"), and up to 0.32 for a
+// sentence that may go on ("So yesterday I did squats"); finished ones score 0.46-0.97, with
+// greetings lowest ("Hi." 0.54, "Good morning." 0.46-0.80). At 0.8 those waited out END_MS.
 const DRAFT_MS = 200;
-const DONE_P = 0.8;
+const DONE_P = 0.45;
 const PREROLL_MS = 400;
 const MIN_VOICED_MS = 240;
 const MAX_MS = 25_000;

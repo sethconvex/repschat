@@ -23,7 +23,11 @@ import { api } from "../../convex/_generated/api";
 import { onCutIn, speakFetched, speechGeneration, unlockAudio } from "./audio";
 import type { Drafts, Heard, Judged } from "./listen";
 
-const SITE = (import.meta.env.VITE_CONVEX_URL as string).replace(/\.convex\.cloud\/?$/, ".convex.site");
+// The deployment's HTTP actions (/talk, /speech). A built page is served by the same deployment
+// (static hosting, at reps.chat or its .convex.site), so it asks its own origin: no CORS
+// preflight and no connection to a second host. The Vite dev server isn't, so it asks the site
+// named by VITE_CONVEX_URL.
+const SITE = import.meta.env.DEV ? (import.meta.env.VITE_CONVEX_URL as string).replace(/\.convex\.cloud\/?$/, ".convex.site") : location.origin;
 
 function localTime() {
   const d = new Date();
