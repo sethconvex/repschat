@@ -13,13 +13,13 @@ import type { Id } from "./_generated/dataModel";
 import { HEARING_NANOS_PER_SEC, isBudgetLimit, meterCost } from "./budget";
 import { askFinished, askJev, type Turn } from "./router";
 
-const STT_MODEL = process.env.COACH_STT_MODEL ?? "fish-audio/transcribe-1";
+export const STT_MODEL = process.env.COACH_STT_MODEL ?? "fish-audio/transcribe-1";
 
 /**
  * The gateway's transcription endpoint, called directly: its response carries the real cost
  * (`usage.cost`, in dollars), which the AI SDK's transcribe() drops.
  */
-async function transcribeWithCost(audio: ArrayBuffer): Promise<{ text: string; costNanos?: number }> {
+export async function transcribeWithCost(audio: ArrayBuffer): Promise<{ text: string; costNanos?: number }> {
   const token = await (getServiceToken as any)("ai-gateway");
   const bytes = new Uint8Array(audio);
   let bin = "";
@@ -40,7 +40,7 @@ async function transcribeWithCost(audio: ArrayBuffer): Promise<{ text: string; c
 // transcript, here, instead of by a second call from the page (agent.heardAll): that saves a
 // round trip before the opener plays, and the opener is kept for `clientId` before the page
 // sends the words, so the turn always has it (turns.ts, takeFirstOpener).
-type Judged = { p: number; sound: string | null; strong: boolean };
+export type Judged = { p: number; sound: string | null; strong: boolean };
 type Heard = { text: string; ms: number; limited: boolean; judged?: Judged; started?: boolean };
 
 /**
@@ -49,7 +49,7 @@ type Heard = { text: string; ms: number; limited: boolean; judged?: Judged; star
  * the turn would make, on the same chat lines and app state). Both are kept for the turn under
  * `clientId` (conversation.setOpener), and the page paces the opener by the model (web/src/talk.ts).
  */
-async function judged(ctx: ActionCtx, userId: Id<"users">, said: string, clientId: string, inputs: Promise<RouteInputs>): Promise<Judged> {
+export async function judged(ctx: ActionCtx, userId: Id<"users">, said: string, clientId: string, inputs: Promise<RouteInputs>): Promise<Judged> {
   const { settings: S, state, routine, lines, openers } = await inputs;
   const routes = !!S.strong && S.strong !== S.fast;
   const turns: Turn[] = [...lines, { role: "user", text: `${said}\n<app_state>\n${state}\n</app_state>` }];
@@ -95,6 +95,14 @@ export const hear = action({
     // What Jev reads, read while the audio is transcribed.
     const inputs: Promise<RouteInputs> | undefined = judge ? ctx.runQuery(internal.conversation.routeInputs, { userId }) : undefined;
     inputs?.catch(() => {});
+    // The reply draft's thread and options (the app state), read while the audio is transcribed
+    // too, so draftAs sends the model request without reading them first. Null for a new account.
+    const setup = judge?.start
+      ? Promise.all([
+          ctx.runQuery(internal.inbox.public.threadFor, { userId }),
+          ctx.runQuery(internal.inbox.public.draftSetup, { userId, clientId: judge.clientId }),
+        ]).catch(() => null)
+      : undefined;
     // 16kHz 16-bit mono WAV: 32,000 bytes a second after the 44-byte header.
     const seconds = Math.max(1, audio ? (audio.byteLength - 44) / 32_000 : Math.min(30, said ?? 1));
     try {
@@ -112,10 +120,13 @@ export const hear = action({
       const r = await call;
       const text = r.text.trim();
       if (!judge || !text) return { text, ms: Date.now() - started, limited: false };
-      // The held reply starts alongside Jev. Its first model call, which takes Jev's opener and
-      // model pick (turns.ts, takeFirstOpener), comes about 250 ms after it starts; Jev takes
-      // about 100 ms. If Jev is late, the turn goes on without its pick and asks Jev itself.
-      if (judge.start) await ctx.scheduler.runAfter(0, internal.agent.talkAs, { userId, text, clientId: judge.clientId, ...judge.start, draft: true });
+      // The reply's draft starts alongside Jev (inbox/public.ts, draftAs), before the words go
+      // back to the page. The page then sends no partial for them (web/src/talk.ts, onDraft).
+      if (judge.start) {
+        const read = await setup;
+        const ready = read?.[0] ? { threadId: read[0], options: read[1] } : {};
+        await ctx.scheduler.runAfter(0, internal.inbox.public.draftAs, { userId, text, clientMsgId: judge.clientId, scheduledAt: Date.now(), ...ready });
+      }
       const j = await judged(ctx, userId, text.slice(0, 400), judge.clientId, inputs!).catch(() => null);
       return { text, ms: Date.now() - started, limited: false, ...(j ? { judged: j } : {}), ...(judge.start ? { started: true } : {}) };
     } catch (e) {
@@ -125,7 +136,7 @@ export const hear = action({
   },
 });
 
-const LIVE_MODEL = "elevenlabs/scribe_v2_realtime";
+export const LIVE_MODEL = "elevenlabs/scribe_v2_realtime";
 
 /**
  * A single-use token for ElevenLabs' realtime transcription, which the page streams each

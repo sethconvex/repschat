@@ -1,19 +1,18 @@
-// Tools that wait for the phone, with a timeout: a prototype of the proposal's
-// `awaitEvent(name, { timeout })` and `pending({ event, timeout })` tools.
-//
-// The turn's workflow creates a request and waits for the event `device:<toolCallId>`. The
-// phone sees the request (live query), reads Apple Health, and answers. A scheduled timeout
-// answers for it if it doesn't. Whichever comes first wins; the other does nothing, because
-// both check and change the request in one transaction.
+// Requests to the phone, with a timeout: the coach's lookAtCamera and readHeartRate handle tools
+// (convex/inbox/handles.ts, askPhone) open one. The phone sees it (live query), reads Apple
+// Health or asks to send pictures, and answers. A scheduled timeout answers for it if it
+// doesn't. Whichever comes first wins; the other does nothing, because both check and change
+// the request in one transaction. The outcome goes to the coach's thread with coach.complete.
 
-import { sendEvent } from "@convex-dev/workflow";
 import { v, type Infer } from "convex/values";
-import { components, internal } from "./_generated/api";
+import { internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalMutation, internalQuery, mutation, query, type MutationCtx } from "./_generated/server";
 import { requireUserId } from "./users";
 import { recordTrace } from "./xray";
 import { describe as describeHeartRate, FRESH_MS, latestHeartRate } from "./heartRate";
+import { coach } from "./inbox/coach";
+import { phoneOutcome, requestState } from "./inbox/handles";
 
 const TIMEOUT_MS = 30_000;
 
@@ -30,33 +29,31 @@ export function picturesAllowed(userId: string) {
 // After the user says yes, how long the phone has to send the pictures and the server to look.
 const WORKING_MS = 60_000;
 
-/** Called by the turn's workflow. Returns when the wait started. */
+/** Opens a request for a coach tool call (inbox/handles.ts, askPhone). Returns when it started. */
 export const request = internalMutation({
-  args: { turnId: v.id("turns"), toolCallId: v.string(), kind: v.string(), workflowId: v.string(), input: v.optional(v.any()) },
+  args: { userId: v.id("users"), threadId: v.string(), toolCallId: v.string(), kind: v.string(), input: v.optional(v.any()) },
   returns: v.number(),
-  handler: async (ctx, { turnId, toolCallId, kind, workflowId, input }) => {
+  handler: async (ctx, { userId, threadId, toolCallId, kind, input }) => {
     const existing = await ctx.db
       .query("deviceRequests")
       .withIndex("by_toolCall", (q) => q.eq("toolCallId", toolCallId))
       .first();
     if (existing) return existing.at;
-    const t = await ctx.db.get(turnId);
-    if (!t) throw new Error("turn not found");
+    const t = { userId };
     const at = Date.now();
     // A look's moment counts back from the user's last words in this turn, not from the tool
     // call: drafts, a held turn and the model's own time put the call seconds after they spoke,
     // and the phone then sent a picture of them already moving on.
     if (kind === "lookAtCamera") {
       const said = (await ctx.db.query("messages").withIndex("by_user_at", (q) => q.eq("userId", t.userId).gte("at", at - 120_000)).collect())
-        .filter((m) => m.turnId === turnId && m.role === "user")
+        .filter((m) => m.role === "user")
         .at(-1);
       const ago = typeof input?.secondsAgo === "number" ? Math.min(60, Math.max(0, input.secondsAgo)) : 0;
       input = { ...(input ?? {}), atMs: (said?.at ?? at) - ago * 1000 };
     }
     const requestId = await ctx.db.insert("deviceRequests", {
       userId: t.userId,
-      turnId,
-      workflowId,
+      threadId,
       toolCallId,
       kind,
       ...(input !== undefined ? { input } : {}),
@@ -74,21 +71,9 @@ export const request = internalMutation({
     if (hr && at - hr.at < FRESH_MS) {
       const r = (await ctx.db.get(requestId))!;
       await settle(ctx, r, "answered", `Heart rate: ${describeHeartRate(hr, at)}.`);
-      await recordTrace(ctx, { userId: t.userId, key: turnId, kind: "note", label: "⌚ Answered from the watch's live heart rate", detail: { toolCallId, bpm: hr.bpm, agoMs: at - hr.at } });
       return at;
     }
     await ctx.scheduler.runAfter(TIMEOUT_MS, internal.device.expire, { requestId });
-    await recordTrace(ctx, {
-      userId: t.userId,
-      key: turnId,
-      kind: "note",
-      label: `⏸ Waiting for the phone (${kind}), up to ${TIMEOUT_MS / 1000}s`,
-      detail: {
-        toolCallId,
-        event: `device:${toolCallId}`,
-        how: "The workflow is parked on awaitEvent. Nothing runs, nothing is billed, until the phone answers or the timeout fires.",
-      },
-    });
     // Wake the phone if it's in a pocket (no-op without APNs keys).
     await ctx.scheduler.runAfter(0, internal.pushSend.toUser, {
       userId: t.userId,
@@ -102,13 +87,17 @@ export const request = internalMutation({
 
 export const vPicture = v.object({ data: v.string(), mediaType: v.string() });
 
-async function settle(ctx: MutationCtx, r: Doc<"deviceRequests">, status: "answered" | "timedOut", text: string, picture?: Infer<typeof vPicture>) {
+/**
+ * The request's outcome, posted to the coach's thread. `picture` is dropped: a handle's outcome
+ * is JSON (the engine's toOutput), so the model can't be shown the picture itself, only what
+ * camera.ts saw in it (PRESSURE-TEST.md).
+ */
+async function settle(ctx: MutationCtx, r: Doc<"deviceRequests">, status: "answered" | "timedOut", text: string, _picture?: Infer<typeof vPicture>) {
   await ctx.db.patch(r._id, { status, answer: text });
-  await sendEvent(ctx, components.workflow, {
-    workflowId: r.workflowId as any,
-    name: `device:${r.toolCallId}`,
-    value: { text, at: Date.now(), ...(picture ? { picture } : {}) },
-  });
+  const now = { ...r, status, answer: text };
+  if (!r.threadId) return;
+  await coach.complete(ctx, { threadId: r.threadId, handle: r.toolCallId, result: requestState(now) });
+  await phoneOutcome(ctx, now);
 }
 
 /** Answer every waiting request of this kind for the user (a reading arrived from the watch). */
@@ -143,7 +132,6 @@ async function allowFor(ctx: MutationCtx, userId: Id<"users">, requestId: Id<"de
     if (r.status !== "waiting" || r.kind !== "lookAtCamera") return false;
     await ctx.db.patch(r._id, { status: "working", expiresAt: Date.now() + WORKING_MS });
     await ctx.scheduler.runAfter(WORKING_MS, internal.device.expire, { requestId });
-    await recordTrace(ctx, { userId, key: r.turnId, kind: "note", label: "📷 The user allowed the coach to look", detail: { input: r.input } });
     return true;
   }
 }
@@ -175,11 +163,11 @@ export const answerLook = internalMutation({
 /** A request the camera look may answer: this user's, allowed, and still open. */
 export const forLook = internalQuery({
   args: { requestId: v.id("deviceRequests"), userId: v.id("users") },
-  returns: v.union(v.null(), v.object({ turnId: v.id("turns"), input: v.any() })),
+  returns: v.union(v.null(), v.object({ input: v.any() })),
   handler: async (ctx, { requestId, userId }) => {
     const r = await ctx.db.get(requestId);
     if (!r || r.userId !== userId || r.kind !== "lookAtCamera" || r.status !== "working") return null;
-    return { turnId: r.turnId, input: r.input ?? {} };
+    return { input: r.input ?? {} };
   },
 });
 
@@ -214,13 +202,6 @@ export const expire = internalMutation({
           ? "The user didn't answer whether you may look. Don't look; carry on without it."
           : `The phone didn't answer within ${TIMEOUT_MS / 1000} seconds. Tell the user you couldn't get it.`,
     );
-    await recordTrace(ctx, {
-      userId: r.userId,
-      key: r.turnId,
-      kind: "note",
-      label: "⏱ Timed out: the phone never answered",
-      detail: { toolCallId: r.toolCallId, how: "A scheduled timeout sent the event instead. If the phone answers now, nothing happens." },
-    });
     return null;
   },
 });

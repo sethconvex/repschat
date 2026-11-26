@@ -260,13 +260,7 @@ export const note = mutation({
     if (share.lastNoteAt !== undefined && now - share.lastNoteAt < NOTE_EVERY_MS) throw new ConvexError("One note every ten seconds.");
     if (share.notes >= NOTES_PER_LINK) throw new ConvexError("This link has sent all the notes it can.");
     await ctx.db.patch(share._id, { notes: share.notes + 1, lastNoteAt: now });
-    // Played the way the user's own app last asked for replies (streamed or whole).
-    const lastTurn = await ctx.db
-      .query("turns")
-      .withIndex("by_user_status", (q) => q.eq("userId", share.userId).eq("status", "done"))
-      .order("desc")
-      .first();
-    await sayFor(ctx, share.userId, { text: body, from: cleanName(name, "A friend"), stream: lastTurn?.streams ?? false });
+    await sayFor(ctx, share.userId, { text: body, from: cleanName(name, "A friend") });
     return null;
   },
 });

@@ -13,7 +13,6 @@ import {
 } from "./_generated/server";
 import { Doc, Id } from "./_generated/dataModel";
 import { components, internal } from "./_generated/api";
-import { saveMessages } from "@convex-dev/agent";
 import { setFields, vRoutineItem } from "./schema";
 import { requireUserId } from "./users";
 import { routineCards } from "./library";
@@ -22,7 +21,7 @@ import { describeGoals } from "./goals";
 import { describePose } from "./pose";
 import { describe as describeHeartRate, latestHeartRate } from "./heartRate";
 import { displayOf } from "./ui";
-import { postAfterLines } from "./turnSpeech";
+import { stopwatchEnded } from "./inbox/handles";
 import { activeRun, adjust as adjustRoutine, control as routineControl, describeRun, holdPast, startRun } from "./routineRun";
 import { allExercises, describeRoutine, matchExercise } from "./library";
 import { describeRepSets, forgetSetReps, linkCameraReps, refreshLabel } from "./reps";
@@ -164,7 +163,7 @@ export async function startTimerFor(
   exercise?: string,
   continues?: boolean,
   perSideSec?: number,
-  opts: { startsAt?: number; runId?: Id<"routineRuns"> } = {},
+  opts: { startsAt?: number; runId?: Id<"routineRuns">; handle?: { threadId: string; toolCallId: string } } = {},
 ) {
   const seconds = Math.max(1, Math.min(Math.round(durationSec), 4 * 60 * 60));
   const now = opts.startsAt ?? Date.now();
@@ -176,6 +175,7 @@ export async function startTimerFor(
     ...(continues ? { continues } : {}),
     ...(perSideSec ? { perSideSec: Math.round(perSideSec) } : {}),
     ...(opts.runId ? { runId: opts.runId } : {}),
+    ...(opts.handle ? { handle: opts.handle } : {}),
     durationSec: seconds,
     startedAt: now,
     endsAt: now + seconds * 1000,
@@ -228,7 +228,7 @@ export async function cancelTimerRow(ctx: MutationCtx, t: Doc<"timers">) {
   await stopTimerFlow(ctx, t);
   await ctx.db.patch(t._id, { status: "cancelled" });
   // Stopping an exercise countdown early still counts what was held.
-  await logTimedSet(ctx, t, Math.round((Math.min(Date.now(), t.endsAt) - t.startedAt) / 1000));
+  const logged = await logTimedSet(ctx, t, Math.round((Math.min(Date.now(), t.endsAt) - t.startedAt) / 1000));
 }
 
 // A stopwatch is stopped as a missed "done" once it has run twice the user's longest time for
@@ -253,7 +253,9 @@ async function stopActivity(ctx: MutationCtx, activity: Doc<"activities">, extra
   const endedAt = Date.now();
   await ctx.db.patch(activity._id, { endedAt, watchAt: undefined });
   const durationSec = Math.round((endedAt - activity.startedAt) / 1000);
-  return await addSets(ctx, activity.userId, { exercise: activity.exercise, durationSec, ...extra });
+  const logged = await addSets(ctx, activity.userId, { exercise: activity.exercise, durationSec, ...extra });
+  await stopwatchEnded(ctx, activity._id, logged);
+  return logged;
 }
 
 async function endWorkoutFor(
@@ -654,71 +656,6 @@ export const saveMessage = internalMutation({
   },
 });
 
-/**
- * A turn's spoken reply. Saved once per turn. If something was said while it was being
- * prepared (the turn has a newer message to answer), it isn't saved: the turn makes another
- * model call that sees everything, and that reply is the one saved. Returns whether it saved.
- */
-export const saveReply = internalMutation({
-  args: {
-    turnId: v.id("turns"),
-    replyTo: v.optional(v.id("messages")),
-    text: v.string(),
-    actions: v.array(v.string()),
-    shows: v.optional(v.array(v.string())),
-    audioUrl: v.optional(v.string()),
-    // The reply is a sayIf case (convex/turns.ts, matchedCase).
-    fromCase: v.optional(v.string()),
-  },
-  returns: v.boolean(),
-  handler: async (ctx, { turnId, replyTo, fromCase, ...fields }) => {
-    const t = await ctx.db.get(turnId);
-    // A dropped draft's reply was deleted with it; saving it here put it back in the chat.
-    if (!t || t.replied || t.dropped) return false;
-    if (replyTo && (t.replyTo !== replyTo || t.injected)) return false;
-    const streamedTo = t.streamMessageId ? await ctx.db.get(t.streamMessageId) : null;
-    if (streamedTo) {
-      // Streamed: the sentences were said as they came. Words not among them (a sayIf case,
-      // "Sorry, I lost my train of thought") are said after them.
-      const parts = [...(streamedTo.parts ?? [])];
-      const said = parts.map((p) => p.text).join(" ").replace(/\s+/g, " ");
-      if (fields.text.trim() && !said.includes(fields.text.replace(/\s+/g, " ").trim())) {
-        parts.push({ text: fields.text, ready: true, ...(fields.audioUrl ? { audioUrl: fields.audioUrl } : {}) });
-      }
-      await ctx.db.patch(streamedTo._id, {
-        text: parts.map((p) => p.text).join(" "),
-        parts,
-        streaming: false,
-        actions: fields.actions,
-        ...(fields.shows ? { shows: fields.shows } : {}),
-        ...(t.share ? { share: t.share } : {}),
-        ...(t.routines?.length ? { routines: t.routines } : {}),
-      });
-    } else {
-      await ctx.db.insert("messages", { userId: t.userId, role: "coach", replyTo: t.replyTo, ...fields, ...(t.share ? { share: t.share } : {}), ...(t.routines?.length ? { routines: t.routines } : {}), at: Date.now() });
-    }
-    await ctx.db.patch(turnId, { replied: true, ...(fromCase ? { saidCase: { when: fromCase, text: fields.text } } : {}) });
-    // The model's thread gets the case that was said, as its own words, so it knows what was heard.
-    if (fromCase) {
-      await saveMessages(ctx, components.agent, {
-        threadId: t.threadId,
-        userId: t.userId,
-        agentName: "Coach",
-        promptMessageId: t.joinedIds?.at(-1) ?? t.promptMessageId,
-        messages: [{ role: "assistant", content: fields.text }],
-      });
-    }
-    // A case for a best already said so: skip the app's own "New best" line.
-    if (fromCase === "best") {
-      for (const r of await ctx.db.query("turnSpeech").withIndex("by_turn", (q) => q.eq("turnId", turnId)).collect()) {
-        if (r.kind === "after" && !r.posted) await ctx.db.patch(r._id, { posted: true });
-      }
-    }
-    // Lines the turn's writes added ("New best: …") follow the reply (convex/turnSpeech.ts).
-    await postAfterLines(ctx, turnId);
-    return true;
-  },
-});
 
 /** The fast path's timer: started before the coach has decided anything. */
 // ---------- the start mark ----------
@@ -730,21 +667,20 @@ export const saveReply = internalMutation({
 export const startMark = internalMutation({
   args: { userId: v.id("users") },
   returns: v.id("timers"),
-  handler: async (ctx, { userId }) => {
-    const now = Date.now();
-    const markId = await ctx.db.insert("timers", {
-      userId,
-      label: "Starting",
-      durationSec: 0,
-      startedAt: now,
-      endsAt: now,
-      status: "pending",
-    });
-    // The tone, then "Starting." right after it (said over the tone, it drowned the tone out).
-    await planStartTone(ctx, markId, "Starting.");
-    return markId;
-  },
+  handler: async (ctx, { userId }) => await markStart(ctx, userId, "Starting."),
 });
+
+/**
+ * Marks the moment they started as a pending timer, which the coach's startTimer or
+ * startStopwatch then counts from (timerFromMark). The start tone plays, then `then` if given
+ * (said over the tone, it drowned the tone out).
+ */
+export async function markStart(ctx: MutationCtx, userId: Id<"users">, then?: string) {
+  const now = Date.now();
+  const markId = await ctx.db.insert("timers", { userId, label: "Starting", durationSec: 0, startedAt: now, endsAt: now, status: "pending" });
+  await planStartTone(ctx, markId, then);
+  return markId;
+}
 
 async function pendingMark(ctx: MutationCtx, markId: Id<"timers"> | undefined) {
   const m = markId ? await ctx.db.get(markId) : null;
@@ -937,10 +873,12 @@ export const toolStartTimer = internalMutation({
     exercise: v.optional(v.string()),
     continues: v.optional(v.boolean()),
     perSideSec: v.optional(v.number()),
+    // The coach's startTimer call (convex/inbox/handles.ts): the end is posted there.
+    handle: v.optional(v.object({ threadId: v.string(), toolCallId: v.string() })),
   },
   returns: v.string(),
-  handler: async (ctx, { userId, label, durationSec, exercise, continues, perSideSec }) => {
-    await startTimerFor(ctx, userId, label, durationSec, exercise, continues, perSideSec);
+  handler: async (ctx, { userId, label, durationSec, exercise, continues, perSideSec, handle }) => {
+    await startTimerFor(ctx, userId, label, durationSec, exercise, continues, perSideSec, handle ? { handle } : {});
     if (perSideSec) return `Started ${label}: ${formatDuration(perSideSec)} per side, both sides in one countdown (${formatDuration(durationSec)}); it says "Switch sides." halfway${exercise ? ` and logs ${exercise} per side` : ""}.`;
     return exercise
       ? `Started a ${formatDuration(durationSec)} ${label} timer; it logs ${exercise} when it ends.`

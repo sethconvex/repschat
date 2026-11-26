@@ -33,14 +33,16 @@ function newToken() {
 export const toolShareRoutine = internalMutation({
   args: {
     userId: v.id("users"),
-    turnId: v.id("turns"),
+    // The tool call the button belongs to (convex/inbox/tools.ts): the link is kept off the
+    // model's log, and the chat shows the button under that call's reply.
+    toolCallId: v.string(),
     routineName: v.string(),
     friendName: v.optional(v.string()),
     fromName: v.string(),
     called: v.optional(v.string()),
   },
   returns: v.string(),
-  handler: async (ctx, { userId, turnId, routineName, friendName, fromName, called }) => {
+  handler: async (ctx, { userId, toolCallId, routineName, friendName, fromName, called }) => {
     const all = await ctx.db.query("routines").withIndex("by_user_name", (q) => q.eq("userId", userId)).collect();
     const n = routineName.toLowerCase();
     const routine = all.find((r) => r.name.toLowerCase() === n) ?? all.find((r) => r.name.toLowerCase().includes(n));
@@ -59,7 +61,7 @@ export const toolShareRoutine = internalMutation({
     const url = `${SITE}/gift/${token}`;
     // The reply shows a button that opens the share sheet (convex/training.ts, saveReply).
     const label = friendName?.trim() ? `Send to ${friendName.trim()}` : "Send to a friend";
-    await ctx.db.patch(turnId, { share: { url, label } });
+    await ctx.db.insert("callShares", { toolCallId, url, label });
     return `Made a link to ${routine.name}. A "${label}" button is under your reply; they send it themselves. Don't read the link out.`;
   },
 });

@@ -81,7 +81,7 @@ async function lookFor(
   if (frames.length > MAX_FRAMES || !(await ctx.runQuery(internal.camera.freshPictures, { ids: frames.map((f) => f.storageId) }))) {
     throw new Error("Not pictures for this");
   }
-  const r: { turnId: Id<"turns">; input: any } | null = await ctx.runQuery(internal.device.forLook, { requestId, userId });
+  const r: { input: any } | null = await ctx.runQuery(internal.device.forLook, { requestId, userId });
   // One picture per look: the one nearest the moment asked for (device.ts sets atMs from when the
   // user spoke). An older phone sends several.
   const want = typeof r?.input?.atMs === "number" ? (Date.now() - r.input.atMs) / 1000 : typeof r?.input?.secondsAgo === "number" ? r.input.secondsAgo : 0;
@@ -90,16 +90,8 @@ async function lookFor(
   if (!r) return false;
   const blob = chosen ? await ctx.storage.get(chosen.storageId) : null;
   if (!chosen || !blob) return await ctx.runMutation(internal.device.answer, { requestId, text: "No picture arrived. Tell the user you couldn't look." });
-  // The coach itself sees the picture, in the tool result (turns.ts saveWaitResult). Kept a week
-  // in storage too, so the X-ray can show it.
+  // Kept a week in storage, so the X-ray can show it.
   await ctx.scheduler.runAfter(KEEP_FOR_XRAY_MS, internal.camera.forget, { ids: [chosen.storageId] });
-  await ctx.runMutation(internal.xray.record, {
-    userId,
-    key: r.turnId,
-    kind: "note",
-    label: `📷 Camera picture from ${chosen.secondsAgo.toFixed(0)}s ago`,
-    detail: JSON.stringify({ input: r.input, pictures: [chosen], how: "This picture goes to the coach with the tool result and stays in the conversation. Storage keeps it a week for this X-ray." }),
-  });
   const text = `A camera picture from ${chosen.secondsAgo.toFixed(0)} seconds ago. Green lines and white dots are the skeleton the phone tracked: the angle and distance numbers in the state come from it, so where the body in the picture disagrees with them, go by the picture.`;
   return await ctx.runMutation(internal.device.answerLook, { requestId, text, picture: { data: toBase64(new Uint8Array(await blob.arrayBuffer())), mediaType: "image/jpeg" } });
 }

@@ -4,9 +4,10 @@ import { getAuthUserId } from "@convex-dev/auth/server";
 import { components, internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { httpAction, type ActionCtx } from "./_generated/server";
-import { speakText, speechResponse } from "./coach";
+import { speechResponse } from "./coach";
 import { isBudgetLimit } from "./budget";
 import { resend } from "./email";
+import { talk } from "./talk";
 
 const http = httpRouter();
 
@@ -43,25 +44,20 @@ http.route({
   ),
 });
 
-// One sentence of a streamed reply, spoken (convex/turnSpeech.ts). With the app's Convex auth
-// token, either:
-//   GET /speech?c=<clientId>&i=<n>  sentence n of the reply to what the app just sent. The app
-//     asks before the sentence exists; this waits for it to be saved, then speaks it at once,
-//     so its audio doesn't wait for the app to hear about the sentence first.
-//   GET /speech?m=<messageId>&i=<n>  sentence n of a reply the app can see.
-// The audio comes straight back as ElevenLabs sends it. Only a sentence already saved in the
-// signed-in user's own reply can be spoken, and each is made once: a second request gets the
-// stored recording. So this is never a way to speak arbitrary text. 204 with x-end: there is no
-// sentence n (the reply was shorter); 204 without: no audio, read it in the phone's own voice.
-// The web app fetches /speech too (web/src/audio.ts, speakFetched). On reps.chat it's the same
-// origin; the dev server (localhost) needs CORS, and the page reads x-end, x-message and x-part.
+// One sentence of the coach's reply, spoken (convex/inbox/speech.ts). With the app's Convex
+// auth token: GET /speech?n=<model call>&i=<sentence>. The page asks before the sentence
+// exists; this waits for it to be saved, then streams its audio as ElevenLabs sends it. Only
+// text the engine saved in the signed-in user's own thread can be spoken, so this is never a
+// way to speak arbitrary text. 204 with x-end: call n has no sentence i. The page reads
+// x-text (for its echo filter) and x-start (where the sentence starts in the answer, for
+// coach.truncate when the user talks over it).
 const SPEECH_ORIGINS = /^(https:\/\/(www\.)?reps\.chat|http:\/\/localhost(:\d+)?|http:\/\/127\.0\.0\.1(:\d+)?)$/;
 function speechCors(req: Request, res: Response) {
   const origin = req.headers.get("origin");
   if (!origin || !SPEECH_ORIGINS.test(origin)) return res;
   const out = new Response(res.body, res);
   out.headers.set("access-control-allow-origin", origin);
-  out.headers.set("access-control-expose-headers", "x-end, x-message, x-part, x-text, x-audio, x-path, server-timing");
+  out.headers.set("access-control-expose-headers", "x-end, x-wait, x-talk, x-text, x-start, server-timing");
   out.headers.set("vary", "origin");
   return out;
 }
@@ -74,6 +70,22 @@ http.route({
   }),
 });
 
+// A spoken turn in one request: the words, then the reply's audio (talk.ts). POST the WAV, with
+// the header `x-talk: c=<clientId>` (and `&text=…&s=<seconds>` for words the page transcribed).
+http.route({
+  path: "/talk",
+  method: "OPTIONS",
+  handler: httpAction(async (_ctx, req) => {
+    const res = new Response(null, { status: 204, headers: { "access-control-allow-headers": "authorization, content-type, x-talk", "access-control-allow-methods": "POST", "access-control-max-age": "86400" } });
+    return speechCors(req, res);
+  }),
+});
+http.route({
+  path: "/talk",
+  method: "POST",
+  handler: httpAction(async (ctx, req) => speechCors(req, await talk(ctx as unknown as ActionCtx, req))),
+});
+
 http.route({
   path: "/speech",
   method: "GET",
@@ -81,122 +93,78 @@ http.route({
 });
 
 async function speech(ctx: ActionCtx, req: Request): Promise<Response> {
-  {
-    const asked = Date.now();
-    const userId = (await getAuthUserId(ctx as any)) as Id<"users"> | null;
-    if (!userId) return new Response("Not signed in", { status: 401 });
-    const url = new URL(req.url);
-    const clientId = url.searchParams.get("c") ?? undefined;
-    const m = url.searchParams.get("m") ?? undefined;
-    const index = Number(url.searchParams.get("i"));
-    if ((!clientId && !m) || !Number.isInteger(index) || index < 0 || index > 100) return new Response("Bad request", { status: 400 });
-    const timing: string[] = [`auth;dur=${Date.now() - asked}`];
-    const mark = (name: string) => timing.push(`${name};dur=${Date.now() - asked}`);
-    // `x-text`: the sentence, for the web app's echo filter and its browser voice. `web=1`: a
-    // stored recording comes back as its URL in `x-audio` instead of a redirect, since a
-    // cross-origin redirect would hide these headers from the page.
-    const web = url.searchParams.get("web") === "1";
-    let said = "";
-    const headers = (messageId: string) => ({ "x-message": messageId, "x-part": String(index), "x-text": encodeURIComponent(said), "cache-control": "no-store" });
-    // Wait for the sentence to be saved. Polled with a query (about 1 ms each); claiming it is a
-    // mutation that can be retried while the agent keeps adding sentences to the same message,
-    // so the recording starts alongside the claim instead of after it.
-    let messageId: string | undefined = m;
-    let early: Promise<Response> | null = null;
-    let earlyAt = 0;
-    if (clientId) {
-      for (let tries = 0; ; tries++) {
-        const p = await ctx.runQuery(internal.turnSpeech.partFor, { userId, clientId, index, waitedMs: Date.now() - asked });
-        if (p.kind === "saved") {
-          messageId = p.messageId;
-          if (p.open) {
-            earlyAt = Date.now();
-            early = speechResponse(ctx as unknown as ActionCtx, p.text, p.voice, userId);
-            early.catch(() => {});
-          }
-          break;
-        }
-        if (p.kind === "none" || Date.now() - asked > 30_000) return new Response(null, { status: 204, headers: { "x-end": "1" } });
-        await new Promise((r) => setTimeout(r, tries < 300 ? 10 : 150));
-      }
-      mark("saved");
-    }
-    const c = await ctx.runMutation(internal.turnSpeech.claimPart, { messageId: messageId!, index, userId });
-    // Lost the claim (the server took it): drop the recording started early.
-    if (early && c?.kind !== "go") early.then((r) => r.body?.cancel()).catch(() => {});
-    if (!c) return new Response("No such sentence", { status: 404 });
-    mark("claim");
-    const mid = messageId as Id<"messages">;
-    // No audio (the recording failed, or the user turned the voice off): the app's own voice.
-    said = c.text;
-    // How this request was answered, for the web app's console (talk.ts logs it).
-    let path: string = c.kind;
-    const stored = (audioUrl?: string) =>
-      !audioUrl
-        ? new Response(null, { status: 204, headers: headers(mid) })
-        : web
-          ? new Response(null, { status: 200, headers: { ...headers(mid), "x-audio": audioUrl, "x-path": encodeURIComponent(path) } })
-          : new Response(null, { status: 302, headers: { ...headers(mid), location: audioUrl } });
-    if (c.kind === "ready") return stored(c.audioUrl);
-    if (c.kind === "wait") {
-      // The server is recording it (the app asked late): hand over that recording.
-      while (Date.now() - asked < 30_000) {
-        const p = await ctx.runQuery(internal.turnSpeech.partAudio, { messageId: mid, index });
-        if (!p) break;
-        if (p.ready) return stored(p.audioUrl);
-        await new Promise((r) => setTimeout(r, 150));
-      }
-      return stored();
-    }
-    const ttsAt = early ? earlyAt : Date.now();
-    let res: Response;
-    try {
-      res = await (early ?? speechResponse(ctx as unknown as ActionCtx, c.text, c.voice, userId));
-    } catch (e) {
-      // Over the spend cap: the phone's voice. Otherwise speakText tries again.
-      console.error("Streamed speech failed, recording instead", e);
-      path = `fallback: ${String(e).slice(0, 80)}`;
-      const audioUrl = isBudgetLimit(e) ? null : await speakText(ctx as unknown as ActionCtx, c.text, c.voice, userId);
-      await ctx.runMutation(internal.turnSpeech.partRecorded, { messageId: mid, index, ...(audioUrl ? { audioUrl } : {}) });
-      return stored(audioUrl ?? undefined);
-    }
-    mark("tts");
-    const ttsMs = Date.now() - asked;
-    const reader = res.body!.getReader();
-    const chunks: Uint8Array[] = [];
-    let sentAt: number | null = null;
-    const body = new ReadableStream<Uint8Array>({
-      async pull(out) {
-        const { done, value } = await reader.read();
-        if (value) {
-          sentAt ??= Date.now();
-          chunks.push(value);
-          out.enqueue(value);
-        }
-        if (!done) return;
-        // Keep it as the sentence's recording, for other devices and replays.
-        const all = new Uint8Array(chunks.reduce((n, x) => n + x.length, 0));
-        let at = 0;
-        for (const x of chunks) (all.set(x, at), (at += x.length));
-        await ctx.scheduler.runAfter(0, internal.turnSpeech.keepPart, {
-          messageId: mid,
-          index,
-          audio: all.buffer,
-          userId,
-          ttsMs,
-          ...(c.turnId ? { turnId: c.turnId } : {}),
-          ...(c.t0 !== undefined && sentAt !== null ? { sentMs: sentAt - c.t0 } : {}),
-          // Each step's time after the user's words were saved, for the X-ray.
-          ...(c.t0 !== undefined && sentAt !== null
-            ? { steps: { asked: asked - c.t0, ...(c.savedAt ? { saved: c.savedAt - c.t0 } : {}), tts: ttsAt - c.t0, firstByte: sentAt - c.t0 } }
-            : {}),
+  const asked = Date.now();
+  const userId = (await getAuthUserId(ctx as any)) as Id<"users"> | null;
+  if (!userId) return new Response("Not signed in", { status: 401 });
+  const url = new URL(req.url);
+  // Old iPhone builds ask by their words' client ID (`c`) or a copied reply's ID (`m`).
+  if (url.searchParams.has("c") || url.searchParams.has("m")) return await legacySpeech(ctx, userId, url, asked);
+  const n = Number(url.searchParams.get("n"));
+  const i = Number(url.searchParams.get("i"));
+  if (!Number.isInteger(n) || n < 0 || !Number.isInteger(i) || i < 0 || i > 100) return new Response("Bad request", { status: 400 });
+  const threadId: string | null = await ctx.runQuery(internal.inbox.public.threadFor, { userId });
+  if (!threadId) return new Response(null, { status: 204, headers: { "x-end": "1" } });
+  // Polled with a query, about 1 ms each: the sentence is spoken the moment its text is saved.
+  for (let tries = 0; ; tries++) {
+    const s = await ctx.runQuery(internal.inbox.speech.sentence, { threadId, n, i });
+    if (s.kind === "end") return new Response(null, { status: 204, headers: { "x-end": "1", "cache-control": "no-store" } });
+    // /talk speaks this call (talk.ts): the page plays it from there and moves on to the next call.
+    if (s.kind === "talk") return new Response(null, { status: 204, headers: { "x-talk": "1", "x-end": "1", "cache-control": "no-store" } });
+    if (s.kind === "ready") {
+      const savedMs = Date.now() - asked;
+      // For the latency comparison (PRESSURE-TEST.md): when the sentence was first readable.
+      console.log(JSON.stringify({ event: "speechReady", threadId, n, i, readyAt: Date.now(), chars: s.text.length }));
+      const { voice, textOnly } = await ctx.runQuery(internal.users.speechOf, { userId });
+      // Text only (users.textOnly): no audio is made. The page doesn't ask then; this is the guard.
+      if (textOnly) return new Response(null, { status: 204, headers: { "x-end": "1", "cache-control": "no-store" } });
+      const headers = { "x-text": encodeURIComponent(s.text), "x-start": String(s.start), "cache-control": "no-store" };
+      try {
+        const res = await speechResponse(ctx, s.text, voice, userId);
+        console.log(JSON.stringify({ event: "speechHeaders", threadId, n, i, at: Date.now() }));
+        return new Response(res.body, {
+          headers: { ...headers, "content-type": res.headers.get("content-type") ?? "audio/mpeg", "server-timing": `saved;dur=${savedMs}, tts;dur=${Date.now() - asked}` },
         });
-        out.close();
-      },
-    });
-    return new Response(body, {
-      headers: { ...headers(mid), "content-type": res.headers.get("content-type") ?? "audio/mpeg", "server-timing": timing.join(", ") },
-    });
+      } catch (e) {
+        // No audio (over the spend cap, or the call failed): the page reads it in its own voice.
+        console.error("Streamed speech failed", isBudgetLimit(e) ? "over budget" : e);
+        return new Response(null, { status: 204, headers });
+      }
+    }
+    if (Date.now() - asked > 25_000) return new Response(null, { status: 204, headers: { "x-wait": "1", "cache-control": "no-store" } });
+    await new Promise((r) => setTimeout(r, tries < 400 ? 15 : 150));
+  }
+}
+
+/**
+ * `/speech?c=<clientId>&i=<n>` or `?m=<messageId>&i=<n>` from an old iPhone build: sentence n of
+ * the coach's reply to those words, from legacy.turn, the same list the build's copied reply
+ * shows as `parts`. 204 with `x-end` when there's no such sentence; 204 without it means "use
+ * the phone's own voice".
+ */
+async function legacySpeech(ctx: ActionCtx, userId: Id<"users">, url: URL, asked: number): Promise<Response> {
+  const i = Number(url.searchParams.get("i"));
+  if (!Number.isInteger(i) || i < 0 || i > 100) return new Response("Bad request", { status: 400 });
+  const m = url.searchParams.get("m");
+  const clientId = url.searchParams.get("c") ?? (m ? await ctx.runQuery(internal.legacy.clientOfReply, { userId, messageId: m }) : null);
+  const end = () => new Response(null, { status: 204, headers: { "x-end": "1", "cache-control": "no-store" } });
+  if (!clientId) return end();
+  for (let tries = 0; ; tries++) {
+    const t = await ctx.runQuery(internal.legacy.turn, { userId, clientId });
+    const text = t.parts[i];
+    if (text !== undefined) {
+      const { voice, textOnly } = await ctx.runQuery(internal.users.speechOf, { userId });
+      const headers = { "x-text": encodeURIComponent(text), "x-part": String(i), "cache-control": "no-store" };
+      if (textOnly) return new Response(null, { status: 204, headers });
+      try {
+        const res = await speechResponse(ctx, text, voice, userId);
+        return new Response(res.body, { headers: { ...headers, "content-type": res.headers.get("content-type") ?? "audio/mpeg" } });
+      } catch (e) {
+        console.error("Streamed speech failed", isBudgetLimit(e) ? "over budget" : e);
+        return new Response(null, { status: 204, headers });
+      }
+    }
+    if (t.done || Date.now() - asked > 30_000) return end();
+    await new Promise((r) => setTimeout(r, tries < 300 ? 15 : 150));
   }
 }
 

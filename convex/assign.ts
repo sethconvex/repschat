@@ -44,13 +44,15 @@ const clean = (s: string | undefined) => (s ?? "").replace(/[\u0000-\u001f<>[\]]
 export const toolTrainerLink = internalMutation({
   args: {
     userId: v.id("users"),
-    turnId: v.id("turns"),
+    // The tool call the button belongs to (convex/inbox/tools.ts): the link is kept off the
+    // model's log, and the chat shows the button under that call's reply.
+    toolCallId: v.string(),
     action: v.union(v.literal("make"), v.literal("turnOff")),
     trainerName: v.optional(v.string()),
     draftRoutine: v.optional(v.string()),
   },
   returns: v.string(),
-  handler: async (ctx, { userId, turnId, action, trainerName, draftRoutine }) => {
+  handler: async (ctx, { userId, toolCallId, action, trainerName, draftRoutine }) => {
     const live = (await ctx.db.query("trainerLinks").withIndex("by_user", (q) => q.eq("userId", userId)).collect()).filter((l) => l.revokedAt === undefined);
     if (action === "turnOff") {
       for (const l of live) await ctx.db.patch(l._id, { revokedAt: Date.now() });
@@ -75,7 +77,7 @@ export const toolTrainerLink = internalMutation({
       ...(draft ? { routineId: draft._id, draft: true } : prev?.routineId ? { routineId: prev.routineId } : {}),
     });
     const label = name ? `Send to ${name}` : "Send to your trainer";
-    await ctx.db.patch(turnId, { share: { url: `${SITE}/assign/${token}`, label } });
+    await ctx.db.insert("callShares", { toolCallId, url: `${SITE}/assign/${token}`, label });
     const what = draft ? `The trainer's page opens on ${draft.name} to correct and send back; it becomes final then.` : "The trainer's assignments will show up in this chat as a routine.";
     return `Made a link for their trainer. A "${label}" button is under your reply; they send it themselves. Don't read the link out. ${what}`;
   },

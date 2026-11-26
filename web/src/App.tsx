@@ -11,12 +11,14 @@ import {
   playCue,
   scheduleCue,
   speak,
+  stopSpeech,
   unlockAudio,
   playMicTone,
 } from "./audio";
 import { keepClockSynced, serverToPerf } from "./clock";
 import { canListen, useListener } from "./listen";
 import { useTalk, type Timing } from "./talk";
+import { useThread } from "@convex-dev/agent/log/react";
 import { Landing } from "./Landing";
 import { RoutineCard as SavedRoutineCard } from "./RoutineCard";
 import { fmtMs, Xray } from "./Xray";
@@ -30,7 +32,6 @@ export function App() {
   return isAuthenticated ? <Coach /> : <Landing />;
 }
 
-type Msg = FunctionReturnType<typeof api.training.recentMessages>[number];
 type TimerEvent = {
   _id: Id<"timerEvents">;
   timerId: Id<"timers">;
@@ -65,6 +66,11 @@ function notify(title: string, body: string) {
   } catch {}
 }
 
+// Built once: `api.inbox.public.messages` returns a new Proxy on every access, and useThread
+// keys its subscriptions on these references, so a fresh object each render would resubscribe
+// on every render and loop.
+const THREAD_QUERIES = { messages: api.inbox.public.messages, streaming: api.inbox.public.streaming };
+
 function Coach() {
   const messages = useQuery(api.training.recentMessages);
   const current = useQuery(api.training.current);
@@ -74,6 +80,7 @@ function Coach() {
   const run = useQuery(api.routineRun.current);
   const cameraWish = useQuery(api.pose.wish);
   const setCameraWish = useMutation(api.pose.setWish);
+  const setTextOnly = useMutation(api.users.setTextOnly);
   const cueClips = useAction(api.coach.cueClips);
   const [xrayOn, setXrayOn] = useState(() => {
     try {
@@ -82,7 +89,7 @@ function Coach() {
       return false;
     }
   });
-  const [xrayFor, setXrayFor] = useState<Id<"messages"> | null>(null);
+  const [xrayFor, setXrayFor] = useState<{ n: number; text: string } | null>(null);
   const [settings, setSettings] = useState(false);
   const [text, setText] = useState("");
   const [locked, setLocked] = useState(audioLocked());
@@ -109,93 +116,43 @@ function Coach() {
       cueClips({}).then(loadCueClips, (e) => console.warn("cue clips", e));
   }, [me?.voiceId]);
 
-  // Drafts, openers and streamed replies (talk.ts): the iPhone app's voice path.
-  const talker = useTalk(messages as any, { speak: true });
-  // An opener ("Ah.") is its own message, saved before the reply. Once the reply to the same
-  // user message arrives, the opener is shown at the start of that reply's text instead.
-  // Spoken words the coach hasn't started answering out loud yet (talk.ts, Timing.shown): shown
-  // as the hearing dots, and their replies held back, until the opener or reply starts playing.
-  const waitingWords = new Set(
-    (messages ?? [])
-      .filter(
-        (m) =>
-          m.role === "user" &&
-          m.clientId &&
-          talker.timings[m.clientId]?.shown === false,
-      )
-      .map((m) => m._id as string),
+  // The conversation is the coach's event-log thread (convex/inbox): user messages, answers
+  // (streamed text inline while a model call runs) and tool calls. App lines (timer cues, a
+  // routine's next step) are still `messages` rows, spoken by the effect below.
+  const threadId = useQuery(api.inbox.public.myThread);
+  // useThread is undefined until the newest page loads (and while skipped).
+  const thread = useThread(
+    THREAD_QUERIES,
+    threadId ? { threadId } : "skip",
+  ) ?? { messages: [], status: undefined, streaming: null };
+  // The model that answered each of the user's words, for the X-ray line under them.
+  const replyModels = useQuery(
+    api.xray.replyModels,
+    xrayOn ? { clientIds: thread.messages.filter((m) => m.role === "user" && m.key.startsWith("u:")).map((m) => m.key.slice(2)) } : "skip",
   );
-  // Spoken words sent but not in the chat yet: the dots stay up from the mic to the message.
-  const listed = new Set((messages ?? []).map((m) => m.clientId));
-  const sending = Object.entries(talker.timings).some(
-    ([id, t]) =>
-      !t.typed && !listed.has(id) && performance.now() - t.spoke < 10_000,
+  const latestN =
+    threadId === undefined
+      ? undefined
+      : threadId === null
+        ? -1
+        : thread.status === undefined
+          ? undefined
+          : Math.max(-1, thread.streaming?.n ?? -1, ...thread.messages.map((m) => m.n ?? -1));
+  // Text only (Settings, users.textOnly): the speaker fetches no reply audio, and the server
+  // makes none (convex/http.ts). Per account, so the phone and the browser agree.
+  const textOnly = me?.textOnly ?? false;
+  const talker = useTalk({ speak: !textOnly, latestN });
+  // Turning it on stops the coach mid-sentence too.
+  useEffect(() => {
+    if (textOnly) stopSpeech();
+  }, [textOnly]);
+  const toolCallIds = thread.messages.flatMap((m) =>
+    (m.parts as any[]).filter((p) => p.type === "tool").map((p) => p.toolCallId as string),
   );
-  // X-ray: the model that wrote each user message's reply (turnSpeech.streamPart).
-  const replyModel = new Map<string, string>();
-  for (const m of messages ?? [])
-    if (m.replyTo && m.model && !replyModel.has(m.replyTo))
-      replyModel.set(m.replyTo, m.model);
-  // Each reply right after the message it answers. A held draft's opener is saved when its first
-  // model call starts, which can be before the user's words are (conversation.ts, commitDraft),
-  // so ordering by time alone put the opener above the words.
-  const ordered = useMemo(() => {
-    const list = messages ?? [];
-    const ids = new Set(list.map((m) => m._id as string));
-    const replies = new Map<string, Msg[]>();
-    for (const m of list)
-      if (m.replyTo && ids.has(m.replyTo))
-        replies.set(m.replyTo, [...(replies.get(m.replyTo) ?? []), m]);
-    const out: Msg[] = [];
-    for (const m of list) {
-      if (m.replyTo && ids.has(m.replyTo)) continue;
-      out.push(m, ...(replies.get(m._id) ?? []));
-    }
-    return out;
-  }, [messages]);
-  // An opener this page will play shows when it plays (talk.ts marks `opener`), not when it's
-  // saved, which is earlier. Once the reply arrives it's shown at the reply's start anyway.
-  const spokenBy = new Map(
-    (messages ?? [])
-      .filter((m) => m.role === "user" && m.clientId)
-      .map((m) => [m._id as string, talker.timings[m.clientId!]]),
+  const extras = useQuery(api.inbox.public.extras, toolCallIds.length ? { toolCallIds } : "skip");
+  const sending = Object.values(talker.timings).some(
+    (t) => !t.typed && t.reply === undefined && performance.now() - t.spoke < 10_000,
   );
-  const unplayed = new Set(
-    (messages ?? [])
-      .filter(
-        (m) =>
-          m.ack &&
-          m.opener &&
-          m.replyTo &&
-          (() => {
-            const t = spokenBy.get(m.replyTo);
-            return (
-              !!t &&
-              !t.typed &&
-              t.opener === undefined &&
-              performance.now() - t.words < 3000
-            );
-          })(),
-      )
-      .map((m) => m._id as string),
-  );
-  const openers = useMemo(() => {
-    const lead = new Map<string, string>();
-    const hidden = new Set<string>();
-    const waiting = new Map<string, { id: string; text: string }>();
-    for (const m of messages ?? []) {
-      if (!m.replyTo) continue;
-      if (m.ack) waiting.set(m.replyTo, { id: m._id, text: m.text });
-      else {
-        const a = waiting.get(m.replyTo);
-        if (!a) continue;
-        waiting.delete(m.replyTo);
-        lead.set(m._id, a.text);
-        hidden.add(a.id);
-      }
-    }
-    return { lead, hidden };
-  }, [messages]);
   // `spokeAt`: when their voice stopped (listen.ts); none for typed words.
   const send = async (t: string, spokeAt?: number) => {
     if (!t.trim()) return;
@@ -232,15 +189,13 @@ function Coach() {
     for (const m of messages) {
       if (seen.current.has(m._id)) continue;
       seen.current.add(m._id);
-      if (m.role !== "coach") continue;
+      // A copy of a turn for an old iPhone build (convex/legacy.ts): this page has the thread.
+      if (m.role !== "coach" || m.legacy) continue;
       // An ack ("Starting.") is played by the cue scheduler, right after the start tone.
       if (m.ack) continue;
-      // A streamed reply this page is fetching sentence by sentence already (talk.ts).
-      if (talker.isFetched(m)) continue;
-      else {
-        speak(m.text, m.audioUrl);
-        if (!m.replyTo) notify("Coach", m.text);
-      }
+      // Replies are spoken by the speaker in talk.ts; these rows are the app's own lines.
+      if (!textOnly) speak(m.text, m.audioUrl);
+      if (!m.replyTo) notify("Coach", m.text);
     }
   }, [messages]);
 
@@ -302,16 +257,9 @@ function Coach() {
   useEffect(() => {
     const c = chat.current;
     if (c) c.scrollTop = c.scrollHeight;
-  }, [messages, mic.hearing]);
+  }, [thread.messages, mic.hearing]);
 
-  const thinking = useMemo(() => {
-    if (!messages?.length) return false;
-    const last = [...messages].reverse().find((m) => m.role === "user");
-    if (!last || Date.now() - last.at > 120_000) return false;
-    return !messages.some(
-      (m) => m.role === "coach" && !m.ack && m.at >= last.at,
-    );
-  }, [messages]);
+  const thinking = thread.status === "thinking" || thread.status === "running";
 
   const timers = current?.timers ?? [];
   return (
@@ -321,7 +269,12 @@ function Coach() {
           <span className="dot" aria-hidden /> Coach
         </b>
         <span className="grow" />
-        {locked && messages?.some((m) => m.role === "coach") && (
+        {textOnly && (
+          <button className="pill sound" onClick={() => void setTextOnly({ on: false })} title="The coach writes but doesn't speak. Tap to hear it again.">
+            Text only
+          </button>
+        )}
+        {!textOnly && locked && messages?.some((m) => m.role === "coach" && !m.legacy) && (
           <button
             className="pill sound"
             onClick={() => {
@@ -400,7 +353,7 @@ function Coach() {
       </section>
 
       <section className="chat" ref={chat}>
-        {messages && !messages.some((m) => m.role === "user") && (
+        {threadId !== undefined && !thread.messages.some((m) => m.role === "user") && (
           <Welcome
             canListen={canListen}
             on={mic.on}
@@ -411,38 +364,18 @@ function Coach() {
             }}
           />
         )}
-        {ordered.map((m) =>
-          openers.hidden.has(m._id) ||
-          (m.replyTo && waitingWords.has(m.replyTo)) ||
-          unplayed.has(m._id) ? null : waitingWords.has(m._id) ? (
-            <div
-              key={m._id}
-              className="msg user hearing"
-              aria-label="Hearing you"
-            >
-              <span className="dots" aria-hidden>
-                <i />
-                <i />
-                <i />
-              </span>
-            </div>
-          ) : (
-            <Message
-              key={m._id}
-              m={m}
-              opener={openers.lead.get(m._id)}
-              xray={xrayOn}
-              timing={
-                m.role === "user" && m.clientId
-                  ? talker.timings[m.clientId]
-                  : undefined
-              }
-              model={m.role === "user" ? replyModel.get(m._id) : undefined}
-              onXray={() => setXrayFor(m._id)}
-            />
-          ),
-        )}
-        {(mic.hearing || sending) && !waitingWords.size && (
+        {thread.messages.map((m) => (
+          <ThreadMessage
+            key={m.key}
+            m={m as any}
+            extras={extras}
+            xray={xrayOn}
+            onXray={setXrayFor}
+            timing={m.role === "user" && m.key.startsWith("u:") ? talker.timings[m.key.slice(2)] : undefined}
+            model={m.role === "user" && m.key.startsWith("u:") ? replyModels?.[m.key.slice(2)] : undefined}
+          />
+        ))}
+        {(mic.hearing || sending) && (
           <div className="msg user hearing" aria-label="Hearing you">
             <span className="dots" aria-hidden>
               <i />
@@ -462,7 +395,12 @@ function Coach() {
         )}
       </section>
 
-      {me?.outOfCredit ? (
+      {me?.outOfCredit && !me.demo ? (
+        // Out of today's AI credit with an account already: nothing to do but wait for tomorrow.
+        <div className="nudge keep-bar gate">
+          <span>You've used today's AI credit. The coach can answer again tomorrow.</span>
+        </div>
+      ) : me?.outOfCredit ? (
         // Out of demo credit: the email is the way to keep going, so it takes the composer's place.
         <KeepAccount
           bar
@@ -528,7 +466,7 @@ function Coach() {
         </p>
       )}
 
-      {xrayFor && <Xray messageId={xrayFor} onClose={() => setXrayFor(null)} />}
+      {xrayFor && <Xray call={xrayFor} onClose={() => setXrayFor(null)} />}
       {settings && (
         <Settings
           xray={xrayOn}
@@ -580,58 +518,38 @@ function Welcome({
   );
 }
 
-function Message({
-  m,
-  xray,
-  timing,
-  opener,
-  model,
-  onXray,
-}: {
-  m: Msg;
-  model?: string;
-  opener?: string;
-  xray: boolean;
-  timing?: Timing;
-  onXray: () => void;
-}) {
-  // An opener waiting for its reply looks like the start of that reply (App's `openers` joins
-  // them), so nothing moves when the reply arrives. Other acks ("Starting.") stay small.
-  if (m.ack && m.opener)
-    return (
-      <div className="msg coach">
-        <div>{m.text}</div>
-        {xray && (
-          <button
-            className="xray-btn"
-            style={{ visibility: "hidden" }}
-            tabIndex={-1}
-            aria-hidden
-          >
-            X-ray
-          </button>
-        )}
-      </div>
-    );
-  if (m.ack) return <div className="ack">⚡ {m.text}</div>;
+type ThreadPart = { type: "text"; text: string } | { type: "reasoning"; text: string } | { type: "tool"; toolCallId: string; toolName: string; input: any; state: string; output?: { type: string; value: any } };
+type Extras = { shares: Record<string, { url: string; label: string }>; cards: Record<string, string[]>; routines: any[] } | undefined;
+
+/** One message of the coach's thread: its words, then the cards and buttons its tool calls made. */
+function ThreadMessage({ m, extras, xray, onXray, timing, model }: { m: { key: string; role: string; parts: ThreadPart[]; pending?: boolean; stopped?: boolean; streaming?: boolean; n?: number }; extras: Extras; xray: boolean; onXray: (call: { n: number; text: string }) => void; timing?: Timing; model?: string }) {
+  const text = m.parts.filter((p) => p.type === "text").map((p) => (p as any).text).join("");
+  const tools = m.parts.filter((p): p is Extract<ThreadPart, { type: "tool" }> => p.type === "tool");
+  if (m.role === "system") return xray ? <div className="ack">{text.slice(0, 200)}</div> : null;
+  const role = m.role === "user" ? "user" : "coach";
+  const shows = tools.filter((t) => t.toolName === "howTo" && t.input?.exercise).map((t) => t.input.exercise as string);
+  const cards = tools.flatMap((t) => extras?.cards[t.toolCallId] ?? []).map((id) => extras?.routines.find((r) => r?._id === id)).filter(Boolean);
+  const share = tools.map((t) => extras?.shares[t.toolCallId]).find(Boolean);
+  if (!text && !shows.length && !cards.length && !share && !xray) return null;
   return (
-    <div className={`msg ${m.role}`}>
-      <div>
-        {opener && <span className="opener">{opener} </span>}
-        {m.text}
-      </div>
-      {m.shows?.map((name) => (
+    <div className={`msg ${role}${m.pending ? " pending" : ""}`}>
+      {text && <div>{text}{m.stopped ? " …" : ""}</div>}
+      {shows.map((name) => (
         <ExercisePicture key={name} name={name} />
       ))}
-      {"routineCards" in m &&
-        m.routineCards?.map((c) => <SavedRoutineCard key={c._id} card={c} />)}
-      {m.share && <ShareButton url={m.share.url} label={m.share.label} />}
+      {cards.map((c: any) => (
+        <SavedRoutineCard key={c._id} card={c} />
+      ))}
+      {share && <ShareButton url={share.url} label={share.label} />}
       {xray && (timing || model) && <Latency t={timing} model={model} />}
-      {xray && m.actions?.length ? (
-        <div className="actions">{m.actions.join(" · ")}</div>
-      ) : null}
-      {xray && (
-        <button className="xray-btn" onClick={onXray}>
+      {xray && tools.length > 0 && (
+        <div className="actions">
+          {m.n !== undefined ? `call ${m.n} · ` : ""}
+          {tools.map((t) => `${t.toolName} (${t.state})`).join(" · ")}
+        </div>
+      )}
+      {xray && m.role === "assistant" && m.n !== undefined && !m.streaming && (
+        <button className="xray-btn" onClick={() => onXray({ n: m.n!, text })}>
           X-ray
         </button>
       )}
@@ -639,25 +557,21 @@ function Message({
   );
 }
 
+
 /**
- * X-ray: how long after their voice stopped (or they pressed send) each step happened on this
- * page: the words came back, the opener started, the reply's first sentence started playing.
- * Timed when the browser starts each sound, so the speakers' own delay isn't included.
+ * Under the user's words in the X-ray: from when their voice stopped (or they pressed send) to
+ * their words showing and to the reply's first sound. talk.ts marks each step in this tab, when
+ * the browser starts the sound, so the speakers' own delay isn't included. Words sent from
+ * another device have no timing, only the model that answered (xray.ts, replyModels).
  */
 function Latency({ t, model }: { t?: Timing; model?: string }) {
-  const name = model
-    ? (model.split("/").pop() ?? model).replace(/^claude-/, "")
-    : null;
+  const name = model ? (model.split("/").pop() ?? model).replace(/^claude-/, "") : null;
   if (!t) return <div className="latency">{name}</div>;
-  const s = (at?: number) =>
-    at === undefined ? "…" : `${((at - t.spoke) / 1000).toFixed(2)}s`;
+  const s = (at?: number) => (at === undefined ? "…" : `${((at - t.spoke) / 1000).toFixed(2)}s`);
   return (
     <div className="latency">
       {name ? `${name} · ` : ""}
-      {t.typed ? "sent" : "voice stopped"} →{" "}
-      {t.typed ? "" : `words ${s(t.words)} · `}
-      {t.opener !== undefined ? `opener ${s(t.opener)} · ` : ""}reply sound{" "}
-      {s(t.reply)}
+      {t.typed ? "sent" : "voice stopped"} → {t.typed ? "" : `words ${s(t.words)} · `}reply sound {s(t.reply)}
     </div>
   );
 }
@@ -1178,6 +1092,7 @@ function Settings({
   const voices = useQuery(api.voices.list);
   const setVoice = useMutation(api.training.setVoice);
   const setChaos = useMutation(api.conversation.setChaos);
+  const setTextOnly = useMutation(api.users.setTextOnly);
   const { signOut } = useAuthActions();
   const [perm, setPerm] = useState(
     "Notification" in window ? Notification.permission : "unsupported",
@@ -1204,6 +1119,20 @@ function Settings({
               </option>
             ))}
           </select>
+        </label>
+        <label className="toggle">
+          <input
+            type="checkbox"
+            checked={me?.textOnly ?? false}
+            onChange={(e) => {
+              if (e.target.checked) stopSpeech();
+              void setTextOnly({ on: e.target.checked });
+            }}
+          />
+          <span>
+            Text only
+            <span className="fine"> The coach writes its replies without speaking them. You can still talk to it.</span>
+          </span>
         </label>
         <label className="toggle">
           <input

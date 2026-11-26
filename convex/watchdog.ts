@@ -5,6 +5,7 @@
 // without logging, and has the coach say so out loud and ask how long they really went.
 
 import { v } from "convex/values";
+import { stopwatchEnded } from "./inbox/handles";
 import { internal } from "./_generated/api";
 import { internalAction, internalMutation } from "./_generated/server";
 import { speakText } from "./coach";
@@ -27,6 +28,11 @@ export const sweep = internalMutation({
     for (const a of due) {
       await ctx.db.patch(a._id, { watchAt: undefined, ...(a.endedAt === undefined ? { endedAt: now, abandoned: true } : {}) });
       if (a.endedAt !== undefined) continue;
+      // The coach started it: its thread gets the outcome, and the coach says what happened.
+      if (a.handle) {
+        await stopwatchEnded(ctx, a._id, null);
+        continue;
+      }
       const text = `Your ${a.exercise.toLowerCase()} stopwatch ran ${spokenMinutes(now - a.startedAt)}, which looks like a missed done, so I stopped it without logging. How long did you actually go?`;
       await ctx.scheduler.runAfter(0, internal.watchdog.announce, { userId: a.userId, text });
     }

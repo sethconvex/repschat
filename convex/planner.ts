@@ -17,14 +17,18 @@
 //   npx convex run planner:planWeek '{"userId": "..."}'
 //   npx convex run planner:morning '{"userId": "..."}'
 
-import { Agent, createTool, isStepCount, saveMessage } from "@convex-dev/agent";
+import { Agent, createTool, isStepCount } from "@convex-dev/agent";
+import { wrapLanguageModel } from "ai";
+import { recordSpoken } from "./appLines";
 import { convexGateway } from "@convex-dev/ai-sdk-provider";
 import { v, type Infer } from "convex/values";
 import { z } from "zod";
 import { components, internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
 import { internalAction, internalMutation, internalQuery, mutation, query, type ActionCtx, type QueryCtx } from "./_generated/server";
-import { cachedHistory, DEFAULT_MODEL, readTools } from "./agent";
+import { cachedHistory } from "./inbox/cache";
+import { envSettings } from "./settings";
+import { readTools as readSpecs } from "./toolSpecs";
 import { vPlanDay } from "./awaySchema";
 import { metered } from "./budget";
 import { describeGoals } from "./goals";
@@ -32,7 +36,33 @@ import { healthLines } from "./health";
 import { describeSet } from "./training";
 import { requireUserId } from "./users";
 
-const MODEL = process.env.PLANNER_MODEL ?? DEFAULT_MODEL;
+const MODEL = process.env.PLANNER_MODEL ?? envSettings().fast;
+
+const userOf = (ctx: { userId?: string }) => {
+  if (!ctx.userId) throw new Error("planner tool called without a user");
+  return ctx.userId as Id<"users">;
+};
+
+/** The coach's lookups (toolSpecs.ts), run inside the planner's tool loop. */
+const readTools = {
+  howTo: createTool({
+    ...readSpecs.howTo,
+    execute: async (ctx, { exercise }: any): Promise<string> =>
+      (await ctx.runQuery(internal.library.toolHowTo, { userId: userOf(ctx), exercise })) ?? "Not in the library.",
+  }),
+  findExercises: createTool({
+    ...readSpecs.findExercises,
+    execute: async (ctx, args: any): Promise<string> => await ctx.runQuery(internal.library.toolFindExercises, { userId: userOf(ctx), ...args }),
+  }),
+  getHistory: createTool({
+    ...readSpecs.getHistory,
+    execute: async (ctx, args: any): Promise<string> => await ctx.runQuery(internal.training.toolHistory, { userId: userOf(ctx), ...args }),
+  }),
+  getBests: createTool({
+    ...readSpecs.getBests,
+    execute: async (ctx, { exercise }: any): Promise<string> => await ctx.runQuery(internal.training.toolBests, { userId: userOf(ctx), exercise }),
+  }),
+};
 const DAY = 24 * 60 * 60 * 1000;
 const PLAN_HOUR = 18; // Sunday, local
 const MORNING_HOUR = 6; // first tick at or after this local hour writes the check-in
@@ -207,12 +237,11 @@ function inputText(i: Infer<typeof vInputs>) {
 function plannerAgent(ctx: ActionCtx, userId: Id<"users">, action: string, extra: Record<string, any> = {}) {
   return new Agent(components.agent, {
     name: "Planner",
-    languageModel: convexGateway.messages(MODEL),
+    // Each step of the tool loop reads the steps before it from the prompt cache.
+    languageModel: wrapLanguageModel({ model: convexGateway.messages(MODEL), middleware: [cachedHistory, metered(ctx, { userId, model: MODEL, action })] }),
     tools: { ...readTools, ...extra },
     stopWhen: isStepCount(8),
     callSettings: { maxOutputTokens: 4096 },
-    // Each step of the tool loop reads the steps before it from the prompt cache.
-    languageModelMiddleware: [cachedHistory, metered(ctx, { userId, model: MODEL, action })],
   });
 }
 
@@ -524,10 +553,9 @@ export const heard = mutation({
     if (!c || c.heardAt !== undefined) return null;
     await ctx.db.patch(c._id, { heardAt: Date.now() });
     await ctx.db.insert("messages", { userId, role: "coach", text: c.text, at: Date.now() });
-    const user = await ctx.db.get(userId);
     const plan = await planCovering(ctx, userId, date);
     const day = plan?.days.find((d) => d.date === date);
-    if (user?.threadId) {
+    {
       const content = [
         `(Morning check-in, said when they opened the app) ${c.text}`,
         day ? `Today's plan, from the weekly plan I wrote: ${describeDay(day)}` : "",
@@ -535,7 +563,9 @@ export const heard = mutation({
       ]
         .filter(Boolean)
         .join("\n");
-      await saveMessage(ctx, components.agent, { threadId: user.threadId, userId, message: { role: "assistant", content } });
+      // The coach's thread takes no line without a model call, so the check-in reaches the coach
+      // through its state, as a line the app said (appLines.ts).
+      await recordSpoken(ctx, userId, content);
     }
     return null;
   },

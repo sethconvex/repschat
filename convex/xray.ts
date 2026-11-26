@@ -136,3 +136,89 @@ export const forMessage = query({
     };
   },
 });
+
+/** The traces of the coach's event-log thread (inbox/model.ts, timed): one key per thread. */
+export const xrayKey = (threadId: string) => `thread:${threadId}`;
+
+const letters = (x: string) => x.toLowerCase().replace(/[^a-z0-9]/g, "");
+
+/**
+ * The model calls behind answer `n` on the user's event-log thread (web/src/App.tsx,
+ * ThreadMessage). A call records its number when it runs, but a draft runs before it has one (a
+ * partial's draft, or the one sent with the final words) and becomes call `n` only if it's
+ * kept, so a step also matches when its model text starts the answer's `text`.
+ */
+export const forCall = query({
+  args: { n: v.number(), text: v.string() },
+  handler: async (ctx, { n, text }) => {
+    const userId = await requireUserId(ctx);
+    const threadId = (await ctx.db.get(userId))?.logThreadId;
+    if (!threadId) return null;
+    const recent = await ctx.db
+      .query("traces")
+      .withIndex("by_key", (q) => q.eq("key", xrayKey(threadId)))
+      .order("desc")
+      .take(150);
+    const answer = letters(text);
+    const all = recent
+      .filter((t) => t.userId === userId)
+      .map((t) => {
+        let d: any = {};
+        try {
+          d = JSON.parse(t.detail) ?? {};
+        } catch {}
+        return { t, d, from: (d.requestAt as number | undefined) ?? t.at };
+      });
+    // The draft whose text the answer is. Its Jev pick and the raced model that lost have no
+    // text of their own: they're the steps with the draft's number that ran alongside it.
+    const drafts = all.filter(({ d }) => {
+      const said = letters(d.response?.text ?? "");
+      return d.n !== n && said.length >= 12 && answer.includes(said.slice(0, 60));
+    });
+    const alongside = (s: (typeof all)[number]) =>
+      drafts.some((k) => k.d.n === s.d.n && s.from >= k.from - 2_000 && s.from <= k.t.at);
+    const steps = all.filter((s) => s.d.n === n || alongside(s)).reverse();
+    if (!steps.length) return null;
+    const startAt = Math.min(...steps.map(({ t, d }) => d.requestAt ?? t.at - (t.ms ?? 0)));
+    return {
+      prompt: null,
+      startAt,
+      replyAt: null,
+      steps: steps.map(({ t, d }) => ({
+        _id: t._id,
+        kind: t.kind,
+        label: t.label,
+        at: t.at,
+        offsetMs: (d.requestAt ?? t.at) - startAt,
+        ms: t.ms ?? null,
+        detail: t.detail,
+        pictures: [],
+      })),
+    };
+  },
+});
+
+/** The traces key of the note naming the model that answered the user's words `clientId` (inbox/model.ts, coachModel). */
+export const replyModelKey = (clientId: string) => `reply:${clientId}`;
+
+/**
+ * The model that answered each of the user's words in `clientIds`, for the X-ray line under
+ * them (web/src/App.tsx, Latency). The first note wins: later calls of the same turn (after
+ * tool results) record again.
+ */
+export const replyModels = query({
+  args: { clientIds: v.array(v.string()) },
+  returns: v.record(v.string(), v.string()),
+  handler: async (ctx, { clientIds }) => {
+    const userId = await requireUserId(ctx);
+    const out: Record<string, string> = {};
+    for (const clientId of clientIds.slice(-40)) {
+      const first = await ctx.db
+        .query("traces")
+        .withIndex("by_key", (q) => q.eq("key", replyModelKey(clientId)))
+        .first();
+      if (first && first.userId === userId) out[clientId] = first.label;
+    }
+    return out;
+  },
+});

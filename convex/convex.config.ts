@@ -11,6 +11,8 @@ import cloudflare from "@convex-marketplace/cloudflare/convex.config.js";
 import staticHosting from "@convex-dev/static-hosting/convex.config";
 import aiBudget from "@convex-dev/ai-budget/convex.config";
 import agentReview from "./agentReview/convex.config";
+import agentLog from "@convex-dev/agent/log/convex.config";
+import workpool from "@convex-dev/workpool/convex.config";
 
 const app = defineApp({
   env: {
@@ -44,5 +46,9 @@ app.use(staticHosting);
 app.use(aiBudget);
 // A model reviews recent turns for mistakes and slow spots (convex/review.ts).
 app.use(agentReview);
+// The coach's conversation: one event log per user with one inbox (convex/inbox/coach.ts), and
+// the pool its model calls and action tools run on.
+app.use(agentLog);
+app.use(workpool, { name: "agentLogPool" });
 
 export default app;

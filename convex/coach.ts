@@ -88,64 +88,6 @@ export async function speechResponse(ctx: ActionCtx, text: string, voiceId: stri
   return await call;
 }
 
-/**
- * Speak a finished turn's reply and post it to the transcript. Called by the final generation
- * (fast path) and by the turn's `deliver` step if that didn't happen. `saveReply` keeps only
- * the first copy, and refuses one that's out of date because something new was said.
- */
-export async function speakReply(ctx: ActionCtx, a: { turnId: Id<"turns">; speak?: boolean }) {
-  const t = await ctx.runQuery(internal.turns.forDelivery, { turnId: a.turnId });
-  if (t.replied) return;
-  const { text, actions, shows } = await ctx.runQuery(internal.turns.outcome, { threadId: t.threadId, promptMessageId: t.promptMessageId, joinedIds: t.joinedIds });
-  const spoken = text || "Done.";
-  const voice = await ctx.runQuery(internal.users.voiceOf, { userId: t.userId });
-  const t1 = Date.now();
-  // Recorded ahead while the writes ran (convex/turnSpeech.ts)? Wait for it rather than record twice.
-  let ahead = await ctx.runQuery(internal.turnSpeech.forReply, { turnId: a.turnId, text: spoken });
-  while (!t.streamed && ahead?.status === "recording" && Date.now() - t1 < 8000) {
-    await new Promise((r) => setTimeout(r, 100));
-    ahead = await ctx.runQuery(internal.turnSpeech.forReply, { turnId: a.turnId, text: spoken });
-  }
-  // A streamed reply was recorded a sentence at a time as it was written.
-  const audioUrl = a.speak === false || t.streamed ? null : (ahead?.audioUrl ?? (await speakText(ctx, spoken, voice, t.userId)));
-  const ttsMs = Date.now() - t1;
-  const saved = await ctx.runMutation(internal.training.saveReply, {
-    turnId: a.turnId,
-    replyTo: t.replyTo,
-    text: spoken,
-    actions,
-    ...(shows.length ? { shows } : {}),
-    ...(audioUrl ? { audioUrl } : {}),
-  });
-  // Posted by the recording made ahead while this was running: nothing to report.
-  if (!saved && (await ctx.runQuery(internal.turns.delivered, { turnId: a.turnId }))) return;
-  await ctx.runMutation(internal.xray.record, {
-    userId: t.userId,
-    key: a.turnId,
-    kind: "speech",
-    label: !saved
-      ? "Speech discarded: you said more while it was being made"
-      : t.streamed
-        ? "Reply finished (said as it streamed)"
-        : audioUrl
-        ? "Speech (ElevenLabs via AI Gateway)"
-        : a.speak === false
-          ? "Speech skipped"
-          : "Speech failed, phone voice",
-    ms: ttsMs,
-    detail: JSON.stringify({ text: spoken, voiceId: voice, model: process.env.COACH_TTS_MODEL ?? "elevenlabs/eleven-multilingual-v2", audioUrl }),
-  });
-}
-
-export const deliver = internalAction({
-  args: { turnId: v.id("turns"), speak: v.optional(v.boolean()), localTime: v.optional(v.string()) },
-  returns: v.null(),
-  handler: async (ctx, args) => {
-    await speakReply(ctx, args);
-    return null;
-  },
-});
-
 /** Check that a model name works through the gateway: `npx convex run coach:modelCheck '{"model":"..."}'`. */
 export const modelCheck = internalAction({
   args: { model: v.string() },

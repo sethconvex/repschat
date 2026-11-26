@@ -59,8 +59,22 @@ export const isSpeaking = () => speech.size > 0 || streaming.size > 0 || (typeof
 /** Changes when the user cuts in (stopSpeech): a reply fetched before then is dropped. */
 export const speechGeneration = () => generation;
 
-/** The user cut in: stop the reply that's playing and drop any queued behind it. Cues keep going. */
-export function stopSpeech() {
+// Told inside stopSpeech when the user cut in, before it returns (talk.ts): the speaker reports
+// how much they heard there and then, so its `interrupt` goes out before the words that cut in.
+// Reported after (once the reply's playback promise settled), it reached the server after those
+// words and stopped the reply to them instead.
+const cutIns = new Set<() => void>();
+export function onCutIn(f: () => void) {
+  cutIns.add(f);
+  return () => void cutIns.delete(f);
+}
+
+/**
+ * Stop the reply that's playing and drop any queued behind it. Cues keep going. `cutIn`: the user
+ * talked over it (listen.ts), so the speaker tells the server what they heard (`onCutIn`).
+ */
+export function stopSpeech(opts: { cutIn?: boolean } = {}) {
+  if (opts.cutIn) cutIns.forEach((f) => f());
   generation++;
   speech.forEach((src) => {
     try {
