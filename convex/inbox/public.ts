@@ -233,9 +233,11 @@ export const sendPartialAs = internalMutation({
  * being spoken they heard; without it the engine cuts at the playback position the page
  * reported (`played`). The next prompt keeps only what was said, and drafts are dropped.
  */
-export async function interruptFor(ctx: MutationCtx, userId: Id<"users">, heard?: number) {
+export async function interruptFor(ctx: MutationCtx, userId: Id<"users">, heard?: number, n?: number) {
   const threadId = await threadOf(ctx, userId);
-  await coach.stop(ctx, { threadId, ...(heard !== undefined ? { heard: Math.max(0, Math.round(heard)) } : {}) });
+  // `n`: the call `heard` was measured on. The engine cuts at `heard` only if that call is still
+  // the one in flight when it drains the stop; a later call is cut at 0 (legacy.ts, heardChars).
+  await coach.stop(ctx, { threadId, ...(heard !== undefined ? { heard: Math.max(0, Math.round(heard)) } : {}), ...(n !== undefined ? { n } : {}) });
   return null;
 }
 
@@ -246,9 +248,9 @@ export const interrupt = mutation({
 });
 
 export const interruptAs = internalMutation({
-  args: { userId: v.id("users"), heard: v.optional(v.number()) },
+  args: { userId: v.id("users"), heard: v.optional(v.number()), n: v.optional(v.number()) },
   returns: v.null(),
-  handler: async (ctx, { userId, heard }) => interruptFor(ctx, userId, heard),
+  handler: async (ctx, { userId, heard, n }) => interruptFor(ctx, userId, heard, n),
 });
 
 /**

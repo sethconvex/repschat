@@ -202,15 +202,15 @@ export const mirrorAs = internalAction({
  * engine keeps the answer up to where they stopped hearing it (`coach.stop` with `heard`, in
  * characters of the call in flight).
  *
- * This query finds where those sentences end in the reply in flight, or null with no reply in
- * flight. `talkFor` runs it outside the mutation that stops the reply (`inbox.public.interruptAs`):
+ * This query finds where those sentences end in the reply in flight, and that call's number, or
+ * null with no reply in flight. `talkFor` runs it outside the mutation that stops the reply (`inbox.public.interruptAs`):
  * `coach.streaming` reads the reply's chunks, which the model call inserts into at every clause
  * end, and inside the mutation each insert made the stop conflict and retry until it failed. The
  * sentences already heard don't change, so reading them a moment before the stop loses nothing.
  */
 export const heardChars = internalQuery({
   args: { userId: v.id("users"), heardParts: v.number() },
-  returns: v.union(v.number(), v.null()),
+  returns: v.union(v.object({ heard: v.number(), n: v.number() }), v.null()),
   handler: async (ctx, { userId, heardParts }) => {
     const threadId = (await ctx.db.get(userId))?.logThreadId;
     if (!threadId) return null;
@@ -218,7 +218,8 @@ export const heardChars = internalQuery({
     if (!t) return null;
     let heard = 0;
     for (const part of stableSentences(t.text, false).slice(0, heardParts)) heard = t.text.indexOf(part, heard) + part.length;
-    return heard;
+    // `n` goes with the stop, so a call that started since this read isn't cut at this offset.
+    return { heard, n: t.n };
   },
 });
 
@@ -239,8 +240,8 @@ export async function talkFor(
   a: { text: string; clientId: string; localTime?: string; draft?: boolean; heardParts?: number | bigint },
 ) {
   if (a.heardParts !== undefined) {
-    const heard = await ctx.runQuery(internal.legacy.heardChars, { userId, heardParts: Number(a.heardParts) });
-    await ctx.runMutation(internal.inbox.public.interruptAs, { userId, ...(heard === null ? {} : { heard }) });
+    const at = await ctx.runQuery(internal.legacy.heardChars, { userId, heardParts: Number(a.heardParts) });
+    await ctx.runMutation(internal.inbox.public.interruptAs, { userId, ...(at ?? {}) });
   }
   if (a.draft) {
     await ctx.runMutation(internal.legacy.holdDraft, { userId, clientId: a.clientId, text: a.text });
