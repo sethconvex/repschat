@@ -641,7 +641,8 @@ export default defineSchema({
     from: v.optional(v.string()),
     // A quick acknowledgement ("Starting a timer.") spoken before the real reply.
     ack: v.optional(v.boolean()),
-    // An ack that is the phone's interjection (openers): shown in the chat, never spoken from here.
+    // An ack the phone already said on its own and shows in the chat but never speaks again: its
+    // interjection (openers), or a countdown's form cue (timerFlow.ts, fire).
     opener: v.optional(v.boolean()),
     // A reply streamed as the model writes it: one part per sentence, each played once its
     // recording is ready (`ready`; no audioUrl then means the phone's own voice). `streaming`

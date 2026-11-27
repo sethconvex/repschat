@@ -46,6 +46,9 @@ struct RootView: View {
       case .signedIn:
         MainTabs()
           .onAppear {
+            // The coach listens and talks through a workout while nobody touches the screen. A
+            // locked phone stops the mic and the replies, so the screen stays on while signed in.
+            UIApplication.shared.isIdleTimerDisabled = true
             training.session = session
             training.start()
             session.start()
@@ -68,6 +71,7 @@ struct RootView: View {
   }
 
   private func signedOut() {
+    UIApplication.shared.isIdleTimerDisabled = false
     training.stop()
     session.stopWatching()
     WatchLink.shared.stop()

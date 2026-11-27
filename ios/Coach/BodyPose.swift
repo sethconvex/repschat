@@ -146,8 +146,6 @@ final class BodyPose: ObservableObject {
       guard on else { capture.stop(); return }
       guard ok else { status = .noCamera; return }
       status = .looking
-      // Propped up across the room, nobody touches the screen; keep it (and the camera) on.
-      UIApplication.shared.isIdleTimerDisabled = true
     }
   }
 
@@ -163,7 +161,6 @@ final class BodyPose: ObservableObject {
     ghost = nil
     backShown = nil
     BodyMotion.shared.cameraOff()
-    UIApplication.shared.isIdleTimerDisabled = false
     if wasRunning { Task { try? await Backend.client.run("pose:stop") } }
   }
 

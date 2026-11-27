@@ -411,7 +411,13 @@ export const fire = internalMutation({
     // The phone speaks the cue now, from this row. The coach's thread gets the cues that carry
     // meaning; the count from five down is only sound.
     if (ending) await timerOutcome(ctx, e);
-    else if (e.kind === "cue" && !COUNT.has(e.text)) await recordSpoken(ctx, e.userId, e.text);
+    else if (e.kind === "cue" && !COUNT.has(e.text)) {
+      await recordSpoken(ctx, e.userId, e.text);
+      // A form cue ("Hips down.") or "Switch sides." also shows in the chat. The phone already
+      // spoke it from this row, so it goes in as an ack, which the phone shows but never speaks
+      // again (ios/Coach/CoachView.swift shows acks marked `opener`; Voice.swift skips acks).
+      if (e.text !== "Ten seconds.") await ctx.db.insert("messages", { userId: e.userId, role: "coach", text: e.text, ack: true, opener: true, at: Date.now() });
+    }
     return null;
   },
 });
