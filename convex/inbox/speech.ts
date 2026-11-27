@@ -10,6 +10,7 @@
 import { v } from "convex/values";
 import { internalMutation, internalQuery, type QueryCtx } from "../_generated/server";
 import { coach } from "./coach";
+import { latestCallN } from "./thread";
 
 /**
  * Where a spoken sentence ends in `text`, or -1. A sentence is at least 12 characters, so "OK."
@@ -50,8 +51,7 @@ export function sentences(text: string, final: boolean): Array<{ start: number; 
  * Sentence `i` of model call `n` on the thread: `ready` with its text and where it starts in the
  * answer, `wait` while the call is still writing (or hasn't started), `end` when the call is
  * over and has no sentence `i`. The speaker polls this while a call streams (http.ts, /speech),
- * so it reads call `n`'s text, live or logged, in one component call (`coach.text`, engine
- * build 6ea5d937).
+ * so it reads call `n`'s text, live or logged, in one component call (`coach.readReply`).
  */
 export const sentence = internalQuery({
   args: { threadId: v.string(), n: v.number(), i: v.number() },
@@ -63,23 +63,23 @@ export const sentence = internalQuery({
     v.object({ kind: v.literal("talk") }),
   ),
   handler: async (ctx, { threadId, n, i }) => {
-    const t = await coach.text(ctx, { threadId, n });
+    const t = await coach.readReply(ctx, { threadId, n });
     if (t) {
-      // `done`: the text ends a text part (a tool call or the end follows), so its last sentence
-      // is whole even without a full stop. A logged answer is all there is.
-      const s = sentences(t.text, t.done || t.logged)[i];
+      // `textEnded`: the text ends a text part (a tool call or the end follows), so its last
+      // sentence is whole even without a full stop. A call that stopped running is all there is.
+      const s = sentences(t.text, t.textEnded || !t.running)[i];
       // A sentence /speech would make: unless /talk speaks this call (talk.ts, claimOf).
       if (s) {
         const c = await claimOf(ctx, threadId, n);
         if (c === "talk") return { kind: "talk" as const };
         if (c === "wait") return { kind: "wait" as const };
       }
-      return s ? { kind: "ready" as const, ...s } : t.logged ? { kind: "end" as const } : { kind: "wait" as const };
+      return s ? { kind: "ready" as const, ...s } : !t.running ? { kind: "end" as const } : { kind: "wait" as const };
     }
     // No text for call `n`: it hasn't started, or it ended with nothing to say (it failed, or
     // stop ended it before it wrote anything) and a later call has started.
-    const latest = await coach.text(ctx, { threadId });
-    return latest && latest.n > n ? { kind: "end" as const } : { kind: "wait" as const };
+    const latest = await latestCallN(ctx, threadId);
+    return latest !== null && latest > n ? { kind: "end" as const } : { kind: "wait" as const };
   },
 });
 

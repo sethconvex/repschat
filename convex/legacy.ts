@@ -17,6 +17,7 @@ import type { Id } from "./_generated/dataModel";
 import { internalAction, internalMutation, internalQuery, type ActionCtx, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { coach } from "./inbox/coach";
 import { sendFor, sendFinalFor } from "./inbox/public";
+import { isWords, latestMessages, toolParts } from "./inbox/thread";
 
 /**
  * The sentences of `text`, split so that more text never moves a split already made. Old builds
@@ -60,46 +61,49 @@ const FAILED_LINE = "Sorry, I couldn't answer that just now. Try again in a bit.
  * words are in the thread (a draft not yet committed), the draft's own text under that key.
  */
 export async function turnSentences(ctx: QueryCtx, threadId: string, clientId: string): Promise<Turn> {
-  const page = await coach.messages(ctx, { threadId, page: { numItems: 60 } });
-  const msgs = page.messages;
-  const ui = msgs.findIndex((m) => m.role === "user" && m.key === `u:${clientId}`);
+  const page = await latestMessages(ctx, threadId, 60);
+  const msgs = page.page;
+  const ui = msgs.findIndex((m) => isWords(m) && m.id === `u:${clientId}`);
   if (ui < 0) {
-    const d = await coach.text(ctx, { threadId, draft: clientId });
-    return { found: false, parts: d ? stableSentences(d.text, d.done || d.logged) : [], done: false, shows: [], toolCallIds: [] };
+    const d = await coach.readReply(ctx, { threadId, draftId: clientId });
+    return { found: false, parts: d ? stableSentences(d.text, d.textEnded || !d.running) : [], done: false, shows: [], toolCallIds: [] };
   }
-  const nOf = (from: number, to: number) => msgs.slice(from, to).flatMap((m) => (m.role === "assistant" && m.n !== undefined && !m.record ? [m.n] : []));
+  const nOf = (from: number, to: number) =>
+    msgs.slice(from, to).flatMap((m) => (m.role === "assistant" && m.metadata?.n !== undefined && !m.metadata.record ? [m.metadata.n] : []));
   const before = nOf(0, ui);
-  const nextUser = msgs.findIndex((m, i) => i > ui && m.role === "user");
+  // A handle's outcome is a user record (handles.ts, postHandleOutcome): the coach's answer to
+  // it belongs to the turn, as the old engine's delivery did.
+  const nextUser = msgs.findIndex((m, i) => i > ui && isWords(m));
   const mine = nOf(ui + 1, nextUser < 0 ? msgs.length : nextUser);
   // The calls before their words end at `base`; theirs run from base + 1 to the call before the
   // next user words (`last`), or on while the thread is busy.
   let base = before.length ? Math.max(...before) : mine.length ? Math.min(...mine) - 1 : -1;
   if (!before.length && !mine.length) {
-    const latest = await coach.text(ctx, { threadId });
-    if (latest && !page.isDone) base = latest.logged ? latest.n : latest.n - 1;
+    const latest = await coach.readReply(ctx, { threadId });
+    if (latest && !page.isDone) base = latest.running ? latest.n - 1 : latest.n;
   }
   const last = nextUser < 0 ? null : mine.length ? Math.max(...mine) : base;
   const parts: string[] = [];
   let writing = false;
   for (let n = base + 1; last === null || n <= last; n++) {
-    const t = await coach.text(ctx, { threadId, n });
+    const t = await coach.readReply(ctx, { threadId, n });
     if (!t) break;
-    const final = t.done || t.logged || !!t.ended;
-    parts.push(...stableSentences(t.text, final));
-    if (!t.logged && !t.ended) {
+    // The old engine's `done` (the text part ended) is `textEnded`; its `logged` and `ended`
+    // (the call is over) are `!running`.
+    parts.push(...stableSentences(t.text, t.textEnded || !t.running));
+    if (t.running) {
       writing = true;
       break;
     }
   }
-  const pending = msgs[ui]?.pending ?? false;
+  const pending = msgs[ui]?.metadata?.pending ?? false;
   const done = !writing && !pending && (nextUser >= 0 || !BUSY.has(page.status ?? "idle"));
   // The model call failed or the budget refused it: old builds have no other way to say so, and
   // would otherwise wait in silence. The line goes into `parts`, so /speech says it too.
   if (done && !parts.length && nextUser < 0 && FAILED.has(page.status ?? "")) parts.push(FAILED_LINE);
   // The reply's tool calls: howTo's exercise is a picture under the reply, and a share or
   // routine card is found by its call (inbox/tools.ts, callShares and callCards).
-  const tools = msgs.slice(ui + 1, nextUser < 0 ? msgs.length : nextUser).flatMap((m) => (m.role === "assistant" ? m.parts : []));
-  const calls = tools.flatMap((p) => (p.type === "tool" ? [p] : []));
+  const calls = msgs.slice(ui + 1, nextUser < 0 ? msgs.length : nextUser).flatMap((m) => (m.role === "assistant" ? toolParts(m) : []));
   const shows = calls.flatMap((p) => (p.toolName === "howTo" && typeof (p.input as { exercise?: unknown })?.exercise === "string" ? [(p.input as { exercise: string }).exercise] : []));
   return { found: true, parts, done, shows, toolCallIds: calls.map((p) => p.toolCallId) };
 }
@@ -199,12 +203,12 @@ export const mirrorAs = internalAction({
 
 /**
  * `heardParts`: they talked over the last reply after hearing that many of its sentences. The
- * engine keeps the answer up to where they stopped hearing it (`coach.stop` with `heard`, in
+ * engine keeps the answer up to where they stopped hearing it (`coach.truncate` with `at`, in
  * characters of the call in flight).
  *
  * This query finds where those sentences end in the reply in flight, and that call's number, or
  * null with no reply in flight. `talkFor` runs it outside the mutation that stops the reply (`inbox.public.interruptAs`):
- * `coach.streaming` reads the reply's chunks, which the model call inserts into at every clause
+ * `coach.readReply` reads the reply's chunks, which the model call inserts into at every clause
  * end, and inside the mutation each insert made the stop conflict and retry until it failed. The
  * sentences already heard don't change, so reading them a moment before the stop loses nothing.
  */
@@ -214,7 +218,7 @@ export const heardChars = internalQuery({
   handler: async (ctx, { userId, heardParts }) => {
     const threadId = (await ctx.db.get(userId))?.logThreadId;
     if (!threadId) return null;
-    const t = await coach.streaming(ctx, { threadId });
+    const t = await coach.readReply(ctx, { threadId });
     if (!t) return null;
     let heard = 0;
     for (const part of stableSentences(t.text, false).slice(0, heardParts)) heard = t.text.indexOf(part, heard) + part.length;

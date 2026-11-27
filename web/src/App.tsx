@@ -18,7 +18,8 @@ import {
 import { keepClockSynced, serverToPerf } from "./clock";
 import { canListen, useListener } from "./listen";
 import { useTalk, type Timing } from "./talk";
-import { useThread } from "@convex-dev/agent/log/react";
+import type { AgentUIMessage, AgentUIPart } from "@convex-dev/agent/log";
+import { useUIMessages } from "@convex-dev/agent/log/react";
 import { Landing } from "./Landing";
 import { RoutineCard as SavedRoutineCard } from "./RoutineCard";
 import { fmtMs, Xray } from "./Xray";
@@ -66,10 +67,18 @@ function notify(title: string, body: string) {
   } catch {}
 }
 
-// Built once: `api.inbox.public.messages` returns a new Proxy on every access, and useThread
-// keys its subscriptions on these references, so a fresh object each render would resubscribe
-// on every render and loop.
-const THREAD_QUERIES = { messages: api.inbox.public.messages, streaming: api.inbox.public.streaming };
+// Built once: `api.inbox.public.listUIMessages` returns a new Proxy on every access, and
+// useUIMessages keys its subscriptions on the reference, so a fresh one each render would
+// resubscribe on every render and loop.
+const THREAD_QUERY = api.inbox.public.listUIMessages;
+/** How many of the thread's newest messages the page shows. */
+const THREAD_PAGE = 30;
+
+/**
+ * Whether a thread message is shown: not a handle's outcome, which the server saves as a user
+ * record for the model (convex/inbox/handles.ts, postHandleOutcome) and nobody said.
+ */
+const shownInChat = (m: AgentUIMessage) => !(m.role === "user" && m.metadata?.record);
 
 function Coach() {
   const messages = useQuery(api.training.recentMessages);
@@ -120,15 +129,14 @@ function Coach() {
   // (streamed text inline while a model call runs) and tool calls. App lines (timer cues, a
   // routine's next step) are still `messages` rows, spoken by the effect below.
   const threadId = useQuery(api.inbox.public.myThread);
-  // useThread is undefined until the newest page loads (and while skipped).
-  const thread = useThread(
-    THREAD_QUERIES,
-    threadId ? { threadId } : "skip",
-  ) ?? { messages: [], status: undefined, streaming: null };
+  // `threadStatus` is undefined until the newest page loads (and while skipped). The answer that
+  // is streaming is the last assistant message (`metadata.streaming`).
+  const ui = useUIMessages(THREAD_QUERY, threadId ? { threadId } : "skip", { initialNumItems: THREAD_PAGE });
+  const thread = { messages: (ui.results as AgentUIMessage[]).filter(shownInChat), status: ui.threadStatus };
   // The model that answered each of the user's words, for the X-ray line under them.
   const replyModels = useQuery(
     api.xray.replyModels,
-    xrayOn ? { clientIds: thread.messages.filter((m) => m.role === "user" && m.key.startsWith("u:")).map((m) => m.key.slice(2)) } : "skip",
+    xrayOn ? { clientIds: thread.messages.filter((m) => m.role === "user" && m.id.startsWith("u:")).map((m) => m.id.slice(2)) } : "skip",
   );
   const latestN =
     threadId === undefined
@@ -137,7 +145,7 @@ function Coach() {
         ? -1
         : thread.status === undefined
           ? undefined
-          : Math.max(-1, thread.streaming?.n ?? -1, ...thread.messages.map((m) => m.n ?? -1));
+          : Math.max(-1, ...thread.messages.map((m) => m.metadata?.n ?? -1));
   // Text only (Settings, users.textOnly): the speaker fetches no reply audio, and the server
   // makes none (convex/http.ts). Per account, so the phone and the browser agree.
   const textOnly = me?.textOnly ?? false;
@@ -146,9 +154,7 @@ function Coach() {
   useEffect(() => {
     if (textOnly) stopSpeech();
   }, [textOnly]);
-  const toolCallIds = thread.messages.flatMap((m) =>
-    (m.parts as any[]).filter((p) => p.type === "tool").map((p) => p.toolCallId as string),
-  );
+  const toolCallIds = thread.messages.flatMap((m) => m.parts.flatMap((p) => (p.type === "dynamic-tool" ? [p.toolCallId] : [])));
   const extras = useQuery(api.inbox.public.extras, toolCallIds.length ? { toolCallIds } : "skip");
   const sending = Object.values(talker.timings).some(
     (t) => !t.typed && t.reply === undefined && performance.now() - t.spoke < 10_000,
@@ -366,13 +372,13 @@ function Coach() {
         )}
         {thread.messages.map((m) => (
           <ThreadMessage
-            key={m.key}
-            m={m as any}
+            key={m.id}
+            m={m}
             extras={extras}
             xray={xrayOn}
             onXray={setXrayFor}
-            timing={m.role === "user" && m.key.startsWith("u:") ? talker.timings[m.key.slice(2)] : undefined}
-            model={m.role === "user" && m.key.startsWith("u:") ? replyModels?.[m.key.slice(2)] : undefined}
+            timing={m.role === "user" && m.id.startsWith("u:") ? talker.timings[m.id.slice(2)] : undefined}
+            model={m.role === "user" && m.id.startsWith("u:") ? replyModels?.[m.id.slice(2)] : undefined}
           />
         ))}
         {(mic.hearing || sending) && (
@@ -518,16 +524,21 @@ function Welcome({
   );
 }
 
-type ThreadPart = { type: "text"; text: string } | { type: "reasoning"; text: string } | { type: "tool"; toolCallId: string; toolName: string; input: any; state: string; output?: { type: string; value: any } };
+type ToolPart = Extract<AgentUIPart, { type: "dynamic-tool" }>;
 type Extras = { shares: Record<string, { url: string; label: string }>; cards: Record<string, string[]>; routines: any[] } | undefined;
 
 /** One message of the coach's thread: its words, then the cards and buttons its tool calls made. */
-function ThreadMessage({ m, extras, xray, onXray, timing, model }: { m: { key: string; role: string; parts: ThreadPart[]; pending?: boolean; stopped?: boolean; streaming?: boolean; n?: number }; extras: Extras; xray: boolean; onXray: (call: { n: number; text: string }) => void; timing?: Timing; model?: string }) {
-  const text = m.parts.filter((p) => p.type === "text").map((p) => (p as any).text).join("");
-  const tools = m.parts.filter((p): p is Extract<ThreadPart, { type: "tool" }> => p.type === "tool");
+function ThreadMessage({ m: message, extras, xray, onXray, timing, model }: { m: AgentUIMessage; extras: Extras; xray: boolean; onXray: (call: { n: number; text: string }) => void; timing?: Timing; model?: string }) {
+  // The engine's facts about the message (`pending`, `stopped`, `streaming`, its call `n`) are in its metadata.
+  const m = { role: message.role, parts: message.parts, ...message.metadata };
+  const text = m.parts.map((p) => (p.type === "text" ? p.text : "")).join("");
+  const tools = m.parts.filter((p): p is ToolPart => p.type === "dynamic-tool");
   if (m.role === "system") return xray ? <div className="ack">{text.slice(0, 200)}</div> : null;
   const role = m.role === "user" ? "user" : "coach";
-  const shows = tools.filter((t) => t.toolName === "howTo" && t.input?.exercise).map((t) => t.input.exercise as string);
+  const shows = tools.flatMap((t) => {
+    const exercise = (t.input as { exercise?: unknown } | undefined)?.exercise;
+    return t.toolName === "howTo" && typeof exercise === "string" && exercise ? [exercise] : [];
+  });
   const cards = tools.flatMap((t) => extras?.cards[t.toolCallId] ?? []).map((id) => extras?.routines.find((r) => r?._id === id)).filter(Boolean);
   const share = tools.map((t) => extras?.shares[t.toolCallId]).find(Boolean);
   if (!text && !shows.length && !cards.length && !share && !xray) return null;

@@ -5,6 +5,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { internal } from "../convex/_generated/api";
 import { coach } from "../convex/inbox/coach";
+import { latestMessages } from "../convex/inbox/thread";
 import { newUser, say, scripted, settle, setup } from "./harness";
 
 beforeEach(() => vi.useFakeTimers());
@@ -26,9 +27,9 @@ test("600 exchanges, then a summary: the page read stays small, the prompt shrin
     if (i % 100 === 0 || i === N - 1) {
       const threadId = (await t.query(internal.inbox.public.threadFor, { userId }))!;
       const p = performance.now();
-      const page = await t.query(async (ctx) => await coach.messages(ctx, { threadId }));
+      const page = await t.query(async (ctx) => await latestMessages(ctx, threadId, 30));
       pageMs.push(performance.now() - p);
-      expect(page.messages.length).toBeLessThanOrEqual(50);
+      expect(page.page.length).toBeLessThanOrEqual(50);
     }
   }
   const threadId = (await t.query(internal.inbox.public.threadFor, { userId }))!;

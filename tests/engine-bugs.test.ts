@@ -4,6 +4,7 @@
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { internal } from "../convex/_generated/api";
 import { coach } from "../convex/inbox/coach";
+import { latestMessages } from "../convex/inbox/thread";
 import { call, newUser, pumpUntil, say, scripted, settle, setup } from "./harness";
 
 beforeEach(() => vi.useFakeTimers());
@@ -26,8 +27,8 @@ test("a message sent while an answer streams is shown after that answer, where t
   expect(prompt).toEqual(["user: what's first?", "assistant: Squats today. Keep your chest up and go slow.", "user: actually lunges"]);
 
   const threadId = (await t.query(internal.inbox.public.threadFor, { userId }))!;
-  const page = await t.query(async (ctx) => await coach.messages(ctx, { threadId }));
-  const shown = page.messages.map((m: any) => `${m.role}: ${m.parts.map((p: any) => p.text ?? "").join("")}`);
+  const page = await t.query(async (ctx) => await latestMessages(ctx, threadId, 30));
+  const shown = page.page.map((m: any) => `${m.role}: ${m.parts.map((p: any) => p.text ?? "").join("")}`);
   // Fails on d920869a: the view puts "actually lunges" before the answer it interrupted.
   expect(shown).toEqual([...prompt, "assistant: Okay, lunges instead."]);
 });
@@ -53,7 +54,7 @@ test("with the scheduler running late, 'Time!' still comes before the drafted fo
     globalThis.setTimeout = real;
   }
   const threadId = (await t.query(internal.inbox.public.threadFor, { userId }))!;
-  const page = await t.query(async (ctx) => await coach.messages(ctx, { threadId }));
-  const shown = page.messages.map((m: any) => `${m.role}: ${m.parts.map((p: any) => p.text ?? "").join("")}`);
+  const page = await t.query(async (ctx) => await latestMessages(ctx, threadId, 30));
+  const shown = page.page.map((m: any) => `${m.role}: ${m.parts.map((p: any) => p.text ?? "").join("")}`);
   expect(shown.slice(-3)).toEqual(["assistant: Ten seconds.", "assistant: Time!", "assistant: Nice hold. Rest a minute."]);
 });

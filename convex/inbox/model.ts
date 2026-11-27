@@ -1,10 +1,12 @@
-// The model each coach model call uses, built per call by the engine's `model` option. The model
+// The model each coach model call uses, built per call by the agent's `prepareStep`. The model
 // id "race" (rules.ts, RACE) is Haiku and Sonnet raced with Jev's pick (raced.ts); each of them
 // is built as below. The call's system prompt and tools come from the reply's options. This adds:
 // - withAppState: the user's state as the last message, read when the call's action started
 //   (coach.ts, callModel), at the same time as the engine reads the call's context. The engine's
 //   own `appState` option is read inside `advance`, and isn't carried to the call after an
 //   answer's tool results; this one is on every call. A retry gets the state as it is then.
+// - refused: no request once the budget has refused one of the user's calls today (rules.ts,
+//   CallInputs.outOfCredit). The old engine's `beforeModelCall` did this inside `advance`.
 // - limits: the output cap. The engine marks the prompt for Anthropic's cache itself.
 // - metered: charges the call to the user's AI budget (budget.ts).
 // - timed: logs when the request went out and its first token came back, for the latency runs
@@ -13,6 +15,8 @@
 
 import { messagesModel } from "../fakeModels";
 import { wrapLanguageModel, type LanguageModelMiddleware } from "ai";
+import type { LanguageModelV4 } from "@ai-sdk/provider";
+import { ConvexError } from "convex/values";
 import { internal } from "../_generated/api";
 import type { Id } from "../_generated/dataModel";
 import type { ActionCtx } from "../_generated/server";
@@ -197,10 +201,27 @@ function timed(ctx: ActionCtx, o: { threadId: string; userId: string; n: number;
   };
 }
 
+/**
+ * A model whose request fails with a ConvexError: the engine ends that call with no answer and
+ * doesn't retry it, and the thread's status is `failed` (legacy.ts says FAILED_LINE then). A
+ * draft that fails so is dropped.
+ */
+function refused(reason: string): LanguageModelV4 {
+  const fail = async (): Promise<never> => {
+    throw new ConvexError({ kind: "OutOfCredit", message: reason });
+  };
+  return { specificationVersion: "v4", provider: "coach", modelId: "refused", supportedUrls: {}, doGenerate: fail, doStream: fail };
+}
+
+/**
+ * The model for one coach call, from the agent's `prepareStep` (coach.ts): `model` is the id the
+ * reply options named, if any; `runtimeContext` is what a draft's options carried (rules.ts,
+ * draftOptionsRead).
+ */
 export async function coachModel(
   ctx: ActionCtx,
-  info: { threadId: string; userId?: string; n: number; model?: string; call: string; draft?: string; data?: any },
-) {
+  info: { threadId: string; userId?: string; n: number; model?: string; call: string; draft?: string; runtimeContext?: any; stepNumber?: number },
+): Promise<LanguageModelV4> {
   const { threadId, userId, n, call: callId } = info;
   if (!userId) throw new Error("coach thread without a user");
   let call = inflight.get(callKey(threadId, callId));
@@ -208,12 +229,12 @@ export async function coachModel(
     call = { pending: [], startedAt: Date.now() };
     orphans.set(threadId, [...(orphans.get(threadId) ?? []), call]);
   }
-  // The draft the engine starts with the final words carries what `callInputs` would read
-  // (rules.ts, beforeSend) as `data`, and the engine sends its app state (`appState`): its
-  // request waits for no query. `data` is for that call only; the turn's later calls query, for
-  // the state after the tool results.
+  // A draft started from an action carries what `callInputs` would read (rules.ts,
+  // draftOptionsRead) as `runtimeContext`, and the engine sends its app state (`appState`): its
+  // request waits for no query. It is for the turn's first call only (`stepNumber` 0): the later
+  // calls query, for the state after the tool results and the race's saved pick.
   const model = info.model;
-  const carried: CallInputs | undefined = info.data?.inputs;
+  const carried: CallInputs | undefined = info.stepNumber ? undefined : info.runtimeContext?.inputs;
   const inputs: Promise<CallInputs | null> = carried ? Promise.resolve(carried) : (call?.inputs ?? ctx.runQuery(internal.inbox.rules.callInputs, { threadId }));
   const one = (id: string, providerOptions?: Record<string, any>) => built(ctx, { threadId, userId, n, id, inputs, call, providerOptions });
   // Which model answered the user's words `clientId`, for the X-ray line under them
@@ -232,15 +253,18 @@ export async function coachModel(
     call?.pending.push(saved);
   };
   if (model !== RACE) {
-    const id = model ?? (await inputs)?.fast;
+    const read = await inputs;
+    const id = model ?? read?.fast;
     if (!id) throw new Error("coach thread without a user");
-    void inputs.then((p) => answeredBy(info.draft ?? p?.clientId, id));
-    return one(id);
+    if (read?.outOfCredit) return refused("Out of AI credit for today.");
+    answeredBy(info.draft ?? read?.clientId, id);
+    return one(id) as LanguageModelV4;
   }
   const p = await inputs;
   if (!p) throw new Error("coach thread without a user");
+  if (p.outOfCredit) return refused("Out of AI credit for today.");
   // The turn's later calls (after tool results) use the model the race picked for its words.
-  if (p.pick) return one(p.pick === "strong" ? p.strong : p.fast, p.pick === "strong" ? p.strongOptions : p.fastOptions);
+  if (p.pick) return one(p.pick === "strong" ? p.strong : p.fast, p.pick === "strong" ? p.strongOptions : p.fastOptions) as LanguageModelV4;
   const clientId = p.clientId;
   // A draft's words were just sent to Jev by `judged` in this same action (/talk; earlyPick.ts).
   const early = info.draft ? earlyPick(info.draft) : undefined;

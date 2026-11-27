@@ -1,14 +1,14 @@
 // One request for a spoken turn (POST /talk, routed in http.ts). The page posts the words it
 // heard at a pause (web/src/listen.ts, `transcribe`): the audio as a WAV body, or the words of
 // its realtime transcription as `text=` in the `x-talk` header. This action transcribes them, starts the reply's draft
-// in this same action (`coach.startDraft`), asks Jev about them, and streams one response back:
+// in this same action (`coach.streamText` with `draft`), asks Jev about them, and streams one response back:
 // first the words and Jev's verdict, then the reply's audio sentence by sentence.
 //
 // The old path took four hops more for the reply's first sound: `hear` scheduled `draftAs`
 // (about 55 ms), the words went back to the page and the page asked /speech, /speech waited for
 // the sentence to be saved and for its query to run again (about 110 ms after the model sent
 // it), and only then asked for the audio. Here the first sentence's text comes from the draft's
-// own `parts` in this process and goes to text to speech the moment it ends.
+// own `fullStream` in this process and goes to text to speech the moment it ends.
 //
 // The response is a stream of records: one byte for the kind, four (big-endian) for the
 // length, then the payload. Kind 1 is JSON: `heard` (the words; `hear`'s result), `sentence`
@@ -142,10 +142,10 @@ export function talkStream(
       // The claim is in before the page hears the words, so before it can commit the draft and
       // the call's text be saved: /speech never makes audio of this call (inbox/speech.ts).
       const claimed = ctx.runMutation(internal.inbox.speech.claim, { threadId: tid, clientId });
-      const drafting = coach.startDraft(ctx, tid, { ...read[1], key: clientId, user: text });
+      const drafting = coach.streamText(ctx, { threadId: tid, userId }, { ...read[1], prompt: text, draft: { id: clientId } });
       drafting.catch(() => {});
       // The words go back without waiting for the draft's row, as `hear` does: words committed
-      // before it (inbox/rules.ts, `drafted`) start a call of their own, which /speech speaks once
+      // before it find no draft under their id (handlers.ts, `on`) and start a call of their own, which /speech speaks once
       // the claim settles empty. The claim itself is in by now, so /speech can't race it.
       const j = await verdict;
       await claimed;
@@ -173,7 +173,7 @@ export function talkStream(
       }
 
       // The draft's sentences as they end in its text, each sent to text to speech at once; the
-      // writer below sends their audio in order. `done` on a part: the text part ended (a tool
+      // writer below sends their audio in order. A `text-end` part: the text part ended (a tool
       // call or the end follows), so its last sentence is whole without a full stop.
       type Job = { i: number; start: number; text: string; audio: Promise<Response | null> };
       const jobs: Job[] = [];
@@ -199,13 +199,15 @@ export function talkStream(
           jobs.push({ i, start, text: said, audio: tts });
           wake();
         };
-        for await (const part of d.parts) {
+        for await (const part of d.fullStream) {
           if (cancelled) break;
-          if (part.lead) continue;
-          all += part.text;
-          for (let end; (end = sentenceEnd(all.slice(at), jobs.length === 0)) > 0; ) push(end);
+          // The lead line (`data-lead`) isn't the model's text; the coach sets none.
+          if (part.type === "text-delta") {
+            all += part.text;
+            for (let end; (end = sentenceEnd(all.slice(at), jobs.length === 0)) > 0; ) push(end);
+          }
           // The text part ended (a tool call or the end follows): its last sentence is whole.
-          if (part.done && all.slice(at).trim()) push(all.length - at);
+          if (part.type === "text-end" && all.slice(at).trim()) push(all.length - at);
         }
         if (!cancelled && all.slice(at).trim()) push(all.length - at);
         over = true;

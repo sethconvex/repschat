@@ -12,6 +12,7 @@ import { internal } from "../_generated/api";
 import { internalAction, internalMutation, internalQuery } from "../_generated/server";
 import { isBudgetLimit, metered } from "../budget";
 import { coach } from "./coach";
+import { isWords, latestMessages, textOf } from "./thread";
 
 const FAST_MODEL = process.env.COACH_FAST_MODEL ?? "anthropic/claude-haiku-5.5";
 
@@ -64,7 +65,7 @@ export const report = internalMutation({
   returns: v.null(),
   handler: async (ctx, { threadId, clientId, verdict, step }) => {
     // Keyed by the message, so a retried action sends it once.
-    await coach.send(ctx, threadId, { event: verdict, clientId, ...(step === undefined ? {} : { step }) }, { key: `classify:${clientId}` });
+    await coach.queue(ctx, threadId, { event: { type: verdict, clientId, ...(step === undefined ? {} : { step }) }, id: `classify:${clientId}` });
     return null;
   },
 });
@@ -74,10 +75,10 @@ export const recentTalk = internalQuery({
   args: { threadId: v.string() },
   returns: v.union(v.string(), v.null()),
   handler: async (ctx, { threadId }) => {
-    const page = await coach.messages(ctx, { threadId, page: { numItems: 10 } });
-    const lines = page.messages
-      .filter((m) => m.role === "user" || m.role === "assistant")
-      .map((m) => ({ who: m.role === "user" ? "Them" : "Coach", text: (m.parts as any[]).map((p) => (p.type === "text" ? p.text : "")).join("").trim() }))
+    const page = await latestMessages(ctx, threadId, 10);
+    const lines = page.page
+      .filter((m) => isWords(m) || m.role === "assistant")
+      .map((m) => ({ who: m.role === "user" ? "Them" : "Coach", text: textOf(m).trim() }))
       .filter((l) => l.text);
     // The newest user line is the one being decided; it's passed on its own.
     const lastUser = lines.findLastIndex((l) => l.who === "Them");

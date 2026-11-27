@@ -362,7 +362,7 @@ const TONE_MS = 380;
 export async function stopTimerFlow(ctx: MutationCtx, t: Doc<"timers">) {
   // A follow-up drafted for this end would be committed at the old end (handlers.ts, endMoved).
   const threadId = !t.runId && t.status === "running" && Date.now() >= t.endsAt - DRAFT_AHEAD_MS - 1000 ? (await ctx.db.get(t.userId))?.logThreadId : null;
-  if (threadId) await coach.send(ctx, threadId, { event: "endMoved", handle: t._id }, { key: `moved:${t._id}:${t.endsAt}` });
+  if (threadId) await coach.queue(ctx, threadId, { event: { type: "endMoved", handle: t._id }, id: `moved:${t._id}:${t.endsAt}` });
   if (t.workflowId) {
     try {
       await cancel(ctx, components.workflow, t.workflowId as any);
@@ -441,7 +441,7 @@ export const endingSoon = internalMutation({
       `<app_event>The ${what} countdown has just ended and the app said "${line}". ` +
       "Say ONE short spoken sentence for this moment. After a hold: brief credit with the time, then offer rest or the next thing. " +
       "After a rest between sets: name the next set, if the conversation has one. When they aren't training (winding down, stretching, going to sleep), just say gently that the time's up.</app_event>";
-    await coach.send(ctx, threadId, { event: "endingSoon", handle: timerId, endsAt, line, note }, { key: `soon:${timerId}:${endsAt}` });
+    await coach.queue(ctx, threadId, { event: { type: "endingSoon", handle: timerId, endsAt, line, note }, id: `soon:${timerId}:${endsAt}` });
     return null;
   },
 });
@@ -454,7 +454,7 @@ async function timerOutcome(ctx: MutationCtx, e: Doc<"timerEvents">) {
   const t = await ctx.db.get(e.timerId);
   const threadId = t && (await ctx.db.get(t.userId))?.logThreadId;
   if (!t || !threadId) return;
-  await coach.send(ctx, threadId, { event: "outcome", handle: e.timerId, text: e.text, inRoutine: !!t.runId }, { key: `end:${e._id}` });
+  await coach.queue(ctx, threadId, { event: { type: "outcome", handle: e.timerId, text: e.text, inRoutine: !!t.runId }, id: `end:${e._id}` });
 }
 
 export const finished = internalMutation({

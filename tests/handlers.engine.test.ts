@@ -7,6 +7,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { coach } from "../convex/inbox/coach";
+import { latestMessages } from "../convex/inbox/thread";
 import { threadOf } from "../convex/inbox/public";
 import { call, newUser, pumpUntil, say, scripted, settle, setup, type T } from "./harness";
 
@@ -31,13 +32,14 @@ const words = (t: T, threadId: string, text: string, o: { id?: string; partial?:
   t.mutation(async (ctx) => {
     const id = o.id ?? crypto.randomUUID();
     return o.partial
-      ? await coach.send(ctx, threadId, { event: "partial", id, text }, { key: `partial:${id}:${text}` })
-      : await coach.send(ctx, threadId, text, { id });
+      ? await coach.queue(ctx, threadId, { event: { type: "partial", id, text }, id: `partial:${id}:${text}` })
+      : await coach.streamText(ctx, { threadId }, { prompt: text, id });
   });
-const event = (t: T, threadId: string, e: { event: string; [k: string]: any }) => t.mutation(async (ctx) => await coach.send(ctx, threadId, e));
+const event = (t: T, threadId: string, { event: type, ...fields }: { event: string; [k: string]: any }) =>
+  t.mutation(async (ctx) => await coach.queue(ctx, threadId, { event: { type, ...fields } }));
 async function shown(t: T, threadId: string) {
-  const page = await t.query(async (ctx) => await coach.messages(ctx, { threadId, page: { numItems: 100 } }));
-  return page.messages.flatMap((m: any) => m.parts.filter((p: any) => p.type === "text").map((p: any) => `${m.role}: ${p.text}`));
+  const page = await t.query(async (ctx) => await latestMessages(ctx, threadId, 100));
+  return page.page.flatMap((m: any) => m.parts.filter((p: any) => p.type === "text").map((p: any) => `${m.role}: ${p.text}`));
 }
 const pending = (t: T, userId: Id<"users">) =>
   t.run(async (ctx) => (await ctx.db.query("timers").withIndex("by_user_status", (q) => q.eq("userId", userId).eq("status", "pending")).collect()).length);
@@ -189,7 +191,7 @@ describe("merging quick messages", () => {
     const { threadId } = await start(t);
     model.set([[say("Going.")]]);
     await t.mutation(async (ctx) => {
-      for (const w of ["wait", "stop", "ok go"]) await coach.send(ctx, threadId, w, { id: w });
+      for (const w of ["wait", "stop", "ok go"]) await coach.streamText(ctx, { threadId }, { prompt: w, id: w });
     });
     await settle(t);
     expect(model.calls).toBe(1);

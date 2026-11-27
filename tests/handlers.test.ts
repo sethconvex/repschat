@@ -4,7 +4,7 @@
 // per advance) is tested against the real engine in tests/handlers.engine.test.ts.
 
 import { describe, expect, test } from "vitest";
-import { ACK, DRAFT_AHEAD_MS, followUpKey, on, type Ctx, type Event, type Input, type Thread } from "../convex/inbox/handlers";
+import { ACK, DRAFT_AHEAD_MS, followUpKey, on, onStep, type Ctx, type Event, type Input, type StepEnd, type Thread } from "../convex/inbox/handlers";
 
 const T0 = 1_000_000;
 
@@ -60,8 +60,8 @@ function setup(state: State = {}) {
     },
     reply: (o = {}) => void ops.push(`reply ${o.model}${o.appState ? " with note" : ""}`),
     say: (text) => void ops.push(`say ${text}`),
-    stop: () => void ops.push("stop"),
-    later: (delay, e) => void ops.push(`later ${delay} ${e.event}`),
+    truncate: () => void ops.push("stop"),
+    later: (delay, e) => void ops.push(`later ${delay} ${e.type}`),
     draft: (key, o = {}) => {
       if (state.draftRefused) return false;
       ops.push(`draft ${key} ${o.model}${o.user ? ` "${o.user}"` : ""}${o.appState ? " with note" : ""}`);
@@ -90,11 +90,21 @@ function setup(state: State = {}) {
       return state.lastAnswerAt ?? null;
     },
   };
-  return { ops, writes, state, run: (input: Input | Event) => on(ctx, t, input as Input) };
+  // An `Event` goes to `on` as the engine hands it over: `{ event: { type, ...fields } }`. An
+  // answer goes to `onStep`, as the engine's `onStepEnd` gets it.
+  const run = async (input: Input | Event | { answer: StepEnd }) => {
+    if ("answer" in input) return onStep(ctx, input.answer);
+    if (typeof (input as Event).event === "string") {
+      const { event, ...fields } = input as Event;
+      return on(ctx, t, { event: { type: event, ...fields } } as Input);
+    }
+    return on(ctx, t, input as Input);
+  };
+  return { ops, writes, state, run };
 }
 const words = (text: string, id = `c-${text}`): Input => ({ text, id });
 const partial = (text: string, id: string): Event => ({ event: "partial", id, text });
-const answer = (tools: string[] = [], more = false): Input => ({ answer: { n: 0, text: "Done.", tools, more } });
+const answer = (tools: string[] = [], more = false): { answer: StepEnd } => ({ answer: { n: 0, text: "Done.", tools, more, open: 0 } });
 
 describe("a message", () => {
   test("starts the turn's reply, and the classifier", async () => {

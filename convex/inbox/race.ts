@@ -22,7 +22,7 @@ import { askJev, type Turn } from "../router";
 import { thinkingOff } from "../settings";
 import { readTools, waitTools, writeTools } from "../toolSpecs";
 import { coachContextFor } from "../training";
-import { coach } from "./coach";
+import { isWords, latestMessages, textOf } from "./thread";
 import { localTimeOf } from "./rules";
 
 const HAIKU = "anthropic/claude-haiku-5.5";
@@ -41,10 +41,10 @@ export const promptFor = internalQuery({
   args: { userId: v.id("users"), threadId: v.string() },
   returns: v.object({ lines: v.array(v.object({ role: v.union(v.literal("user"), v.literal("assistant")), text: v.string() })), state: v.string() }),
   handler: async (ctx, { userId, threadId }): Promise<{ lines: Turn[]; state: string }> => {
-    const [page, c, user] = await Promise.all([coach.messages(ctx, { threadId, page: { numItems: 20 } }), coachContextFor(ctx, userId), ctx.db.get(userId)]);
-    const lines = page.messages
-      .filter((m) => m.role === "user" || m.role === "assistant")
-      .map((m) => ({ role: m.role as "user" | "assistant", text: (m.parts as any[]).map((p) => (p.type === "text" ? p.text : "")).join("").trim() }))
+    const [page, c, user] = await Promise.all([latestMessages(ctx, threadId, 20), coachContextFor(ctx, userId), ctx.db.get(userId)]);
+    const lines = page.page
+      .filter((m) => isWords(m) || m.role === "assistant")
+      .map((m) => ({ role: m.role as "user" | "assistant", text: textOf(m).trim() }))
       .filter((l) => l.text);
     return { lines, state: currentState(c, localTimeOf(user)) };
   },

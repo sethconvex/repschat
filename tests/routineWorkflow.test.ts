@@ -7,6 +7,7 @@ import { makeFunctionReference } from "convex/server";
 import type { Id } from "../convex/_generated/dataModel";
 import { internal } from "../convex/_generated/api";
 import { coach } from "../convex/inbox/coach";
+import { latestMessages } from "../convex/inbox/thread";
 import { threadOf } from "../convex/inbox/public";
 import { newUser, setup, type T } from "./harness";
 
@@ -30,8 +31,8 @@ async function newRun(t: T, userId: Id<"users">, items: any[]) {
 /** The lines the app said, as the coach's thread has them (appLines.ts, recordSpoken; handlers.ts, "cue"). */
 async function lines(t: T, userId: Id<"users">) {
   const threadId = (await t.query(internal.inbox.public.threadFor, { userId }))!;
-  const page = await t.query(async (ctx) => await coach.messages(ctx, { threadId, page: { numItems: 100 } }));
-  return page.messages.flatMap((m: any) => (m.role === "assistant" ? m.parts.filter((p: any) => p.type === "text").map((p: any) => p.text) : []));
+  const page = await t.query(async (ctx) => await latestMessages(ctx, threadId, 100));
+  return page.page.flatMap((m: any) => (m.role === "assistant" ? m.parts.filter((p: any) => p.type === "text").map((p: any) => p.text) : []));
 }
 const sets = (t: T, userId: Id<"users">) =>
   t.run(async (ctx) => (await ctx.db.query("sets").collect()).filter((s) => s.userId === userId).map((s) => `${s.exercise}${s.durationSec ? ` ${s.durationSec}s` : ""}${s.reps ? ` x${s.reps}` : ""}`));

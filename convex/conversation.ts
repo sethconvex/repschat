@@ -13,7 +13,7 @@ import type { Turn } from "./router";
 import { coachContextFor } from "./training";
 import { currentState } from "./coachPrompt";
 import { activeRun } from "./routineRun";
-import { coach } from "./inbox/coach";
+import { isWords, latestMessages, textOf } from "./inbox/thread";
 import { sendFor } from "./inbox/public";
 
 /**
@@ -61,10 +61,11 @@ export const routeInputs = internalQuery({
     const [c, run, page] = await Promise.all([
       coachContextFor(ctx, userId),
       activeRun(ctx, userId),
-      user?.logThreadId ? coach.messages(ctx, { threadId: user.logThreadId, page: { numItems: 10 } }) : null,
+      user?.logThreadId ? latestMessages(ctx, user.logThreadId, 10) : null,
     ]);
-    const lines: Turn[] = (page?.messages ?? [])
-      .map((m) => ({ role: m.role === "user" ? ("user" as const) : ("assistant" as const), text: m.parts.map((p) => (p.type === "text" ? p.text : "")).join(" ").trim().slice(0, 300) }))
+    const lines: Turn[] = (page?.page ?? [])
+      .filter((m) => m.role !== "user" || isWords(m))
+      .map((m) => ({ role: m.role === "user" ? ("user" as const) : ("assistant" as const), text: textOf(m, " ").trim().slice(0, 300) }))
       .filter((m) => m.text)
       .slice(-6);
     const openers: string[] = [];

@@ -1,7 +1,8 @@
-// The coach's turn rules on the thread engine's `on(t, input)` (@convex-dev/agent/log, build
-// d970fa0c, docs/event-log.mdx). The engine runs `on` once per input, in order, inside the
-// transaction that writes the thread, and applies the calls on `t` after it returns. It saves
-// every message itself, runs the tools, and starts the call after an answer's tool results.
+// The coach's turn rules on the engine's `onInput(t, input)` and `onStepEnd(t, step)`
+// (@convex-dev/agent/log, AI SDK build 2ac6d258). The engine runs `onInput` once per input, in
+// order, inside the transaction that writes the thread, and applies the calls on `t` after it
+// returns. It saves every message itself, runs the tools, and starts the call after an answer's
+// tool results. Each model call's answer goes to `onStepEnd` (`step`), not to `onInput`.
 //
 // These rules take a `Ctx` with the app's tables and no engine imports beyond types and guards,
 // so tests/handlers.test.ts runs them against a fake `t`. convex/inbox/rules.ts builds the real
@@ -16,13 +17,14 @@
 //   endingSoon      a countdown ends in DRAFT_AHEAD_MS: its follow-up is drafted (timerFlow.ts)
 //   endMoved        that countdown's end moved or went away (timerFlow.ts, stopTimerFlow)
 //   timeUp          the countdown's end (`t.later` from endingSoon): say the line, commit the draft
-//   an answer       the engine put a model call's answer in the thread; `more: false` ends the turn
+//   handleDone      a stopwatch, phone request or sayIf ended (handles.ts, postHandleOutcome)
+//   a step          `onStep`: a model call's answer is in the thread; `more: false` ends the turn
 
-import { isAnswer, isDraftDone, isMessage, type Input, type MessageInput, type ReplyOptions, type T } from "@convex-dev/agent/log";
+import { isEvent, isMessage, type Input, type MessageInput, type ReplyOptions, type StepEnd, type T } from "@convex-dev/agent/log";
 
 /** The part of the engine's `t` the rules use. */
 export type Thread = Omit<T<unknown>, "ctx">;
-export type { Input, MessageInput, ReplyOptions };
+export type { Input, MessageInput, ReplyOptions, StepEnd };
 
 export type Event =
   | { event: "partial"; id: string; text: string }
@@ -32,7 +34,8 @@ export type Event =
   | { event: "outcome"; handle: string; text: string; inRoutine: boolean }
   | { event: "endingSoon"; handle: string; endsAt: number; line: string; note: string }
   | { event: "endMoved"; handle: string }
-  | { event: "timeUp"; handle: string; line: string };
+  | { event: "timeUp"; handle: string; line: string }
+  | { event: "handleDone"; tool: string; handle: string };
 
 /** The countdown whose follow-up is drafted, when it ends, and whether its end's line was said. */
 export type Held = { handle: string; at: number; said?: boolean };
@@ -76,15 +79,22 @@ export const followUpKey = (handle: string) => `followUp:${handle}`;
 /** Two transcripts of the same speech: equal in letters and digits ("push-ups" and "pushups"). */
 export const sameWords = (a: string, b: string) => a.toLowerCase().replace(/[^a-z0-9]/g, "") === b.toLowerCase().replace(/[^a-z0-9]/g, "");
 
+/** A model call's answer (the engine's `onStepEnd`). */
+export function onStep(ctx: Ctx, step: StepEnd) {
+  // A start mark is taken by the clock the coach starts (training.ts). If the turn ended
+  // without one, the mark goes, or it would start the next countdown.
+  if (!step.more && ctx.startMark()) ctx.dropStartMark();
+}
+
 export async function on(ctx: Ctx, t: Thread, input: Input) {
-  if (isAnswer(input)) {
-    // A start mark is taken by the clock the coach starts (training.ts). If the turn ended
-    // without one, the mark goes, or it would start the next countdown.
-    if (!input.answer.more && ctx.startMark()) ctx.dropStartMark();
-    return;
+  // An app event's fields are under `input.event`, named by `type`; the rules below read them
+  // flat, by `event`, as `Event` lists them.
+  if (isEvent(input)) {
+    const { type, ...fields } = input.event;
+    return onEvent(ctx, t, { ...fields, event: type } as unknown as Event);
   }
-  if (isDraftDone(input)) return;
-  if (!isMessage(input)) return onEvent(ctx, t, input as unknown as Event);
+  // Tool outputs (`addToolOutput`) and finished drafts need no rule.
+  if (!isMessage(input)) return;
   const msg = input;
 
   // New words before the end make the follow-up's draft stale (commit would refuse it): it
@@ -105,7 +115,7 @@ export async function on(ctx: Ctx, t: Thread, input: Input) {
     // Words while the coach works. If it hasn't played anything and only just started, start
     // over with all the words in one call ("wait", "stop", "ok go"). Otherwise the engine adds
     // them after its answer, and the reply asked for here answers them.
-    if (t.running && t.running.heard === 0 && t.now - t.running.since < MERGE_MS) t.stop();
+    if (t.running && t.running.heard === 0 && t.now - t.running.since < MERGE_MS) t.truncate();
     t.reply(ctx.replyOptions());
     return;
   }
@@ -154,7 +164,7 @@ function onEvent(ctx: Ctx, t: Thread, e: Event) {
       // while the coach is replying; then the end gets a reply of its own (`outcome`).
       if (!t.draft(followUpKey(e.handle), { ...ctx.followUpOptions(), appState: e.note })) return;
       ctx.setHeld({ handle: e.handle, at: e.endsAt });
-      t.later(Math.max(0, e.endsAt - t.now), { event: "timeUp", handle: e.handle, line: e.line }, { key: `timeUp:${e.handle}` });
+      t.later(Math.max(0, e.endsAt - t.now), { type: "timeUp", handle: e.handle, line: e.line }, { key: `timeUp:${e.handle}` });
       return;
     }
 
@@ -175,6 +185,13 @@ function onEvent(ctx: Ctx, t: Thread, e: Event) {
       if (h?.handle !== e.handle || h.said) return;
       ctx.setHeld(null);
       t.drop(followUpKey(e.handle));
+      return;
+    }
+
+    case "handleDone": {
+      // A stopwatch, phone request or sayIf ended. handles.ts saved its outcome in the thread
+      // (`postHandleOutcome`), and the coach answers it. The old engine started this call itself.
+      t.reply(ctx.replyOptions());
       return;
     }
 

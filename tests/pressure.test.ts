@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { internal } from "../convex/_generated/api";
 import type { Id } from "../convex/_generated/dataModel";
 import { coach } from "../convex/inbox/coach";
+import { latestMessages } from "../convex/inbox/thread";
 import { testing as classifier } from "../convex/inbox/classify";
 import { DRAFT_AHEAD_MS } from "../convex/inbox/handlers";
 import { call, newUser, pumpUntil, say, scripted, settle, setup, type T } from "./harness";
@@ -20,16 +21,16 @@ const threadOf = async (t: T, userId: Id<"users">) => (await t.query(internal.in
 /** The thread as the app shows it: one line per text or tool part. */
 async function shown(t: T, userId: Id<"users">) {
   const threadId = await threadOf(t, userId);
-  const page = await t.query(async (ctx) => await coach.messages(ctx, { threadId, page: { numItems: 200 } }));
-  return page.messages.flatMap((m: any) =>
+  const page = await t.query(async (ctx) => await latestMessages(ctx, threadId, 200));
+  return page.page.flatMap((m: any) =>
     m.parts.map((p: any) =>
-      p.type === "text" ? `${m.role}: ${p.text}` : p.type === "tool" ? `${m.role}: [${p.toolName} ${p.state}]` : `${m.role}: (${p.type})`,
+      p.type === "text" ? `${m.role}: ${p.text}` : p.type === "dynamic-tool" ? `${m.role}: [${p.toolName} ${p.state}]` : `${m.role}: (${p.type})`,
     ),
   );
 }
 async function status(t: T, userId: Id<"users">) {
   const threadId = await threadOf(t, userId);
-  const page = await t.query(async (ctx) => await coach.messages(ctx, { threadId, page: { numItems: 1 } }));
+  const page = await t.query(async (ctx) => await latestMessages(ctx, threadId, 1));
   return { status: page.status, waitingOn: page.waitingOn };
 }
 const sets = (t: T, userId: Id<"users">) =>
@@ -158,13 +159,14 @@ describe("duplicates", () => {
     const end = await t.run(async (ctx) => (await ctx.db.query("timerEvents").collect()).find((e) => e.kind === "end")!);
     // The outcome sent again (a retried mutation) has the same inbox key, so it adds nothing.
     const again = await t.mutation(
-      async (ctx) => await coach.send(ctx, threadId, { event: "outcome", handle: end.timerId, text: "Time!", inRoutine: false }, { key: `end:${end._id}` }),
+      async (ctx) => await coach.queue(ctx, threadId, { event: { type: "outcome", handle: end.timerId, text: "Time!", inRoutine: false }, id: `end:${end._id}` }),
     );
     // And the timer's own end running twice (the workflow step retried).
     await t.mutation(internal.timerFlow.fire, { eventId: end._id });
     await t.mutation(internal.training.finishTimer, { timerId: end.timerId });
     await settle(t);
-    expect(again.sent).toBe(false);
+    // `queue` reports the first delivery's outcome for a repeated id: it was in the log already.
+    expect(again.type).toBe("delivered");
     expect(model.calls).toBe(3);
     expect(await sets(t, userId)).toEqual(["Plank"]);
   });

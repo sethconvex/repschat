@@ -21,7 +21,9 @@ import type { Id } from "../_generated/dataModel";
 import { internalAction, internalMutation, internalQuery, type ActionCtx } from "../_generated/server";
 import { speechResponse } from "../coach";
 import type { Settings } from "../settings";
+import type { StreamPart } from "@convex-dev/agent/log";
 import { coach } from "./coach";
+import { latestMessages, textOf } from "./thread";
 import { settleOrphans } from "./model";
 import { threadOf } from "./public";
 import { sameWords } from "./handlers";
@@ -76,11 +78,9 @@ export const where = internalQuery({
   args: { threadId: v.string() },
   returns: v.object({ n: v.number(), busy: v.boolean(), texts: v.array(v.object({ n: v.number(), text: v.string() })) }),
   handler: async (ctx, { threadId }) => {
-    const [page, live] = await Promise.all([coach.messages(ctx, { threadId, page: { numItems: 20 } }), coach.streaming(ctx, { threadId })]);
-    const n = Math.max(-1, live?.n ?? -1, ...page.messages.map((m) => m.n ?? -1));
-    const texts = page.messages
-      .filter((m) => m.role === "assistant" && m.n !== undefined)
-      .map((m) => ({ n: m.n!, text: (m.parts as any[]).map((p) => (p.type === "text" ? p.text : "")).join("").trim() }));
+    const [page, live] = await Promise.all([latestMessages(ctx, threadId, 20), coach.readReply(ctx, { threadId })]);
+    const n = Math.max(-1, live?.n ?? -1, ...page.page.map((m) => m.metadata?.n ?? -1));
+    const texts = page.page.flatMap((m) => (m.role === "assistant" && m.metadata?.n !== undefined ? [{ n: m.metadata.n, text: textOf(m).trim() }] : []));
     return { n, busy: !!live || page.status === "thinking" || page.status === "running", texts };
   },
 });
@@ -96,9 +96,9 @@ type Times = { threadId: string; clientMsgId: string; n: number; speechEndAt: nu
 
 export const run = internalAction({
   // `lines`: say these on one fresh account ("custom") instead of the fixed conversations.
-  // `send`: the final words go through `public.sendFinalAs` (an action, with `coach.send` from an action),
-  // `public.sendAs` (the mutation the page calls), or "stream": `coach.send` from an action from this
-  // action, with the first sentence read from its parts as they arrive and no polling.
+  // `send`: the final words go through `public.sendFinalAs` (an action, with `coach.streamText` from
+  // an action), `public.sendAs` (the mutation the page calls), or "stream": `coach.streamText` from
+  // this action, with the first sentence read from its `fullStream` as it arrives and no polling.
   args: {
     only: v.optional(v.string()),
     lines: v.optional(v.array(v.string())),
@@ -118,14 +118,14 @@ export const run = internalAction({
         // The end of speech.
         const t0 = Date.now();
         const early = partial === "same" ? said : partial === "cut" ? said.split(" ").slice(0, -1).join(" ") : null;
-        // "stream": the partial's draft runs its model call in this action (`coach.startDraft`,
-        // engine build 5b85d418), and its first sentence is read from its parts. The final words'
-        // `on` commits it when the words match; its parts go on through the commit.
+        // "stream": the partial's draft runs its model call in this action (`coach.streamText` with
+        // `draft`), and its first sentence is read from its `fullStream`. The final words'
+        // `onInput` commits it when the words match; its stream goes on through the commit.
         let early1: Promise<{ text: string } | null> = Promise.resolve(null);
         if (early && send === "stream") {
           const { options } = await ctx.runMutation(internal.inbox.public.prepareDraftAs, { userId, clientMsgId });
-          const d = await coach.startDraft(ctx, threadId, { ...options, key: clientMsgId, user: early });
-          early1 = firstSentence(d.parts);
+          const d = await coach.streamText(ctx, { threadId, userId }, { ...options, prompt: early, draft: { id: clientMsgId } });
+          early1 = firstSentence(d.fullStream);
         } else if (early) await ctx.runMutation(internal.inbox.public.sendPartialAs, { userId, text: early, clientMsgId });
         await sleep(Math.max(0, t0 + FINAL_MS - Date.now()));
         const finalAt = Date.now();
@@ -133,18 +133,21 @@ export const run = internalAction({
         // The action runs the draft's model call to its end, so the clock doesn't wait for it:
         // it's awaited once the turn is measured, as a page that called it wouldn't wait either.
         let sending: Promise<unknown>;
-        // "stream": the first sentence of the draft's text, as ``coach.send`` hands it over.
+        // "stream": the first sentence of the reply's text, as `coach.streamText` hands it over.
         let streamed: Promise<{ text: string } | null> = Promise.resolve(null);
         if (send === "stream" && early && sameWords(early, said)) {
-          // The draft this action runs has these words: a plain send keeps it, and its parts are
+          // The draft this action runs has these words: a plain send keeps it, and its stream is
           // already being read (`early1`).
           sending = ctx.runMutation(internal.inbox.public.sendAs, final).finally(() => settleOrphans(threadId));
           streamed = early1;
         } else if (send === "stream") {
-          // Other words (or none earlier): the send's draft replaces the partial's, whose parts end.
-          const r = await coach.send(ctx, threadId, said, { id: clientMsgId, input: { userId, localTime: final.localTime } });
+          // Other words (or none earlier): the send's reply replaces the partial's draft, whose
+          // stream ends. The reply's options are draftSetup's, as sendFinalFor reads them.
+          const options = await ctx.runQuery(internal.inbox.public.draftSetup, { userId, clientId: clientMsgId });
+          await ctx.runMutation(internal.inbox.public.makeTurn, { threadId, clientId: clientMsgId });
+          const r = await coach.streamText(ctx, { threadId, userId }, { ...options, prompt: said, id: clientMsgId });
           sending = r.finished.finally(() => settleOrphans(threadId));
-          streamed = firstSentence(r.parts);
+          streamed = firstSentence(r.fullStream);
         } else sending = send === "action" ? ctx.runAction(internal.inbox.public.sendFinalAs, final) : ctx.runMutation(internal.inbox.public.sendAs, final);
         sending.catch(() => {});
         if (send === "mutation") await sending;
@@ -242,8 +245,8 @@ export const dump = internalQuery({
     let user = null;
     for await (const u of ctx.db.query("users").order("desc")) if (u.email?.startsWith(prefix)) { user = u; break; }
     if (!user?.logThreadId) return null;
-    const page = await coach.messages(ctx, { threadId: user.logThreadId, page: { numItems: 60 } });
-    return page.messages.map((m) => `${m.n ?? "-"} ${m.role}: ${(m.parts as any[]).map((p) => (p.type === "text" ? p.text : `[${p.type}${p.toolName ? " " + p.toolName : ""}${p.input ? " " + JSON.stringify(p.input) : ""}${p.output !== undefined ? " → " + JSON.stringify(p.output).slice(0, 80) : ""}]`)).join(" ").slice(0, 220)}`);
+    const page = await latestMessages(ctx, user.logThreadId, 60);
+    return page.page.map((m) => `${m.metadata?.n ?? "-"} ${m.role}: ${(m.parts as any[]).map((p) => (p.type === "text" ? p.text : `[${p.type}${p.toolName ? " " + p.toolName : ""}${p.input ? " " + JSON.stringify(p.input) : ""}${p.output !== undefined ? " → " + JSON.stringify(p.output).slice(0, 80) : ""}]`)).join(" ").slice(0, 220)}`);
   },
 });
 
@@ -264,8 +267,8 @@ export const clocks = internalQuery({
       for (const e of await ctx.db.query("timerEvents").withIndex("by_timer", (q) => q.eq("timerId", t._id)).collect())
         out.push(`  ${e.kind} "${e.text}" at +${Math.round(e.at - t0)} ${e.status}`);
     }
-    const page = await coach.messages(ctx, { threadId: user.logThreadId!, page: { numItems: 60 } });
-    for (const m of page.messages) out.push(`msg ${m.n ?? "-"} ${m.role}${m.record ? "(app)" : ""}: ${(m.parts as any[]).map((p) => (p.type === "text" ? p.text : "")).join("").slice(0, 50)}`);
+    const page = await latestMessages(ctx, user.logThreadId!, 60);
+    for (const m of page.page) out.push(`msg ${m.metadata?.n ?? "-"} ${m.role}${m.metadata?.record ? "(app)" : ""}: ${textOf(m).slice(0, 50)}`);
     return out;
   },
 });
@@ -296,21 +299,21 @@ export const endOrder = internalQuery({
     for await (const u of ctx.db.query("users").order("desc")) {
       if (u._creationTime < since) break;
       if (!u.email?.startsWith("latency-") || !u.logThreadId) continue;
-      const page = await coach.messages(ctx, { threadId: u.logThreadId, page: { numItems: 60 } });
-      const lines = page.messages.map((m) => `${m.role === "assistant" && m.n === undefined ? "app" : m.role}: ${(m.parts as any[]).map((p) => (p.type === "text" ? p.text : "")).join("").slice(0, 40)}`);
+      const page = await latestMessages(ctx, u.logThreadId, 60);
+      const lines = page.page.map((m) => `${m.role === "assistant" && m.metadata?.n === undefined ? "app" : m.role}: ${textOf(m).slice(0, 40)}`);
       lines.forEach((l, i) => l === "app: Ten seconds." && out.push(`${u.email!.split("-").slice(1, -1).join(" ")} | ${lines.slice(i, i + 3).join(" | ")}`));
     }
     return out;
   },
 });
 
-/** The first spoken sentence of a model call's text as `parts` hands it over, or null if it wrote none. */
-async function firstSentence(parts: AsyncIterable<{ text: string; done: boolean; lead?: boolean }>): Promise<{ text: string } | null> {
+/** The first spoken sentence of a model call's text as `fullStream` hands it over, or null if it wrote none. */
+async function firstSentence(parts: AsyncIterable<StreamPart>): Promise<{ text: string } | null> {
   let text = "";
   for await (const p of parts) {
-    if (p.lead) continue;
-    text += p.text;
-    const s = sentences(text, p.done)[0];
+    if (p.type === "data-lead") continue;
+    if (p.type === "text-delta") text += p.text;
+    const s = sentences(text, p.type === "text-end")[0];
     if (s) return s;
   }
   return null;

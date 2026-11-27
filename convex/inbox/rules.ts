@@ -1,8 +1,8 @@
-// The coach's turn rules (handlers.ts) on the real app: the engine's `on` builds a `Ctx` from the
-// app's tables inside `advance`'s transaction, runs the rules, then does the writes they asked
+// The coach's turn rules (handlers.ts) on the real app: the engine's `onInput` builds a `Ctx` from
+// the app's tables inside `advance`'s transaction, runs the rules, then does the writes they asked
 // for (a start mark, the classifier, the routine's "done"), still in that transaction.
 
-import type { Input, ReplyOptions, T } from "@convex-dev/agent/log";
+import type { Input, ReplyOptions, StepEnd, T } from "@convex-dev/agent/log";
 import { v } from "convex/values";
 import { internal } from "../_generated/api";
 import type { DataModel, Doc, Id } from "../_generated/dataModel";
@@ -11,6 +11,7 @@ import { currentState } from "../coachPrompt";
 import { picturesAllowed } from "../device";
 import { activeRun, control } from "../routineRun";
 import { settingsFor, thinkingOff } from "../settings";
+import { outOfCreditToday } from "../users";
 import { coachContextFor, markStart, openActivities } from "../training";
 import type { GenericMutationCtx } from "convex/server";
 import * as rules from "./handlers";
@@ -24,16 +25,15 @@ export function localTimeOf(user: Doc<"users"> | null) {
   return `${local.toISOString().slice(0, 19)}${sign}${pad(offset / 60)}:${pad(offset % 60)} (${local.toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" })})`;
 }
 
-/** The engine's `on` for the coach: handlers.ts with the app's tables. */
 /**
  * The model options for a turn's reply and for a countdown's follow-up, from the user's settings
- * and whether a routine runs. `on` uses them (coachOn), and so does `public.sendFor` for the draft
- * it starts with the final words.
+ * and whether a routine runs. `onInput` uses them (coachOn), and so does draftOptionsRead for a
+ * draft an action starts (public.ts, draftAs and sendFinalFor; talk.ts).
  */
 export function replyOptionsFrom(user: Doc<"users"> | null, inRoutine: boolean, userId: Id<"users">, toolNames: string[]) {
   const S = settingsFor(user);
   const strong = S.strong ?? S.fast;
-  const tools = picturesAllowed(userId) ? {} : { tools: toolNames.filter((n) => n !== "lookAtCamera") };
+  const tools = picturesAllowed(userId) ? {} : { activeTools: toolNames.filter((n) => n !== "lookAtCamera") };
   // Each model's own thinking setting (settings.ts), over the shared effort.
   const optionsFor = (off: boolean | undefined) => ({ anthropic: { effort: S.effort, ...(off ? thinkingOff : {}) } });
   const strongOptions = optionsFor(strong === S.fast ? S.fastThinkingOff : S.strongThinkingOff);
@@ -57,6 +57,19 @@ export async function writeTurn(mctx: MutationCtx, threadId: string, next: { cli
   else await mctx.db.insert("coachTurns", { threadId, clientId: next.clientId, at, ...(next.kept === undefined ? {} : { kept: next.kept }) });
 }
 
+/** The engine's `onStepEnd` for the coach: handlers.ts's `onStep` with the start mark's table. */
+export async function coachOnStep(t: T<GenericMutationCtx<DataModel>>, step: StepEnd) {
+  const mctx = t.ctx as unknown as MutationCtx;
+  if (!t.userId) throw new Error("coach thread without a user");
+  const userId = t.userId as Id<"users">;
+  const mark = await mctx.db.query("timers").withIndex("by_user_status", (q) => q.eq("userId", userId).eq("status", "pending")).first();
+  let drop = false;
+  // `onStep` reads and writes only the start mark.
+  rules.onStep({ startMark: () => !!mark, dropStartMark: () => void (drop = true) } as rules.Ctx, step);
+  if (drop && mark) await mctx.db.patch(mark._id, { status: "cancelled" });
+}
+
+/** The engine's `onInput` for the coach: handlers.ts with the app's tables. */
 export function coachOn(toolNames: () => string[]) {
   return async (t: T<GenericMutationCtx<DataModel>>, input: Input) => {
     const mctx = t.ctx as unknown as MutationCtx;
@@ -124,6 +137,11 @@ export type CallInputs = {
   /** The words the turn answers, and the race's pick for them once made. */
   clientId: string | null;
   pick: "fast" | "strong" | null;
+  /**
+   * The budget refused one of the user's calls today (users.ts, outOfCreditToday): the call is
+   * refused before its request (model.ts, coachModel), so a refused turn isn't tried again.
+   */
+  outOfCredit: boolean;
 };
 
 /** The model id a reply asks for when Haiku and Sonnet race (raced.ts, coachModel in model.ts). */
@@ -152,7 +170,13 @@ export const callInputs = internalQuery({
     const user = await ctx.db.query("users").withIndex("by_logThread", (q) => q.eq("logThreadId", threadId)).first();
     if (!user) return null;
     const turn = await ctx.db.query("coachTurns").withIndex("by_thread", (q) => q.eq("threadId", threadId)).unique();
-    return { ...modelInputs(user), state: await appStateText(ctx, user._id), clientId: turn?.clientId ?? null, pick: turn?.pick ?? null };
+    return {
+      ...modelInputs(user),
+      state: await appStateText(ctx, user._id),
+      clientId: turn?.clientId ?? null,
+      pick: turn?.pick ?? null,
+      outOfCredit: await outOfCreditToday(ctx, user),
+    };
   },
 });
 
@@ -168,13 +192,6 @@ function modelInputs(user: Doc<"users">) {
   };
 }
 
-/** What the page and the runner send with the final words (`send`'s `input`), for `beforeSend`. */
-/**
- * `drafted`: a draft of these exact words already runs under their id (a partial transcript's, or
- * the one hear.ts started), so `beforeSend` builds no draft options: the engine keeps that draft.
- */
-export type SendInput = { userId: string; localTime?: string; drafted?: boolean };
-
 /** "2026-11-15T17:40:00-08:00 (Sunday)" → -480. */
 function offsetOf(localTime?: string): number | null {
   const m = localTime?.match(/T[\d:.]+(Z|([+-])(\d\d):?(\d\d))/);
@@ -184,32 +201,21 @@ function offsetOf(localTime?: string): number | null {
 }
 
 /**
- * The engine's `beforeSend` (coach.ts), in the transaction that sends the user's words: the
- * user's time zone from `localTime`, the words as the turn's (`writeTurn`, so the race picks for
- * them), and the options for the draft the engine starts with them. The draft carries what
- * `callInputs` would read: the app state as `appState`, and the race's models, options and words'
- * id as `data` (model.ts, coachModel), so its model request waits for no query. A send without
- * `input` (an app line, a test's plain `coach.send`) gets no draft.
+ * The user's time zone from `localTime`, which the page and the runner send with the final words
+ * (public.ts, sendFor). The old engine's `beforeSend` did this in the transaction that sent them.
  */
-export const coachBeforeSend = (toolNames: () => string[]) => async (mctx: MutationCtx, info: { threadId: string; id: string; input?: unknown }): Promise<{ draft?: ReplyOptions | boolean }> => {
-  const input = info.input as SendInput | undefined;
-  if (!input?.userId) return {};
-  const userId = input.userId as Id<"users">;
-  const [user, run] = await Promise.all([mctx.db.get(userId), activeRun(mctx, userId)]);
-  if (!user) return {};
-  const offset = offsetOf(input.localTime);
-  if (offset !== null && user.utcOffsetMin !== offset) await mctx.db.patch(userId, { utcOffsetMin: offset });
-  // Building the options reads the whole app state, which made this transaction long enough to be
-  // retried two or three times against the running draft's own writes (about 450 ms).
-  if (input.drafted) return {};
-  return { draft: await draftOptions(mctx, info.threadId, user, !!run, info.id, toolNames()) };
-};
+export async function saveTimeZone(mctx: MutationCtx, userId: Id<"users">, localTime?: string) {
+  const offset = offsetOf(localTime);
+  if (offset === null) return;
+  const user = await mctx.db.get(userId);
+  if (user && user.utcOffsetMin !== offset) await mctx.db.patch(userId, { utcOffsetMin: offset });
+}
 
 /**
- * The options for a draft that answers words `clientId` (the final words in `beforeSend`, a
- * partial transcript in `public.prepareDraftAs`), with the words made the turn's (`writeTurn`,
- * so the race picks for them). It carries what `callInputs` would read: the app state as
- * `appState`, and the race's models, options and words' id as `data` (model.ts, coachModel).
+ * The options for a draft that answers words `clientId` (a partial transcript in
+ * `public.prepareDraftAs`), with the words made the turn's (`writeTurn`, so the race picks for
+ * them). It carries what `callInputs` would read: the app state as `appState`, and the race's
+ * models, options and words' id as `runtimeContext` (model.ts, coachModel).
  */
 export async function draftOptions(mctx: MutationCtx, threadId: string, user: Doc<"users">, inRoutine: boolean, clientId: string, toolNames: string[]): Promise<ReplyOptions> {
   await writeTurn(mctx, threadId, { clientId });
@@ -223,6 +229,6 @@ export async function draftOptions(mctx: MutationCtx, threadId: string, user: Do
 export async function draftOptionsRead(ctx: QueryCtx, user: Doc<"users">, inRoutine: boolean, clientId: string, toolNames: string[]): Promise<ReplyOptions> {
   const reply = replyOptionsFrom(user, inRoutine, user._id, toolNames).reply;
   // `state` is empty because the engine sends `appState`; model.ts's withAppState adds nothing then.
-  const inputs: CallInputs = { ...modelInputs(user), state: "", clientId, pick: null };
-  return { ...reply, data: { inputs } as any, appState: await appStateText(ctx, user._id) };
+  const inputs: CallInputs = { ...modelInputs(user), state: "", clientId, pick: null, outOfCredit: await outOfCreditToday(ctx, user) };
+  return { ...reply, runtimeContext: { inputs }, appState: await appStateText(ctx, user._id) };
 }

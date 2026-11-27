@@ -10,7 +10,7 @@ import { coach } from "./inbox/coach";
 /** A line the app spoke goes into the coach's thread. */
 export async function recordSpoken(ctx: MutationCtx, userId: Id<"users">, text: string) {
   const threadId = (await ctx.db.get(userId))?.logThreadId;
-  if (threadId) await coach.send(ctx, threadId, { event: "cue", text });
+  if (threadId) await coach.queue(ctx, threadId, { event: { type: "cue", text } });
 }
 
 /**
@@ -25,7 +25,7 @@ export async function postUnprompted(
 ): Promise<Id<"messages"> | null> {
   const threadId = (await ctx.db.get(userId))?.logThreadId;
   if (threadId) {
-    const page = await coach.messages(ctx, { threadId, page: { numItems: 1 } });
+    const page = await coach.listUIMessages(ctx, { threadId, paginationOpts: { numItems: 1, cursor: null } });
     if (page.status === "thinking" || page.status === "running") return null;
   }
   return await postAppLine(ctx, userId, line);
