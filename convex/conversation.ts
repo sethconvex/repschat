@@ -13,7 +13,7 @@ import type { Turn } from "./router";
 import { coachContextFor } from "./training";
 import { currentState } from "./coachPrompt";
 import { activeRun } from "./routineRun";
-import { isWords, latestMessages, textOf } from "./inbox/thread";
+import { latestMessages, textOf } from "./inbox/thread";
 import { sendFor } from "./inbox/public";
 
 /**
@@ -64,7 +64,6 @@ export const routeInputs = internalQuery({
       user?.logThreadId ? latestMessages(ctx, user.logThreadId, 10) : null,
     ]);
     const lines: Turn[] = (page?.page ?? [])
-      .filter((m) => m.role !== "user" || isWords(m))
       .map((m) => ({ role: m.role === "user" ? ("user" as const) : ("assistant" as const), text: textOf(m, " ").trim().slice(0, 300) }))
       .filter((m) => m.text)
       .slice(-6);

@@ -22,24 +22,6 @@ export const textOf = (m: AgentUIMessage, sep = "") =>
     .map((p) => (p.type === "text" ? p.text : ""))
     .join(sep);
 
-/**
- * The user's own words: a user message that isn't a record. handles.ts saves a handle's outcome
- * as a user record (`postHandleOutcome`), which the model reads and nobody said.
- */
-export const isWords = (m: AgentUIMessage) => m.role === "user" && !m.metadata?.record;
-
 /** A message's tool calls, as `dynamic-tool` parts. */
 export const toolParts = (m: AgentUIMessage) => m.parts.flatMap((p) => (p.type === "dynamic-tool" ? [p] : []));
 
-/**
- * The number of the thread's latest model call: the one streaming, or else the newest saved
- * answer's. The old engine's `text` with no call number returned that call; `readReply` with none
- * returns only a call that is streaming, so a finished one is read from the newest messages.
- */
-export async function latestCallN(ctx: QueryCtx, threadId: string): Promise<number | null> {
-  const live = await coach.readReply(ctx, { threadId });
-  if (live) return live.n;
-  const page = await latestMessages(ctx, threadId, 6);
-  const ns = page.page.flatMap((m) => (m.role === "assistant" && m.metadata?.n !== undefined ? [m.metadata.n] : []));
-  return ns.length ? Math.max(...ns) : null;
-}

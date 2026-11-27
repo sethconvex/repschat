@@ -51,6 +51,7 @@ import type * as inbox_raced from "../inbox/raced.js";
 import type * as inbox_routineWorkflow from "../inbox/routineWorkflow.js";
 import type * as inbox_rules from "../inbox/rules.js";
 import type * as inbox_speech from "../inbox/speech.js";
+import type * as inbox_thread from "../inbox/thread.js";
 import type * as inbox_tools from "../inbox/tools.js";
 import type * as jevProbe from "../jevProbe.js";
 import type * as latencyProbe from "../latencyProbe.js";
@@ -132,6 +133,7 @@ declare const fullApi: ApiFromModules<{
   "inbox/routineWorkflow": typeof inbox_routineWorkflow;
   "inbox/rules": typeof inbox_rules;
   "inbox/speech": typeof inbox_speech;
+  "inbox/thread": typeof inbox_thread;
   "inbox/tools": typeof inbox_tools;
   jevProbe: typeof jevProbe;
   latencyProbe: typeof latencyProbe;

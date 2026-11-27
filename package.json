@@ -10,7 +10,7 @@
     "build": "sh scripts/pose-model/get.sh && vite build web --outDir ../dist --emptyOutDir"
   },
   "dependencies": {
-    "@convex-dev/agent": "file:vendor/convex-dev-agent-aisdk-2ac6d258.tgz",
+    "@convex-dev/agent": "file:vendor/convex-dev-agent-aisdk-bc7be52c.tgz",
     "@convex-dev/ai-budget": "^1.1.2",
     "@convex-dev/ai-sdk-provider": "^0.3.0",
     "@convex-dev/auth": "file:vendor/convex-dev-auth-2.0.0-beta.0.tgz",

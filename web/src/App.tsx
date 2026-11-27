@@ -74,12 +74,6 @@ const THREAD_QUERY = api.inbox.public.listUIMessages;
 /** How many of the thread's newest messages the page shows. */
 const THREAD_PAGE = 30;
 
-/**
- * Whether a thread message is shown: not a handle's outcome, which the server saves as a user
- * record for the model (convex/inbox/handles.ts, postHandleOutcome) and nobody said.
- */
-const shownInChat = (m: AgentUIMessage) => !(m.role === "user" && m.metadata?.record);
-
 function Coach() {
   const messages = useQuery(api.training.recentMessages);
   const current = useQuery(api.training.current);
@@ -132,7 +126,7 @@ function Coach() {
   // `threadStatus` is undefined until the newest page loads (and while skipped). The answer that
   // is streaming is the last assistant message (`metadata.streaming`).
   const ui = useUIMessages(THREAD_QUERY, threadId ? { threadId } : "skip", { initialNumItems: THREAD_PAGE });
-  const thread = { messages: (ui.results as AgentUIMessage[]).filter(shownInChat), status: ui.threadStatus };
+  const thread = { messages: ui.results as AgentUIMessage[], status: ui.threadStatus };
   // The model that answered each of the user's words, for the X-ray line under them.
   const replyModels = useQuery(
     api.xray.replyModels,

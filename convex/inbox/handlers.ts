@@ -17,7 +17,6 @@
 //   endingSoon      a countdown ends in DRAFT_AHEAD_MS: its follow-up is drafted (timerFlow.ts)
 //   endMoved        that countdown's end moved or went away (timerFlow.ts, stopTimerFlow)
 //   timeUp          the countdown's end (`t.later` from endingSoon): say the line, commit the draft
-//   handleDone      a stopwatch, phone request or sayIf ended (handles.ts, postHandleOutcome)
 //   a step          `onStep`: a model call's answer is in the thread; `more: false` ends the turn
 
 import { isEvent, isMessage, type Input, type MessageInput, type ReplyOptions, type StepEnd, type T } from "@convex-dev/agent/log";
@@ -34,8 +33,7 @@ export type Event =
   | { event: "outcome"; handle: string; text: string; inRoutine: boolean }
   | { event: "endingSoon"; handle: string; endsAt: number; line: string; note: string }
   | { event: "endMoved"; handle: string }
-  | { event: "timeUp"; handle: string; line: string }
-  | { event: "handleDone"; tool: string; handle: string };
+  | { event: "timeUp"; handle: string; line: string };
 
 /** The countdown whose follow-up is drafted, when it ends, and whether its end's line was said. */
 export type Held = { handle: string; at: number; said?: boolean };
@@ -93,7 +91,8 @@ export async function on(ctx: Ctx, t: Thread, input: Input) {
     const { type, ...fields } = input.event;
     return onEvent(ctx, t, { ...fields, event: type } as unknown as Event);
   }
-  // Tool outputs (`addToolOutput`) and finished drafts need no rule.
+  // A handle tool's outcome (`addToolOutput`, handles.ts) gets its model call from the engine,
+  // and a finished draft needs no rule.
   if (!isMessage(input)) return;
   const msg = input;
 
@@ -185,13 +184,6 @@ function onEvent(ctx: Ctx, t: Thread, e: Event) {
       if (h?.handle !== e.handle || h.said) return;
       ctx.setHeld(null);
       t.drop(followUpKey(e.handle));
-      return;
-    }
-
-    case "handleDone": {
-      // A stopwatch, phone request or sayIf ended. handles.ts saved its outcome in the thread
-      // (`postHandleOutcome`), and the coach answers it. The old engine started this call itself.
-      t.reply(ctx.replyOptions());
       return;
     }
 

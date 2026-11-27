@@ -12,7 +12,7 @@ import { internal } from "../_generated/api";
 import { internalAction, internalMutation, internalQuery } from "../_generated/server";
 import { isBudgetLimit, metered } from "../budget";
 import { coach } from "./coach";
-import { isWords, latestMessages, textOf } from "./thread";
+import { latestMessages, textOf } from "./thread";
 
 const FAST_MODEL = process.env.COACH_FAST_MODEL ?? "anthropic/claude-haiku-5.5";
 
@@ -77,7 +77,7 @@ export const recentTalk = internalQuery({
   handler: async (ctx, { threadId }) => {
     const page = await latestMessages(ctx, threadId, 10);
     const lines = page.page
-      .filter((m) => isWords(m) || m.role === "assistant")
+      .filter((m) => m.role === "user" || m.role === "assistant")
       .map((m) => ({ who: m.role === "user" ? "Them" : "Coach", text: textOf(m).trim() }))
       .filter((l) => l.text);
     // The newest user line is the one being decided; it's passed on its own.

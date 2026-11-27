@@ -22,7 +22,7 @@ import { askJev, type Turn } from "../router";
 import { thinkingOff } from "../settings";
 import { readTools, waitTools, writeTools } from "../toolSpecs";
 import { coachContextFor } from "../training";
-import { isWords, latestMessages, textOf } from "./thread";
+import { latestMessages, textOf } from "./thread";
 import { localTimeOf } from "./rules";
 
 const HAIKU = "anthropic/claude-haiku-5.5";
@@ -43,7 +43,7 @@ export const promptFor = internalQuery({
   handler: async (ctx, { userId, threadId }): Promise<{ lines: Turn[]; state: string }> => {
     const [page, c, user] = await Promise.all([latestMessages(ctx, threadId, 20), coachContextFor(ctx, userId), ctx.db.get(userId)]);
     const lines = page.page
-      .filter((m) => isWords(m) || m.role === "assistant")
+      .filter((m) => m.role === "user" || m.role === "assistant")
       .map((m) => ({ role: m.role as "user" | "assistant", text: textOf(m).trim() }))
       .filter((l) => l.text);
     return { lines, state: currentState(c, localTimeOf(user)) };

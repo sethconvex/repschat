@@ -120,6 +120,29 @@ describe("timers", () => {
     expect(model.state.violations).toEqual([]);
   });
 
+  // sayIf settles inside its own start mutation when the call it checks ran first in the same
+  // answer (handles.ts, checkSayIfs), so its output is posted before its own result is saved.
+  test("a sayIf whose checked call already ran: the case is said, and the model gets the outcome", async () => {
+    const t = setup();
+    const model = scripted();
+    const userId = await newUser(t);
+    model.set([
+      [call("c1", "logSet", { exercise: "Squat", reps: 5 }), call("c2", "sayIf", { cases: [{ tool: "logSet", when: "ok", say: "Five squats in." }] })],
+      [say("Next set when ready.")],
+      [say("Nice.")],
+    ]);
+    await send(t, userId, "log five squats");
+    await settle(t);
+    expect(await sets(t, userId)).toEqual(["Squat"]);
+    const said = await t.run(async (ctx) => (await ctx.db.query("messages").collect()).map((m) => m.text));
+    expect(said).toContain("Five squats in.");
+    // As on the old engine's handle (checked on agent-final): the answer's follow-up call, then
+    // a call of its own for the outcome, which it gets as a status-tool result.
+    expect(model.calls).toBe(3);
+    expect(model.sent(2).some((l) => l.includes('"said":"Five squats in."'))).toBe(true);
+    expect(model.state.violations).toEqual([]);
+  });
+
   test("two handles end 50 ms apart while idle: each gets a model call", async () => {
     const t = setup();
     const model = scripted();
@@ -165,8 +188,7 @@ describe("duplicates", () => {
     await t.mutation(internal.timerFlow.fire, { eventId: end._id });
     await t.mutation(internal.training.finishTimer, { timerId: end.timerId });
     await settle(t);
-    // `queue` reports the first delivery's outcome for a repeated id: it was in the log already.
-    expect(again.type).toBe("delivered");
+    expect(again.duplicate).toBe(true);
     expect(model.calls).toBe(3);
     expect(await sets(t, userId)).toEqual(["Plank"]);
   });

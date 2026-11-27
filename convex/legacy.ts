@@ -17,7 +17,7 @@ import type { Id } from "./_generated/dataModel";
 import { internalAction, internalMutation, internalQuery, type ActionCtx, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { coach } from "./inbox/coach";
 import { sendFor, sendFinalFor } from "./inbox/public";
-import { isWords, latestMessages, toolParts } from "./inbox/thread";
+import { latestMessages, toolParts } from "./inbox/thread";
 
 /**
  * The sentences of `text`, split so that more text never moves a split already made. Old builds
@@ -63,7 +63,7 @@ const FAILED_LINE = "Sorry, I couldn't answer that just now. Try again in a bit.
 export async function turnSentences(ctx: QueryCtx, threadId: string, clientId: string): Promise<Turn> {
   const page = await latestMessages(ctx, threadId, 60);
   const msgs = page.page;
-  const ui = msgs.findIndex((m) => isWords(m) && m.id === `u:${clientId}`);
+  const ui = msgs.findIndex((m) => m.role === "user" && m.id === `u:${clientId}`);
   if (ui < 0) {
     const d = await coach.readReply(ctx, { threadId, draftId: clientId });
     return { found: false, parts: d ? stableSentences(d.text, d.textEnded || !d.running) : [], done: false, shows: [], toolCallIds: [] };
@@ -71,15 +71,13 @@ export async function turnSentences(ctx: QueryCtx, threadId: string, clientId: s
   const nOf = (from: number, to: number) =>
     msgs.slice(from, to).flatMap((m) => (m.role === "assistant" && m.metadata?.n !== undefined && !m.metadata.record ? [m.metadata.n] : []));
   const before = nOf(0, ui);
-  // A handle's outcome is a user record (handles.ts, postHandleOutcome): the coach's answer to
-  // it belongs to the turn, as the old engine's delivery did.
-  const nextUser = msgs.findIndex((m, i) => i > ui && isWords(m));
+  const nextUser = msgs.findIndex((m, i) => i > ui && m.role === "user");
   const mine = nOf(ui + 1, nextUser < 0 ? msgs.length : nextUser);
   // The calls before their words end at `base`; theirs run from base + 1 to the call before the
   // next user words (`last`), or on while the thread is busy.
   let base = before.length ? Math.max(...before) : mine.length ? Math.min(...mine) - 1 : -1;
   if (!before.length && !mine.length) {
-    const latest = await coach.readReply(ctx, { threadId });
+    const latest = await coach.readReply(ctx, { threadId, latest: true });
     if (latest && !page.isDone) base = latest.running ? latest.n - 1 : latest.n;
   }
   const last = nextUser < 0 ? null : mine.length ? Math.max(...mine) : base;

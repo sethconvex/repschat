@@ -14,7 +14,8 @@ import { LOOK_ASK } from "./voices";
 import { requireUserId } from "./users";
 import { recordTrace } from "./xray";
 import { describe as describeHeartRate, FRESH_MS, latestHeartRate } from "./heartRate";
-import { phoneOutcome, postHandleOutcome, requestState } from "./inbox/handles";
+import { coach } from "./inbox/coach";
+import { phoneOutcome, requestState } from "./inbox/handles";
 
 const TIMEOUT_MS = 30_000;
 
@@ -93,22 +94,15 @@ export const request = internalMutation({
 export const vPicture = v.object({ data: v.string(), mediaType: v.string() });
 
 /**
- * The request's outcome, posted to the coach's thread (handles.ts, postHandleOutcome). `picture`
- * is dropped: the outcome is text, so the model can't be shown the picture itself, only what
+ * The request's outcome, posted to the coach's thread as the call's output. `picture` is dropped:
+ * the outcome is JSON, so the model can't be shown the picture itself, only what
  * camera.ts saw in it (PRESSURE-TEST.md).
  */
 async function settle(ctx: MutationCtx, r: Doc<"deviceRequests">, status: "answered" | "timedOut", text: string, _picture?: Infer<typeof vPicture>) {
   await ctx.db.patch(r._id, { status, answer: text });
   const now = { ...r, status, answer: text };
   if (!r.threadId) return;
-  await postHandleOutcome(ctx, {
-    threadId: r.threadId,
-    toolCallId: r.toolCallId,
-    tool: r.kind,
-    status: "phoneRequestStatus",
-    handle: { requestId: r.toolCallId },
-    result: requestState(now),
-  });
+  await coach.addToolOutput(ctx, { threadId: r.threadId, toolCallId: r.toolCallId, output: requestState(now) });
   await phoneOutcome(ctx, now);
 }
 

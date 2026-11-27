@@ -1,13 +1,11 @@
 // Handle tools: each starts something that ends later and returns a handle (the input of its
-// status tool) at once. Whatever ends it posts the outcome with `postHandleOutcome` from a
+// status tool) at once. Whatever ends it posts the outcome with `coach.addToolOutput` from a
 // mutation:
 // - startStopwatch: it's stopped, by stopStopwatch, endWorkout or the watchdog (`stopwatchEnded`).
 // - lookAtCamera, readHeartRate: the phone answers or the request times out (device.ts, settle).
 // - sayIf: every call it checks has its outcome (`checkSayIfs`).
-// The old engine had these as `handle` tools and delivered each outcome itself, as a call to the
-// status tool. The engine has no such tool now (its `start` tools hold the turn until the
-// output), so the outcome goes into the thread as a user record in the same words and a
-// `handleDone` event asks for the model call that answers it (handlers.ts).
+// They are background `start` tools (coach.ts, handleTool): the engine starts a model call for
+// the outcome itself, which gets it as a `getRequestStatus` result.
 
 import { v } from "convex/values";
 import { internal } from "../_generated/api";
@@ -25,28 +23,13 @@ const startMarkOf = (ctx: MutationCtx, userId: Id<"users">) =>
 const secondsLeft = (t: Doc<"timers">) => Math.max(0, Math.round((t.endsAt - Date.now()) / 1000));
 
 /**
- * A handle tool's result: what the old engine's `handle` option returned to the model in place
- * of the handle (handleStartedText in its core.ts), word for word.
+ * A handle tool's result at once: what the old engine's `handle` option returned to the model
+ * (handleStartedText in its core.ts), word for word.
  */
 const started = (status: string, handle: Record<string, string>) =>
   `Started. The result will be posted to this conversation when it finishes. To check on it, call ${status} with ${JSON.stringify(handle)}.`;
 
-/**
- * A handle's outcome, into the conversation: the old engine's delivery (a note, then a call to
- * the status tool and its result) as one user record in those words, and the `handleDone`
- * event that answers it (handlers.ts). Both are keyed by the call, so a second outcome for it
- * adds nothing. `coach.saveMessage` runs no handler; the event does.
- */
-export async function postHandleOutcome(ctx: MutationCtx, o: { threadId: string; toolCallId: string; tool: string; status: string; handle: Record<string, string>; result: unknown }) {
-  const content = `[A job from earlier in this conversation has finished.]\n${o.status}(${JSON.stringify(o.handle)}) returned: ${JSON.stringify(o.result)}`;
-  const saved = await coach.saveMessage(ctx, { threadId: o.threadId, message: { role: "user", content }, id: `handle:${o.toolCallId}` });
-  if (saved) await coach.queue(ctx, o.threadId, { event: { type: "handleDone", tool: o.tool, handle: o.toolCallId }, id: `handleDone:${o.toolCallId}` });
-}
-
 // ---------- countdowns ----------
-
-/** In startTimer's error when a routine runs. coach.ts's `stopWhen` (quietStop) finds the error by it. */
-export const OWN_CLOCK = "times its own steps and rests";
 
 /** Starts a countdown. timerFlow.ts says its cues and its end, into the coach's thread too. */
 export const startTimer = internalMutation({
@@ -62,7 +45,7 @@ export const startTimer = internalMutation({
       const step = run.items[run.item]?.exercise ?? "this step";
       // A throw is the call's error result.
       throw new Error(
-        `${run.name} is running (step ${run.item + 1}, ${step}, ${run.status}) and ${OWN_CLOCK}. Use routine instead: restart to start ${step} over from when they said they began, resume if it's paused, goTo for another step, adjustRoutineStep to change its time.`,
+        `${run.name} is running (step ${run.item + 1}, ${step}, ${run.status}) and times its own steps and rests. Use routine instead: restart to start ${step} over from when they said they began, resume if it's paused, goTo for another step, adjustRoutineStep to change its time.`,
       );
     }
     // The classifier marked when they said they were starting: count from then (one clock).
@@ -140,13 +123,10 @@ export async function stopwatchEnded(ctx: MutationCtx, activityId: Id<"activitie
   const a = await ctx.db.get(activityId);
   if (!a?.handle) return;
   if (logged) await ctx.db.patch(activityId, { outcome: logged });
-  await postHandleOutcome(ctx, {
+  await coach.addToolOutput(ctx, {
     threadId: a.handle.threadId,
     toolCallId: a.handle.toolCallId,
-    tool: "startStopwatch",
-    status: "stopwatchStatus",
-    handle: { stopwatchId: activityId },
-    result: stopwatchState({ ...a, ...(logged ? { outcome: logged } : {}) }),
+    output: stopwatchState({ ...a, ...(logged ? { outcome: logged } : {}) }),
   });
 }
 
@@ -218,13 +198,10 @@ export async function checkSayIfs(ctx: MutationCtx, threadId: string) {
     const hit = s.cases.find((k) => outcomes.some((o) => o.tool === k.tool && matches(k, o)));
     await ctx.db.patch(s._id, { done: true, ...(hit ? { said: hit.say } : {}) });
     if (hit) await postAppLine(ctx, await userOf(ctx, threadId), { text: hit.say });
-    await postHandleOutcome(ctx, {
+    await coach.addToolOutput(ctx, {
       threadId,
       toolCallId: s.toolCallId,
-      tool: "sayIf",
-      status: "sayIfStatus",
-      handle: { sayIfId: s.toolCallId },
-      result: hit ? { said: hit.say } : { said: null, note: "No case matched; your own words stood." },
+      output: hit ? { said: hit.say } : { said: null, note: "No case matched; your own words stood." },
     });
   }
 }

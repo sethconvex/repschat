@@ -7,12 +7,10 @@
 // Each tool's Convex kind says what calling it does:
 // - query: a lookup, run inside the transaction that saved the model's answer.
 // - mutation: a write, run in that same transaction, so exactly once.
-// - a handle tool (startStopwatch, sayIf, lookAtCamera, readHeartRate): a mutation that starts
-//   something that ends later and returns a handle at once, so the conversation goes on. Whatever
-//   ends it calls `postHandleOutcome` (convex/inbox/handles.ts), which saves the outcome in the
-//   thread and queues a `handleDone` event that handlers.ts answers with a model call. The
-//   engine's own `start` tools make the turn wait for `addToolOutput`, and a stopwatch runs for
-//   minutes while the coach keeps talking, so they aren't used.
+// - a handle tool (startStopwatch, sayIf, lookAtCamera, readHeartRate): a background `start`
+//   mutation that starts something that ends later and returns a handle at once, so the
+//   conversation goes on. Whatever ends it calls `coach.addToolOutput` (convex/inbox/handles.ts,
+//   device.ts), and the engine starts a model call for the outcome itself.
 //
 // A countdown is a plain mutation: timerFlow.ts owns its cues and its end, and tells the thread
 // when the end is near so the follow-up can start early. The turn rules in handlers.ts decide
@@ -31,7 +29,6 @@ import type { DataModel } from "../_generated/dataModel";
 import { internalAction } from "../_generated/server";
 import { INSTRUCTIONS } from "../coachPrompt";
 import { readTools, waitTools, writeTools } from "../toolSpecs";
-import { OWN_CLOCK } from "./handles";
 import { callKey, coachModel, inflight } from "./model";
 import { coachOn, coachOnStep, type CallInputs } from "./rules";
 
@@ -79,34 +76,32 @@ const QUIET = new Set(["logSet", "repeatLastSet", "editSet", "removeSet", "start
 
 /**
  * The old engine's `reply: false` rule as the agent's `stopWhen`: the latest answer has words,
- * and every tool it called is QUIET and didn't fail. The engine asks this once all of the
- * answer's tool calls have results. A write tool that fails returns "Failed: ..." (inbox/tools.ts,
- * `write`), which the old rule counted as a result like any other, so it ends the turn here too.
- * A throw was an error result, which the old rule didn't count; the engine hands `stopWhen` only
- * the result's value, with no sign it was an error, so `threw` reads it from the value: of the
- * QUIET tools only startTimer throws, when a routine times its own steps (handles.ts, OWN_CLOCK).
+ * and every tool it called is QUIET and succeeded. The engine asks this once all of the answer's
+ * tool calls have results; a success is in `toolResults`, and a throw, a denial, a timeout, a
+ * stop or an invalid input is a `tool-error` part instead. A write tool that fails returns
+ * "Failed: ..." (inbox/tools.ts, `write`), a success to the engine, which the old rule also
+ * counted as one.
  */
-const threw = (toolName: string, output: unknown) => toolName === "startTimer" && typeof output === "string" && output.includes(OWN_CLOCK);
-export function quietStop({ steps }: { steps: Array<{ text: string; toolCalls: Array<{ toolName: string; toolCallId: string }>; toolResults: Array<{ toolCallId: string; output: unknown }> }> }) {
+export function quietStop({ steps }: { steps: Array<{ text: string; toolCalls: Array<{ toolName: string; toolCallId: string }>; toolResults: Array<{ toolCallId: string }> }> }) {
   const last = steps.at(-1);
   if (!last || last.text.trim() === "" || last.toolCalls.length === 0) return false;
-  return last.toolCalls.every((c) => {
-    const result = last.toolResults.find((r) => r.toolCallId === c.toolCallId);
-    return QUIET.has(c.toolName) && !!result && !threw(c.toolName, result.output);
-  });
+  return last.toolCalls.every((c) => QUIET.has(c.toolName) && last.toolResults.some((r) => r.toolCallId === c.toolCallId));
 }
 
 /**
- * A handle tool (see the top of this file): its mutation returns the handle, and the model is
- * told what the old engine's `handle` option told it, in the same words (handleNote and
- * handleStartedText in the engine's core.ts): the result comes later, and the status tool checks
- * on it. `kind` is askPhone's, which serves two tools.
+ * A handle tool (see the top of this file): a background `start` tool. Its mutation's return is
+ * the call's result at once (the handle, handles.ts `started`), and the turn goes on. Whatever
+ * ends the work calls `coach.addToolOutput` with the call's id; the engine then starts a model
+ * call that gets the outcome as a `getRequestStatus` result. `effect` names the coach's own
+ * status tool, which reads the work's live state (a stopwatch's seconds so far), as the old
+ * `handle` option's note did. `kind` is askPhone's, which serves two tools.
  */
 function handleTool(spec: ReturnType<typeof fromSpec>, fn: any, handle: { status: string; starts: string }, kind?: "lookAtCamera" | "readHeartRate"): ToolDef {
   return tool({
     ...spec,
     effect: `Starts ${handle.starts}; the result is posted to this conversation when it finishes. Call ${handle.status} with the handle to check on it. Don't call this again to get the result.`,
-    mutation: fn,
+    start: fn,
+    background: true,
     argsFor: (input, info) => ({ ...withCall(input, info), ...(kind ? { kind } : {}) }),
   });
 }

@@ -1,5 +1,5 @@
 // The coach's spoken replies. A model call's text is split into sentences, and each is spoken
-// as soon as it's complete in the text the engine has saved (`coach.streaming` while the call
+// as soon as it's complete in the text the engine has saved (`coach.readReply` while the call
 // runs, the answer once it's done). Only saved text is spoken, so what the user hears is
 // always in the model's context: if they talk over it, `coach.truncate` keeps exactly what was
 // said up to there (inbox/public.ts, interrupt).
@@ -10,7 +10,6 @@
 import { v } from "convex/values";
 import { internalMutation, internalQuery, type QueryCtx } from "../_generated/server";
 import { coach } from "./coach";
-import { latestCallN } from "./thread";
 
 /**
  * Where a spoken sentence ends in `text`, or -1. A sentence is at least 12 characters, so "OK."
@@ -78,8 +77,8 @@ export const sentence = internalQuery({
     }
     // No text for call `n`: it hasn't started, or it ended with nothing to say (it failed, or
     // stop ended it before it wrote anything) and a later call has started.
-    const latest = await latestCallN(ctx, threadId);
-    return latest !== null && latest > n ? { kind: "end" as const } : { kind: "wait" as const };
+    const latest = await coach.readReply(ctx, { threadId, latest: true });
+    return latest && latest.n > n ? { kind: "end" as const } : { kind: "wait" as const };
   },
 });
 

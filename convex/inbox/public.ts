@@ -16,7 +16,7 @@ import { coach, TOOLS } from "./coach";
 import { activeRun } from "../routineRun";
 import { settleOrphans } from "./model";
 import { draftOptions, draftOptionsRead, saveTimeZone, writeTurn } from "./rules";
-import { isWords, latestMessages, textOf } from "./thread";
+import { latestMessages, textOf } from "./thread";
 
 /** The user's thread, made on first use. */
 export async function threadOf(ctx: MutationCtx, userId: Id<"users">): Promise<string> {
@@ -29,23 +29,33 @@ export async function threadOf(ctx: MutationCtx, userId: Id<"users">): Promise<s
 }
 
 // `drafted`: a draft of these exact words already runs under their id (a partial transcript's, or
-// the one hear.ts started). The old engine's `beforeSend` then built no draft of its own; the
-// engine now starts none from a mutation, and `onInput` keeps that draft (handlers.ts), so it is
-// accepted from old clients and unused.
+// the one hear.ts started), so `sendFor` builds no draft options: `onInput` keeps that draft
+// (handlers.ts).
 const vSend = { text: v.string(), clientMsgId: v.string(), localTime: v.optional(v.string()), drafted: v.optional(v.boolean()) };
 
 /**
  * Words the user said or typed. A second send with the same `clientMsgId` (a retried
- * mutation, a double tap) adds nothing: the inbox key is `u:<clientMsgId>`. The time zone is
- * saved from `localTime` in this transaction (rules.ts, saveTimeZone). From a mutation
- * `streamText` queues the words: the reply starts in the `advance` it schedules, where `onInput`
- * keeps a draft of the same words under their id (handlers.ts) or asks for a new reply.
+ * mutation, a double tap) adds nothing: the inbox key is `u:<clientMsgId>`. In this same
+ * transaction: the time zone from `localTime` (rules.ts, saveTimeZone), the words as the turn's
+ * (draftOptions, `writeTurn`, so the race picks for them), and the reply's start: `streamText`
+ * with `draft` under the message's own id writes the reply's row as a draft, which `onInput`
+ * keeps (handlers.ts), so no `advance` stands before the request. The draft carries what
+ * `callInputs` would read (rules.ts, draftOptionsRead), so its request waits for no query.
  */
 export async function sendFor(ctx: MutationCtx, userId: Id<"users">, a: { text: string; clientMsgId: string; localTime?: string; drafted?: boolean }) {
   const began = Date.now();
   const threadId = await threadOf(ctx, userId);
   await saveTimeZone(ctx, userId, a.localTime);
-  const r = await coach.streamText(ctx, { threadId, userId }, { prompt: a.text, id: a.clientMsgId });
+  // With a draft of these words already running (`drafted`), building the options would only
+  // lengthen this transaction, which was then retried two or three times against that draft's
+  // own writes (about 450 ms): the message alone is sent, and `onInput` keeps the draft.
+  const user = a.drafted ? null : await ctx.db.get(userId);
+  const options = user ? await draftOptions(ctx, threadId, user, !!(await activeRun(ctx, userId)), a.clientMsgId, Object.keys(TOOLS)) : null;
+  const r = await coach.streamText(
+    ctx,
+    { threadId, userId },
+    { prompt: a.text, id: a.clientMsgId, ...(options ? { ...options, draft: { id: a.clientMsgId } } : {}) },
+  );
   // For the latency breakdown: when the words' transaction ran and how long it took. A late start
   // with a short run means it was retried (a write conflict).
   console.log(JSON.stringify({ event: "sendTx", clientId: a.clientMsgId, began, ms: Date.now() - began }));
@@ -83,18 +93,18 @@ export async function sendFinalFor(ctx: ActionCtx, userId: Id<"users">, { text, 
   // A new account's first words: the thread is made by `send`'s mutation.
   if (!threadId) return await ctx.runMutation(internal.inbox.public.sendAs, { userId, text, clientMsgId, ...(localTime ? { localTime } : {}) });
   try {
-    // `stream: false`: the reply's text is read by the speaker (speech.ts), not here. streamText
-    // takes the reply's model, tools and app state as values (only `runtimeContext` may be a
-    // promise), so draftSetup's read comes before the engine reads the thread, not beside it.
-    // The old engine's `beforeSend` made the words the turn's and saved the time zone in the
-    // mutation that queues them; `makeTurn` and `saveTimeZoneAs` run beside it here, and
-    // `onInput` makes them the turn's again when it keeps the reply (handlers.ts, setTurn).
+    // `stream: false`: the reply's text is read by the speaker (speech.ts), not here. The reply's
+    // options go in as promises (`optionPromises`): draftSetup's read runs beside the engine's
+    // read of the thread, and the request goes out beside the mutation that queues the words.
+    // The old engine's `beforeSend` made the words the turn's and saved the time zone in that
+    // mutation; `makeTurn` and `saveTimeZoneAs` run beside it here, and `onInput` makes them the
+    // turn's again when it keeps the reply (handlers.ts, setTurn).
     const options = timedOptions(ctx, userId, clientMsgId, "sendFinal", asked);
     const setup = Promise.all([
       ctx.runMutation(internal.inbox.public.makeTurn, { threadId, clientId: clientMsgId }),
       localTime ? ctx.runMutation(internal.inbox.public.saveTimeZoneAs, { userId, localTime }) : null,
     ]);
-    const r = await coach.streamText(ctx, { threadId, userId }, { prompt: text, id: clientMsgId, stream: false, ...(await options) });
+    const r = await coach.streamText(ctx, { threadId, userId }, { prompt: text, id: clientMsgId, stream: false, ...optionPromises(options) });
     await setup;
     await r.finished;
     return { sent: r.sent };
@@ -148,9 +158,9 @@ export const draftAs = internalAction({
       return null;
     }
     const known = await ctx.runQuery(internal.inbox.public.threadFor, { userId });
-    // The draft's options are read first (`options`: streamText takes them as values), and the
-    // request goes out beside the mutation that writes the draft's row. A new account has no
-    // thread yet: prepareDraftAs makes one, with the options.
+    // The draft's options are read while the engine reads the thread (`options`, as promises),
+    // and the request goes out beside the mutation that writes the draft's row. A new account
+    // has no thread yet: prepareDraftAs makes one, with the options.
     const made = known ? null : await ctx.runMutation(internal.inbox.public.prepareDraftAs, { userId, clientMsgId });
     const threadId = known ?? made!.threadId;
     const options = made ? Promise.resolve(made.options) : timedOptions(ctx, userId, clientMsgId, "draftAs", asked);
@@ -158,7 +168,7 @@ export const draftAs = internalAction({
       // `writeTurn` makes these words the turn's, for the race's pick (model.ts, savePick) about
       // 100 ms after the request; prepareDraftAs did it already for a new account.
       const turn = made ? null : ctx.runMutation(internal.inbox.public.makeTurn, { threadId, clientId: clientMsgId });
-      const d = await coach.streamText(ctx, { threadId, userId }, { ...(await options), prompt: text, draft: { id: clientMsgId }, stream: false });
+      const d = await coach.streamText(ctx, { threadId, userId }, { ...optionPromises(options), prompt: text, draft: { id: clientMsgId }, stream: false });
       await turn;
       await d.finished;
     } finally {
@@ -200,6 +210,21 @@ export const saveTimeZoneAs = internalMutation({
   },
 });
 
+/**
+ * A reply's options, each field as its own promise of `options`' value: `streamText` from an
+ * action awaits each beside its read of the thread (`log.peek`).
+ */
+function optionPromises(options: Promise<ReplyOptions>) {
+  const field = <K extends keyof ReplyOptions>(k: K) => options.then((o) => o[k]);
+  return {
+    model: field("model"),
+    activeTools: field("activeTools"),
+    providerOptions: field("providerOptions"),
+    appState: field("appState"),
+    runtimeContext: field("runtimeContext"),
+  };
+}
+
 /** Makes words `clientId` the thread's turn (rules.ts, writeTurn), for draftAs and sendFinalFor. */
 export const makeTurn = internalMutation({
   args: { threadId: v.string(), clientId: v.string() },
@@ -233,7 +258,7 @@ export const prepareDraftAs = internalMutation({
  */
 const sendPartialFor = async (ctx: MutationCtx, userId: Id<"users">, text: string, clientMsgId: string) => {
   const r = await coach.queue(ctx, await threadOf(ctx, userId), { event: { type: "partial", id: clientMsgId, text }, id: `partial:${clientMsgId}:${text}` });
-  return { sent: r.type !== "not-delivered" };
+  return { sent: r.type !== "not-delivered" && !r.duplicate };
 };
 
 export const sendPartial = mutation({
@@ -343,7 +368,6 @@ export const recentLines = internalQuery({
     if (!threadId) return [];
     const page = await latestMessages(ctx, threadId, 8);
     return page.page
-      .filter((m) => m.role !== "user" || isWords(m))
       .map((m) => ({ role: m.role, text: textOf(m, " ").trim() }))
       .filter((m) => m.text && m.role !== "system")
       .slice(-6)
