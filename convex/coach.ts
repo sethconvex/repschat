@@ -7,7 +7,7 @@ import { getServiceToken } from "convex/server";
 import { internal } from "./_generated/api";
 import { action, internalAction, type ActionCtx } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
-import { CUES, VOICES } from "./voices";
+import { CUES, VOICES, isVoice } from "./voices";
 import { isBudgetLimit, meterCost, SPEECH_NANOS_PER_CHAR } from "./budget";
 
 const DEFAULT_VOICE = VOICES[0].id;
@@ -49,15 +49,19 @@ const ELEVENLABS_GATEWAY = (process.env.ELEVENLABS_GATEWAY_URL ?? "https://tangi
 
 export async function speechResponse(ctx: ActionCtx, text: string, voiceId: string | null, userId: Id<"users">): Promise<Response> {
   const model = TTS_MODEL();
+  // The id goes into the request's path, so only a voice from the list is used: a stored
+  // "../../v1/voices/add?x=" would otherwise send the team's ElevenLabs key to any endpoint.
+  const voice = encodeURIComponent(voiceId && isVoice(voiceId) ? voiceId : DEFAULT_VOICE);
   const host = process.env.CONVEX_INTERNAL_AI_GATEWAY_HOST || "https://ai-gateway.convex.dev";
   // Sent while the budget reserves it, not after: the reservation is a round trip. Over the cap
   // that's one sentence's speech at most, thrown away.
   const call = (async () => {
     // With ELEVENLABS_API_KEY set, ElevenLabs' own stream endpoint: its bytes reach /talk and
     // /speech as they're made, about 0.1 s in, where the AI gateway below sends each clip whole.
-    const key = process.env.ELEVENLABS_API_KEY;
+    // Only for an ElevenLabs model: any other goes through the AI gateway, which knows it.
+    const key = model.startsWith("elevenlabs/") ? process.env.ELEVENLABS_API_KEY : undefined;
     if (key) {
-      const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId ?? DEFAULT_VOICE}/stream?output_format=mp3_44100_64`, {
+      const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voice}/stream?output_format=mp3_44100_64`, {
         method: "POST",
         headers: { "xi-api-key": key, "content-type": "application/json" },
         body: JSON.stringify({ text, model_id: model.replace(/^elevenlabs\//, "").replace(/[-.]/g, "_") }),
@@ -71,7 +75,7 @@ export async function speechResponse(ctx: ActionCtx, text: string, voiceId: stri
     // sends each clip whole.
     const res =
       process.env.COACH_TTS_VIA === "elevenlabs"
-        ? await fetch(`${ELEVENLABS_GATEWAY}/v1/text-to-speech/${voiceId ?? DEFAULT_VOICE}/stream?output_format=mp3_44100_64`, {
+        ? await fetch(`${ELEVENLABS_GATEWAY}/v1/text-to-speech/${voice}/stream?output_format=mp3_44100_64`, {
             method: "POST",
             headers: { Authorization: `Bearer ${token}`, "content-type": "application/json" },
             body: JSON.stringify({ text, model_id: model.replace(/^elevenlabs\//, "").replace(/[-.]/g, "_") }),
@@ -79,7 +83,7 @@ export async function speechResponse(ctx: ActionCtx, text: string, voiceId: stri
         : await fetch(`${host}/v1/audio/speech`, {
             method: "POST",
             headers: { Authorization: `Bearer ${token}`, "content-type": "application/json" },
-            body: JSON.stringify({ model, input: text, voice: voiceId ?? DEFAULT_VOICE, response_format: "mp3" }),
+            body: JSON.stringify({ model, input: text, voice: voiceId && isVoice(voiceId) ? voiceId : DEFAULT_VOICE, response_format: "mp3" }),
           });
     if (!res.ok || !res.body) throw new Error(`speech ${res.status}: ${(await res.text()).slice(0, 200)}`);
     return res;

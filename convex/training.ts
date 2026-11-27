@@ -2,7 +2,8 @@
 // Apple Health sync bookkeeping.
 
 import { distanceWords, durationWords } from "./units";
-import { v } from "convex/values";
+import { ConvexError, v } from "convex/values";
+import { isVoice } from "./voices";
 import {
   internalMutation,
   internalQuery,
@@ -445,6 +446,8 @@ export const setVoice = mutation({
   returns: v.null(),
   handler: async (ctx, { voiceId }) => {
     const userId = await requireUserId(ctx);
+    // Only a voice from Settings' list: coach.ts puts the id in the ElevenLabs request's path.
+    if (!isVoice(voiceId)) throw new ConvexError("Unknown voice");
     await ctx.db.patch(userId, { voiceId });
     return null;
   },

@@ -11,6 +11,9 @@ export const VOICES = [
   { id: "cgSgspJ2msm6clMCkdW9", name: "Jessica", style: "Bright, upbeat" },
 ] as const;
 
+/** Whether `id` is one of VOICES: coach.ts puts a voice id in a request path, so only these. */
+export const isVoice = (id: string) => VOICES.some((x) => x.id === id);
+
 export const list = query({
   args: {},
   returns: v.array(v.object({ id: v.string(), name: v.string(), style: v.string() })),
