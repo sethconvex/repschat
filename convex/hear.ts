@@ -12,7 +12,7 @@ import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { HEARING_NANOS_PER_SEC, isBudgetLimit, meterCost } from "./budget";
 import { askFinished, askJev, type Turn } from "./router";
-import { expectPick } from "./earlyPick";
+import { expectPick, type EarlyPick } from "./earlyPick";
 
 export const STT_MODEL = process.env.COACH_STT_MODEL ?? "fish-audio/transcribe-1";
 
@@ -66,15 +66,16 @@ async function judgedNow(
   said: string,
   clientId: string,
   inputs: Promise<RouteInputs>,
-  settle: (strong: boolean | null) => void,
+  settle: (pick: EarlyPick | null) => void,
 ): Promise<Judged> {
   const { settings: S, state, routine, lines, openers } = await inputs;
   const routes = !!S.strong && S.strong !== S.fast;
   const turns: Turn[] = [...lines, { role: "user", text: `${said}\n<app_state>\n${state}\n</app_state>` }];
   const asked = routes && !routine ? askJev(turns, { setup: S.jevSetup, abortSignal: AbortSignal.timeout(1500) }).catch(() => null) : Promise.resolve(null);
-  // The model pick goes to the draft's race as soon as Jev answers it, not after askFinished too.
-  void asked.then((h) => settle(routes && h ? h.p >= S.jevThreshold : null));
   const [done, hard] = await Promise.all([askFinished(lines.map((l) => `${l.role === "user" ? "user" : "coach"}: ${l.text}`), said, openers), asked]);
+  // The draft's race gets the pick and the opener together, as pickReply would return them, so
+  // the opener plays whichever path picked (earlyPick.ts).
+  settle(routes && hard ? { strong: hard.p >= S.jevThreshold, ...(done.sound ? { say: done.sound } : {}) } : null);
   const strong = routes && (routine || (hard !== null && hard.p >= S.jevThreshold));
   const route = routes && (routine || hard) ? { strong, p: routine ? 1 : hard!.p } : undefined;
   const kept: boolean = await ctx.runMutation(internal.conversation.setOpener, { userId, clientId, ...(done.sound ? { text: done.sound } : {}), ...(route ? { route } : {}) });

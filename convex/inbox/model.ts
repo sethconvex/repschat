@@ -252,11 +252,10 @@ export async function coachModel(
     // the fast model: the strong model is sent the prompt only once Jev picks it.
     ...(n === -1 ? { waitFor: ["strong"] } : {}),
     pick: async (prompt) => {
-      const strong = early ? await early : null;
-      const r =
-        strong !== null
-          ? { model: strong ? "strong" : "fast" }
-          : await ctx.runAction(internal.router.pickReply, { threadId, prompt: prompt as any[], ...(clientId ? { messageId: clientId } : {}), partial: n === -1 });
+      const known = early ? await early : null;
+      const r: { model: string; say?: string } = known
+        ? { model: known.strong ? "strong" : "fast", ...(known.say ? { say: known.say } : {}) }
+        : await ctx.runAction(internal.router.pickReply, { threadId, prompt: prompt as any[], ...(clientId ? { messageId: clientId } : {}), partial: n === -1 });
       const name = r.model === "strong" ? "strong" : "fast";
       if (clientId) await ctx.runMutation(internal.inbox.rules.savePick, { threadId, clientId, pick: name });
       const picked = name === "strong" ? p.strong : p.fast;
@@ -266,7 +265,7 @@ export async function coachModel(
           userId: userId as Id<"users">,
           key: xrayKey(threadId),
           kind: "note",
-          label: `${callName(n)} · Jev picked ${picked}${strong !== null ? " early" : ""}${r.say ? ` · opener "${r.say}"` : ""}`,
+          label: `${callName(n)} · Jev picked ${picked}${known ? " early" : ""}${r.say ? ` · opener "${r.say}"` : ""}`,
           detail: JSON.stringify({ n, how: "Jev (router.ts, pickReply) chose which raced model answers.", pick: picked, say: r.say ?? null }),
         })
         .catch(() => {});
