@@ -36,20 +36,36 @@ export const isBudgetLimit = (e: unknown) => e instanceof ConvexError && (e.data
 const isMomentary = (e: unknown) => isBudgetLimit(e) && /rate_limit|max_concurrent/.test(String((e as ConvexError<any>).data?.code));
 
 /**
+ * A write conflict in the budget component's own tables: a user's sentences are spoken and their
+ * model calls made at once, and each reservation writes the same per-user rows (`rateLimits`,
+ * `buckets`), so one can lose to the others on every one of Convex's automatic retries.
+ */
+export const isBudgetConflict = (e: unknown) => /changed while this mutation was being run/.test(String((e as Error)?.message ?? e));
+
+/**
  * `ai.meter`, waiting out a per-minute or concurrency limit (up to about 20 seconds) instead of
  * failing, so a burst of calls is slowed, not refused. Only a spend cap reaches the caller as a
- * limit. A rejected call reserved nothing, so trying it again is safe.
+ * limit. A rejected call reserved nothing, so trying it again is safe. A write conflict before
+ * `run` started is tried again after a short random wait, so the calls stop colliding; after
+ * `run` started it reaches the caller, since trying again would make the call twice.
  */
 async function meter(ctx: ActionCtx, opts: Parameters<typeof ai.meter>[1], run: Parameters<typeof ai.meter>[2]) {
-  for (let wait = 1000; ; wait *= 2) {
+  let conflicts = 0;
+  for (let wait = 1000; ; ) {
+    let ran = false;
     try {
-      return await ai.meter(ctx, opts, run);
+      return await ai.meter(ctx, opts, (...a: Parameters<typeof run>) => ((ran = true), run(...a)));
     } catch (e) {
+      if (isBudgetConflict(e) && !ran && ++conflicts <= 5) {
+        await new Promise((r) => setTimeout(r, 20 + Math.random() * 100 * conflicts));
+        continue;
+      }
       // A spend cap: the user is out of credit until it resets. The page says so (users.me),
       // and coach calls stop being tried (inbox/public.ts, beforeModelCall).
       if (isBudgetLimit(e) && !isMomentary(e)) await ctx.runMutation(internal.users.markOutOfCredit, { userId: opts.userId as Id<"users"> }).catch(() => {});
       if (!isMomentary(e) || wait > 8000) throw e;
       await new Promise((r) => setTimeout(r, wait));
+      wait *= 2;
     }
   }
 }

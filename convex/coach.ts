@@ -8,7 +8,7 @@ import { internal } from "./_generated/api";
 import { action, internalAction, type ActionCtx } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
 import { CUES, VOICES, isVoice } from "./voices";
-import { isBudgetLimit, meterCost, SPEECH_NANOS_PER_CHAR } from "./budget";
+import { isBudgetConflict, isBudgetLimit, meterCost, SPEECH_NANOS_PER_CHAR } from "./budget";
 
 const DEFAULT_VOICE = VOICES[0].id;
 
@@ -98,8 +98,13 @@ export async function speechResponse(ctx: ActionCtx, text: string, voiceId: stri
   try {
     await meterCost(ctx, { userId, model, action: "speech", what: text, costNanos: text.length * SPEECH_NANOS_PER_CHAR }, async () => null);
   } catch (e) {
-    call.then((r) => r.body?.cancel()).catch(() => {});
-    throw e;
+    // A write conflict settling the charge (budget.ts, meter) loses about half a cent of
+    // accounting; dropping the audio would leave the user hearing nothing.
+    if (isBudgetConflict(e)) console.warn("speech charged without settling", String(e).slice(0, 200));
+    else {
+      call.then((r) => r.body?.cancel()).catch(() => {});
+      throw e;
+    }
   }
   return await call;
 }
