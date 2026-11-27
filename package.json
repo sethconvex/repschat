@@ -5,7 +5,7 @@
   "scripts": {
     "dev": "convex dev",
     "web:dev": "vite web",
-    "deploy": "npx convex dev --once && npx @convex-dev/static-hosting upload --build",
+    "deploy": "npx convex dev --once && npx @convex-dev/static-hosting upload --build && node node_modules/@convex-marketplace/agatha/bin/agatha-push.mjs",
     "typecheck": "tsc -p convex --noEmit",
     "build": "sh scripts/pose-model/get.sh && vite build web --outDir ../dist --emptyOutDir"
   },
