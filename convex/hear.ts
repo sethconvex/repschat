@@ -12,6 +12,7 @@ import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { HEARING_NANOS_PER_SEC, isBudgetLimit, meterCost } from "./budget";
 import { askFinished, askJev, type Turn } from "./router";
+import { expectPick } from "./earlyPick";
 
 export const STT_MODEL = process.env.COACH_STT_MODEL ?? "fish-audio/transcribe-1";
 
@@ -50,13 +51,30 @@ type Heard = { text: string; ms: number; limited: boolean; judged?: Judged; star
  * `clientId` (conversation.setOpener), and the page paces the opener by the model (web/src/talk.ts).
  */
 export async function judged(ctx: ActionCtx, userId: Id<"users">, said: string, clientId: string, inputs: Promise<RouteInputs>): Promise<Judged> {
+  // Registered before the first await, so the draft that /talk starts next sees it (earlyPick.ts).
+  const settle = expectPick(clientId);
+  try {
+    return await judgedNow(ctx, userId, said, clientId, inputs, settle);
+  } finally {
+    settle(null);
+  }
+}
+
+async function judgedNow(
+  ctx: ActionCtx,
+  userId: Id<"users">,
+  said: string,
+  clientId: string,
+  inputs: Promise<RouteInputs>,
+  settle: (strong: boolean | null) => void,
+): Promise<Judged> {
   const { settings: S, state, routine, lines, openers } = await inputs;
   const routes = !!S.strong && S.strong !== S.fast;
   const turns: Turn[] = [...lines, { role: "user", text: `${said}\n<app_state>\n${state}\n</app_state>` }];
-  const [done, hard] = await Promise.all([
-    askFinished(lines.map((l) => `${l.role === "user" ? "user" : "coach"}: ${l.text}`), said, openers),
-    routes && !routine ? askJev(turns, { setup: S.jevSetup, abortSignal: AbortSignal.timeout(1500) }).catch(() => null) : null,
-  ]);
+  const asked = routes && !routine ? askJev(turns, { setup: S.jevSetup, abortSignal: AbortSignal.timeout(1500) }).catch(() => null) : Promise.resolve(null);
+  // The model pick goes to the draft's race as soon as Jev answers it, not after askFinished too.
+  void asked.then((h) => settle(routes && h ? h.p >= S.jevThreshold : null));
+  const [done, hard] = await Promise.all([askFinished(lines.map((l) => `${l.role === "user" ? "user" : "coach"}: ${l.text}`), said, openers), asked]);
   const strong = routes && (routine || (hard !== null && hard.p >= S.jevThreshold));
   const route = routes && (routine || hard) ? { strong, p: routine ? 1 : hard!.p } : undefined;
   const kept: boolean = await ctx.runMutation(internal.conversation.setOpener, { userId, clientId, ...(done.sound ? { text: done.sound } : {}), ...(route ? { route } : {}) });

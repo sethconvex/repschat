@@ -27,6 +27,7 @@ import type * as crons from "../crons.js";
 import type * as device from "../device.js";
 import type * as devtools from "../devtools.js";
 import type * as domains from "../domains.js";
+import type * as earlyPick from "../earlyPick.js";
 import type * as email from "../email.js";
 import type * as fakeModels from "../fakeModels.js";
 import type * as gifts from "../gifts.js";
@@ -107,6 +108,7 @@ declare const fullApi: ApiFromModules<{
   device: typeof device;
   devtools: typeof devtools;
   domains: typeof domains;
+  earlyPick: typeof earlyPick;
   email: typeof email;
   fakeModels: typeof fakeModels;
   gifts: typeof gifts;

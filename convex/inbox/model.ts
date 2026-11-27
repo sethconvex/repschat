@@ -19,6 +19,7 @@ import type { ActionCtx } from "../_generated/server";
 import { metered } from "../budget";
 import { replyModelKey, xrayKey } from "../xray";
 import { raced } from "./raced";
+import { earlyPick } from "../earlyPick";
 import { RACE, type CallInputs } from "./rules";
 
 /** Jev's pick for a race (router.ts, pickReply). It waits this long, then the fast model answers. */
@@ -241,12 +242,21 @@ export async function coachModel(
   // The turn's later calls (after tool results) use the model the race picked for its words.
   if (p.pick) return one(p.pick === "strong" ? p.strong : p.fast, p.pick === "strong" ? p.strongOptions : p.fastOptions);
   const clientId = p.clientId;
+  // A draft's words were just sent to Jev by `judged` in this same action (/talk; earlyPick.ts).
+  const early = info.draft ? earlyPick(info.draft) : undefined;
   return raced({
     models: { fast: one(p.fast, p.fastOptions) as any, strong: one(p.strong, p.strongOptions) as any },
     fallback: "fast",
     timeoutMs: PICK_TIMEOUT_MS,
+    // A draft (n -1) starts at a pause the user may talk on through, and Jev gives most of them
+    // the fast model: the strong model is sent the prompt only once Jev picks it.
+    ...(n === -1 ? { waitFor: ["strong"] } : {}),
     pick: async (prompt) => {
-      const r = await ctx.runAction(internal.router.pickReply, { threadId, prompt: prompt as any[], ...(clientId ? { messageId: clientId } : {}), partial: n === -1 });
+      const strong = early ? await early : null;
+      const r =
+        strong !== null
+          ? { model: strong ? "strong" : "fast" }
+          : await ctx.runAction(internal.router.pickReply, { threadId, prompt: prompt as any[], ...(clientId ? { messageId: clientId } : {}), partial: n === -1 });
       const name = r.model === "strong" ? "strong" : "fast";
       if (clientId) await ctx.runMutation(internal.inbox.rules.savePick, { threadId, clientId, pick: name });
       const picked = name === "strong" ? p.strong : p.fast;
@@ -256,7 +266,7 @@ export async function coachModel(
           userId: userId as Id<"users">,
           key: xrayKey(threadId),
           kind: "note",
-          label: `${callName(n)} · Jev picked ${picked}${r.say ? ` · opener "${r.say}"` : ""}`,
+          label: `${callName(n)} · Jev picked ${picked}${strong !== null ? " early" : ""}${r.say ? ` · opener "${r.say}"` : ""}`,
           detail: JSON.stringify({ n, how: "Jev (router.ts, pickReply) chose which raced model answers.", pick: picked, say: r.say ?? null }),
         })
         .catch(() => {});

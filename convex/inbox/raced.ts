@@ -19,6 +19,12 @@ export function raced(o: {
   /** The name used when `pick` throws, names no model, or takes longer than `timeoutMs`. */
   fallback: string;
   timeoutMs: number;
+  /**
+   * Models sent the prompt only once `pick` names them, instead of at once: model.ts lists the
+   * strong one for a draft, which a pause in the user's speech starts early, so its request isn't
+   * paid for on the drafts Jev gives the fast model.
+   */
+  waitFor?: string[];
 }): LanguageModelV4 {
   return {
     specificationVersion: "v4",
@@ -34,12 +40,15 @@ export function raced(o: {
       // chosen model's stream. The losers' streams are cancelled after the pick. A gateway's
       // abort handler can throw once its stream has closed, and a throw in an abort listener
       // fails the whole action; a failed cancel is a rejected promise, caught here.
-      const runs = Object.entries(o.models).map(([name, model]) => {
+      const start = (model: LanguageModelV4) => {
         const started = Promise.resolve(model.doStream({ ...options, abortSignal: undefined }));
         // A loser's rejection after its cancel has no one waiting for it.
         started.catch(() => {});
-        return { name, started };
-      });
+        return started;
+      };
+      const runs = Object.entries(o.models)
+        .filter(([name]) => !o.waitFor?.includes(name))
+        .map(([name, model]) => ({ name, started: start(model) }));
       let pick: Pick;
       try {
         pick = await within(o.pick(options.prompt), o.timeoutMs);
@@ -51,7 +60,7 @@ export function raced(o: {
         if (r.name === pick.name) continue;
         r.started.then((s) => s.stream.cancel()).catch(() => {});
       }
-      const chosen = await runs.find((r) => r.name === pick.name)!.started;
+      const chosen = await (runs.find((r) => r.name === pick.name)?.started ?? start(o.models[pick.name]));
       return { ...chosen, stream: ended(pick.say ? chosen.stream.pipeThrough(opener(pick.say)) : chosen.stream) };
     },
   };
