@@ -16,7 +16,7 @@ import { internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { internalAction, internalMutation, internalQuery, type ActionCtx, type MutationCtx, type QueryCtx } from "./_generated/server";
 import { coach } from "./inbox/coach";
-import { interruptFor, sendFor, sendFinalFor, threadOf } from "./inbox/public";
+import { sendFor, sendFinalFor } from "./inbox/public";
 
 /**
  * The sentences of `text`, split so that more text never moves a split already made. Old builds
@@ -201,22 +201,24 @@ export const mirrorAs = internalAction({
  * `heardParts`: they talked over the last reply after hearing that many of its sentences. The
  * engine keeps the answer up to where they stopped hearing it (`coach.stop` with `heard`, in
  * characters of the call in flight).
+ *
+ * This query finds where those sentences end in the reply in flight, or null with no reply in
+ * flight. `talkFor` runs it outside the mutation that stops the reply (`inbox.public.interruptAs`):
+ * `coach.streaming` reads the reply's chunks, which the model call inserts into at every clause
+ * end, and inside the mutation each insert made the stop conflict and retry until it failed. The
+ * sentences already heard don't change, so reading them a moment before the stop loses nothing.
  */
-export const interruptHeard = internalMutation({
+export const heardChars = internalQuery({
   args: { userId: v.id("users"), heardParts: v.number() },
-  returns: v.null(),
+  returns: v.union(v.number(), v.null()),
   handler: async (ctx, { userId, heardParts }) => {
-    const threadId = await threadOf(ctx, userId);
-    // The call in flight (`coach.text` with no `n` is the latest logged one).
+    const threadId = (await ctx.db.get(userId))?.logThreadId;
+    if (!threadId) return null;
     const t = await coach.streaming(ctx, { threadId });
-    // Where the sentences they heard end in the call's text.
-    let heard: number | undefined;
-    if (t) {
-      heard = 0;
-      for (const part of stableSentences(t.text, false).slice(0, heardParts)) heard = t.text.indexOf(part, heard) + part.length;
-    }
-    await interruptFor(ctx, userId, heard);
-    return null;
+    if (!t) return null;
+    let heard = 0;
+    for (const part of stableSentences(t.text, false).slice(0, heardParts)) heard = t.text.indexOf(part, heard) + part.length;
+    return heard;
   },
 });
 
@@ -236,7 +238,10 @@ export async function talkFor(
   userId: Id<"users">,
   a: { text: string; clientId: string; localTime?: string; draft?: boolean; heardParts?: number | bigint },
 ) {
-  if (a.heardParts !== undefined) await ctx.runMutation(internal.legacy.interruptHeard, { userId, heardParts: Number(a.heardParts) });
+  if (a.heardParts !== undefined) {
+    const heard = await ctx.runQuery(internal.legacy.heardChars, { userId, heardParts: Number(a.heardParts) });
+    await ctx.runMutation(internal.inbox.public.interruptAs, { userId, ...(heard === null ? {} : { heard }) });
+  }
   if (a.draft) {
     await ctx.runMutation(internal.legacy.holdDraft, { userId, clientId: a.clientId, text: a.text });
     await ctx.runAction(internal.inbox.public.draftAs, { userId, text: a.text, clientMsgId: a.clientId });
