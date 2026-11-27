@@ -11,8 +11,7 @@
 import { cancel, cleanup, vWorkflowId, WorkflowManager } from "@convex-dev/workflow";
 import { vResultValidator } from "@convex-dev/workpool";
 import { convexGateway } from "@convex-dev/ai-sdk-provider";
-import { generateText, Output, wrapLanguageModel } from "ai";
-import { z } from "zod";
+import { generateText, wrapLanguageModel } from "ai";
 import { v } from "convex/values";
 import { components, internal } from "./_generated/api";
 import type { Doc, Id } from "./_generated/dataModel";
@@ -21,19 +20,17 @@ import { cueClip, speakText } from "./coach";
 import { allExercises, matchExercise } from "./library";
 import { activeRun } from "./routineRun";
 import { currentState } from "./coachPrompt";
-import { readRequest, recordTrace } from "./xray";
 import { isBudgetLimit, metered } from "./budget";
 import { requireUserId } from "./users";
-import { WORKPOOL } from "./turns";
-import { postUnprompted, recordSpoken } from "./appLines";
+import { recordSpoken } from "./appLines";
+import { coach } from "./inbox/coach";
+import { DRAFT_AHEAD_MS } from "./inbox/handlers";
 import { recentPose } from "./pose";
 
-const timerWorkflow = new WorkflowManager(components.workflow, { workpoolOptions: WORKPOOL });
+// The same queue setting the old turn loop used, since both shared this workflow component.
+const timerWorkflow = new WorkflowManager(components.workflow, { workpoolOptions: { maxParallelism: 100 } });
 
 const START_LEAD_MS = 400;
-// How long before the end the follow-up line is written and recorded (a model call plus speech
-// takes 3 to 6 seconds).
-const PREPARE_AHEAD_MS = 15_000;
 
 const isRest = (t: Doc<"timers">) => !t.exercise && /rest/i.test(t.label);
 
@@ -82,12 +79,11 @@ export async function startTimerFlow(ctx: MutationCtx, timerId: Id<"timers">, op
   if (switchAt) plan.push({ kind: "cue", text: "Switch sides.", at: switchAt });
   plan.push({ kind: "end", text: isRest(t) ? "Rest's over. Let's go." : "Time!", at: t.endsAt });
   dropOverlaps(plan);
-  // A routine's step needs no follow-up: the run announces what's next.
-  if (!t.runId) {
-    // Right after "Time!" (a clip under a second). The line is prepared ahead, so it can be.
-    plan.push({ kind: "followUp", text: "Coach follow-up", at: t.endsAt + 1000 });
-    await ctx.scheduler.runAt(Math.max(now, t.endsAt - PREPARE_AHEAD_MS), internal.timerFlow.prepareFollowUp, { timerId, endsAt: t.endsAt });
-  }
+  // The follow-up is drafted DRAFT_AHEAD_MS before the end and committed at the end, so the coach
+  // answers right after "Time!" (convex/inbox/handlers.ts, endingSoon and timeUp). A routine's step needs
+  // none: the run announces what's next. This runs again whenever the end moves (extended,
+  // paused and resumed); stopTimerFlow tells the thread the old end is gone.
+  if (!t.runId) await ctx.scheduler.runAt(Math.max(now, t.endsAt - DRAFT_AHEAD_MS), internal.timerFlow.endingSoon, { timerId, endsAt: t.endsAt });
   for (const e of plan) {
     if (e.kind === "cue" && e.at < now + 200) continue; // already past
     await ctx.db.insert("timerEvents", { userId: t.userId, timerId, ...e, status: "scheduled" });
@@ -364,6 +360,9 @@ const TONE_MS = 380;
 
 /** Stop a timer's workflow; whatever it hadn't done yet is marked canceled. */
 export async function stopTimerFlow(ctx: MutationCtx, t: Doc<"timers">) {
+  // A follow-up drafted for this end would be committed at the old end (handlers.ts, endMoved).
+  const threadId = !t.runId && t.status === "running" && Date.now() >= t.endsAt - DRAFT_AHEAD_MS - 1000 ? (await ctx.db.get(t.userId))?.logThreadId : null;
+  if (threadId) await coach.queue(ctx, threadId, { event: { type: "endMoved", handle: t._id }, id: `moved:${t._id}:${t.endsAt}` });
   if (t.workflowId) {
     try {
       await cancel(ctx, components.workflow, t.workflowId as any);
@@ -391,11 +390,7 @@ export const run = timerWorkflow
   .handler(async (step, { timerId }): Promise<null> => {
     const events = await step.runQuery(internal.timerFlow.planned, { timerId }, { inline: true, name: "plan" });
     for (const e of events) {
-      if (e.kind === "followUp") {
-        await step.runAction(internal.timerFlow.followUp, { eventId: e.id }, { runAt: e.at, name: "coach follow-up", retry: true });
-      } else {
-        await step.runMutation(internal.timerFlow.fire, { eventId: e.id }, { runAt: Math.max(e.at, 0), name: e.text });
-      }
+      await step.runMutation(internal.timerFlow.fire, { eventId: e.id }, { runAt: Math.max(e.at, 0), name: e.text });
     }
     return null;
   });
@@ -408,261 +403,59 @@ export const fire = internalMutation({
     const e = await ctx.db.get(eventId);
     if (!e || e.status !== "scheduled") return null;
     let detail: string | null = null;
+    // Only the end that finishes a running countdown is its outcome: one cancelled, or ended by
+    // the coach's own call, already said what happened.
+    const ending = e.kind === "end" && (await ctx.db.get(e.timerId))?.status === "running";
     if (e.kind === "end") detail = await ctx.runMutation(internal.training.finishTimer, { timerId: e.timerId });
     await ctx.db.patch(eventId, { status: "fired", firedAt: Date.now(), ...(detail ? { detail } : {}) });
-    // The phone speaks the cue now; the coach's model hears it too (convex/appLines.ts).
-    if (e.kind !== "start") await recordSpoken(ctx, e.userId, e.text);
-    if (e.kind === "end") await playPrepared(ctx, e.timerId);
+    // The phone speaks the cue now, from this row. The coach's thread gets the cues that carry
+    // meaning; the count from five down is only sound.
+    if (ending) await timerOutcome(ctx, e);
+    else if (e.kind === "cue" && !COUNT.has(e.text)) await recordSpoken(ctx, e.userId, e.text);
     return null;
   },
 });
-
-export const dropFollowUp = internalMutation({
-  args: { eventId: v.id("timerEvents") },
-  returns: v.null(),
-  handler: async (ctx, { eventId }) => {
-    const e = await ctx.db.get(eventId);
-    if (e?.status === "scheduled") await ctx.db.patch(eventId, { status: "canceled" });
-    return null;
-  },
-});
-
-export const followUpContext = internalQuery({
-  args: { eventId: v.id("timerEvents") },
-  returns: v.union(
-    v.null(),
-    v.object({ userId: v.id("users"), timerId: v.id("timers"), label: v.string(), exercise: v.union(v.string(), v.null()), logged: v.union(v.string(), v.null()) }),
-  ),
-  handler: async (ctx, { eventId }) => {
-    const e = await ctx.db.get(eventId);
-    if (!e || e.status !== "scheduled") return null;
-    const t = await ctx.db.get(e.timerId);
-    if (!t) return null;
-    // A routine is on: it says what's next, so a second voice would only contradict it.
-    if (await activeRun(ctx, t.userId)) return null;
-    const end = (await timerEventsOf(ctx, e.timerId)).find((x) => x.kind === "end");
-    return { userId: t.userId, timerId: t._id, label: t.label, exercise: t.exercise ?? null, logged: end?.detail ?? null };
-  },
-});
-
-const FollowUpLine = z.object({ say: z.string().describe("The one sentence said aloud, and nothing else") });
-
-/** The follow-up line: one short sentence from the model, then its speech. */
-async function composeFollowUp(
-  ctx: ActionCtx,
-  f: { userId: Id<"users">; label: string; exercise: string | null; logged: string | null; durationSec: number },
-  ahead: boolean,
-) {
-  const [c, lines] = await Promise.all([
-    ctx.runQuery(internal.training.coachContext, { userId: f.userId }),
-    ctx.runQuery(internal.conversation.recentLines, { userId: f.userId }),
-  ]);
-  const logged = f.logged ?? (f.exercise ? `${f.exercise} ${f.durationSec}s` : null);
-  const what = ahead
-    ? `The user's ${f.label} countdown is about to end.${logged ? ` When it does, it logs ${logged}.` : ""} Write what you'll say the moment it ends (the state below is from just before).`
-    : `The user's ${f.label} countdown just ended.${logged ? ` It logged ${logged}.` : ""}`;
-  const followUpModel = process.env.COACH_MODEL ?? "anthropic/claude-sonnet-5.5";
-  const t0 = Date.now();
-  let result;
-  try {
-    result = await generateText({
-      model: wrapLanguageModel({
-        model: convexGateway.messages(followUpModel),
-        middleware: metered(ctx, { userId: f.userId, model: followUpModel, action: "timer follow-up" }),
-      }),
-      providerOptions: { anthropic: { effort: "low" } },
-      include: { requestBody: true },
-      // The line in a field of its own. As plain text, a confused call wrote its deliberation
-      // ("wait, check the state...") and all of it was spoken and shown (2026-11-26).
-      output: Output.object({ schema: FollowUpLine }),
-      instructions:
-        // The conversation too: with only the state, a breathing countdown at bedtime ended with
-        // "get set for your next high plank".
-        "You are Coach, a voice exercise coach. Say ONE short spoken sentence, no symbols or digits, that fits the conversation below. After a hold: brief credit with the time, then offer rest or the next thing. After a rest between sets: name the next set, if the conversation has one. When they aren't training (winding down, stretching, going to sleep), just say gently that the time's up.\n\nThe conversation so far:\n" +
-        lines.join("\n") +
-        "\n\nCurrent state:\n" +
-        currentState(c),
-      prompt: what,
-    });
-  } catch (e) {
-    // Over the user's AI budget: the countdown already said "Time!", so skip the extra line.
-    if (isBudgetLimit(e)) return null;
-    throw e;
-  }
-  const modelMs = Date.now() - t0;
-  const text = result.output?.say?.trim() || "Nice work.";
-  const t1 = Date.now();
-  const audioUrl = await speakText(ctx, text, c.voiceId, f.userId);
-  return { text, audioUrl, modelMs, ttsMs: Date.now() - t1, voiceId: c.voiceId, model: followUpModel, result };
-}
 
 export const timerInfo = internalQuery({
   args: { timerId: v.id("timers") },
   handler: async (ctx, { timerId }) => await ctx.db.get(timerId),
 });
 
-/** Before the end: write and record the follow-up, so it can play the moment the timer ends. */
-export const prepareFollowUp = internalAction({
+/**
+ * DRAFT_AHEAD_MS before a countdown's end, if it still ends then: the thread drafts the coach's
+ * follow-up now and commits it at the end (handlers.ts, endingSoon). `note` is the draft's last
+ * message, so it writes for the moment the countdown ends.
+ */
+export const endingSoon = internalMutation({
   args: { timerId: v.id("timers"), endsAt: v.number() },
   returns: v.null(),
-  handler: async (ctx, { timerId, endsAt }): Promise<null> => {
-    const t = await ctx.runQuery(internal.timerFlow.timerInfo, { timerId });
-    if (!t || t.status !== "running" || t.endsAt !== endsAt) return null;
-    const at = Date.now();
-    const line = await composeFollowUp(
-      ctx,
-      { userId: t.userId, label: t.label, exercise: t.exercise ?? null, logged: null, durationSec: t.durationSec },
-      true,
-    );
-    if (!line) return null;
-    await ctx.runMutation(internal.timerFlow.savePrepared, {
-      timerId,
-      prepared: { text: line.text, ...(line.audioUrl ? { audioUrl: line.audioUrl } : {}), at, endsAt },
-    });
-    return null;
-  },
-});
-
-export const savePrepared = internalMutation({
-  args: { timerId: v.id("timers"), prepared: v.object({ text: v.string(), audioUrl: v.optional(v.string()), at: v.number(), endsAt: v.number() }) },
-  returns: v.null(),
-  handler: async (ctx, { timerId, prepared }) => {
+  handler: async (ctx, { timerId, endsAt }) => {
     const t = await ctx.db.get(timerId);
-    if (t && t.endsAt === prepared.endsAt) await ctx.db.patch(timerId, { prepared });
+    const threadId = t && (await ctx.db.get(t.userId))?.logThreadId;
+    if (!t || t.endsAt !== endsAt || t.status !== "running" || t.runId || !threadId) return null;
+    const what = t.exercise ? `${t.label} (${t.exercise}, ${t.durationSec} s)` : `${t.label} (${t.durationSec} s)`;
+    // The end's line, the same one `startTimerFlow` plans for the phone.
+    const line = isRest(t) ? "Rest's over. Let's go." : "Time!";
+    // The guidance the old follow-up writer had (it wrote this line with its own prompt).
+    const note =
+      `<app_event>The ${what} countdown has just ended and the app said "${line}". ` +
+      "Say ONE short spoken sentence for this moment. After a hold: brief credit with the time, then offer rest or the next thing. " +
+      "After a rest between sets: name the next set, if the conversation has one. When they aren't training (winding down, stretching, going to sleep), just say gently that the time's up.</app_event>";
+    await coach.queue(ctx, threadId, { event: { type: "endingSoon", handle: timerId, endsAt, line, note }, id: `soon:${timerId}:${endsAt}` });
     return null;
   },
 });
 
-/**
- * At the end: if the follow-up was prepared and still fits, post it now (the apps say it right
- * after "Time!") and mark the follow-up step done, so it doesn't write another.
- */
-async function playPrepared(ctx: MutationCtx, timerId: Id<"timers">) {
-  const t = await ctx.db.get(timerId);
-  const p = t?.prepared;
-  if (!t || !p || p.endsAt !== t.endsAt) return;
-  if (await activeRun(ctx, t.userId)) return; // the routine says what's next
-  const since = await ctx.db
-    .query("messages")
-    .withIndex("by_user_at", (q) => q.eq("userId", t.userId).gt("at", p.at))
-    .take(50);
-  if (since.some((m) => m.role === "user")) return;
-  const follow = (await timerEventsOf(ctx, timerId)).find((x) => x.kind === "followUp" && x.status === "scheduled");
-  if (!follow) return;
-  const messageId = await postUnprompted(ctx, t.userId, { text: p.text, ...(p.audioUrl ? { audioUrl: p.audioUrl } : {}) });
-  await ctx.db.patch(follow._id, { status: "fired", firedAt: Date.now(), detail: messageId ? p.text : "Not said: they were waiting on a reply." });
-  if (!messageId) return;
-  await recordTrace(ctx, {
-    userId: t.userId,
-    key: messageId,
-    kind: "note",
-    label: `Timer workflow: ${t.label} ended; prepared line played`,
-    detail: { how: "Written and recorded 15 seconds before the end. Nothing changed since (same end time, nothing said), so it was posted in the same step that ended the timer, with no model wait." },
-  });
+/** The count the phone says before the end; it's only sound, so it stays out of the thread. */
+const COUNT = new Set(["Five.", "Four.", "Three.", "Two.", "One."]);
+
+/** The countdown ended: handlers.ts says the end, then shows the follow-up started early, or replies. */
+async function timerOutcome(ctx: MutationCtx, e: Doc<"timerEvents">) {
+  const t = await ctx.db.get(e.timerId);
+  const threadId = t && (await ctx.db.get(t.userId))?.logThreadId;
+  if (!t || !threadId) return;
+  await coach.queue(ctx, threadId, { event: { type: "outcome", handle: e.timerId, text: e.text, inRoutine: !!t.runId }, id: `end:${e._id}` });
 }
-
-/** The prepared line, if it still fits: the timer ended when planned and nobody spoke since. */
-export const usablePrepared = internalQuery({
-  args: { eventId: v.id("timerEvents") },
-  handler: async (ctx, { eventId }) => {
-    const e = await ctx.db.get(eventId);
-    const t = e && (await ctx.db.get(e.timerId));
-    const p = t?.prepared;
-    if (!t || !p || t.status !== "done" || p.endsAt !== t.endsAt) return null;
-    const since = await ctx.db
-      .query("messages")
-      .withIndex("by_user_at", (q) => q.eq("userId", t.userId).gt("at", p.at))
-      .take(50);
-    return since.some((m) => m.role === "user") ? null : p;
-  },
-});
-
-/** After the timer: one short spoken line from the coach, prepared ahead when it still fits. */
-export const followUp = internalAction({
-  args: { eventId: v.id("timerEvents") },
-  returns: v.null(),
-  handler: async (ctx, { eventId }): Promise<null> => {
-    const f = await ctx.runQuery(internal.timerFlow.followUpContext, { eventId });
-    if (!f) {
-      await ctx.runMutation(internal.timerFlow.dropFollowUp, { eventId });
-      return null;
-    }
-    const ready = await ctx.runQuery(internal.timerFlow.usablePrepared, { eventId });
-    if (ready) {
-      const messageId = await ctx.runMutation(internal.timerFlow.postFollowUp, {
-        eventId,
-        userId: f.userId,
-        text: ready.text,
-        ...(ready.audioUrl ? { audioUrl: ready.audioUrl } : {}),
-      });
-      if (messageId) {
-        await ctx.runMutation(internal.xray.record, {
-          userId: f.userId,
-          key: messageId,
-          kind: "note",
-          label: `Timer workflow: ${f.label} ended; prepared line played`,
-          detail: JSON.stringify({
-            how: "Written and recorded 15 seconds before the end. Nothing changed since (same end time, nothing said), so it played with no model wait.",
-            preparedAt: ready.at,
-          }),
-        });
-      }
-      return null;
-    }
-    const t = await ctx.runQuery(internal.timerFlow.timerInfo, { timerId: f.timerId });
-    const line = await composeFollowUp(ctx, { ...f, durationSec: t?.durationSec ?? 0 }, false);
-    if (!line) return null;
-    const messageId = await ctx.runMutation(internal.timerFlow.postFollowUp, {
-      eventId,
-      userId: f.userId,
-      text: line.text,
-      ...(line.audioUrl ? { audioUrl: line.audioUrl } : {}),
-    });
-    if (messageId) {
-      await ctx.runMutation(internal.xray.record, {
-        userId: f.userId,
-        key: messageId,
-        kind: "note",
-        label: `Timer workflow: ${f.label} ended`,
-        detail: JSON.stringify({ timer: f.label, exercise: f.exercise, logged: f.logged, event: "followUp step; the prepared line didn't fit (something changed), so it was written now" }),
-      });
-      await ctx.runMutation(internal.xray.record, {
-        userId: f.userId,
-        key: messageId,
-        kind: "model",
-        label: "Model → follow-up line",
-        ms: line.modelMs,
-        detail: JSON.stringify({
-          model: line.model,
-          request: readRequest(line.result.request.body),
-          response: { text: line.result.text, reasoning: line.result.reasoningText ?? null, toolCalls: [], finishReason: line.result.finishReason },
-          usage: line.result.usage,
-        }),
-      });
-      await ctx.runMutation(internal.xray.record, {
-        userId: f.userId,
-        key: messageId,
-        kind: "speech",
-        label: line.audioUrl ? "Speech (ElevenLabs via AI Gateway)" : "Speech failed, phone voice",
-        ms: line.ttsMs,
-        detail: JSON.stringify({ text: line.text, voiceId: line.voiceId, audioUrl: line.audioUrl }),
-      });
-    }
-    return null;
-  },
-});
-
-export const postFollowUp = internalMutation({
-  args: { eventId: v.id("timerEvents"), userId: v.id("users"), text: v.string(), audioUrl: v.optional(v.string()) },
-  returns: v.union(v.id("messages"), v.null()),
-  handler: async (ctx, { eventId, userId, text, audioUrl }) => {
-    const e = await ctx.db.get(eventId);
-    if (!e || e.status !== "scheduled") return null; // canceled meanwhile, or already posted
-    const id = await postUnprompted(ctx, userId, { text, ...(audioUrl ? { audioUrl } : {}) });
-    await ctx.db.patch(eventId, { status: "fired", firedAt: Date.now(), detail: id ? text : "Not said: they were waiting on a reply." });
-    return id;
-  },
-});
 
 export const finished = internalMutation({
   args: { workflowId: vWorkflowId, result: vResultValidator, context: v.object({ timerId: v.id("timers") }) },

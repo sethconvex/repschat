@@ -63,13 +63,15 @@ function exerciseLines(sets: Doc<"sets">[]) {
 export const toolShareWorkout = internalMutation({
   args: {
     userId: v.id("users"),
-    turnId: v.id("turns"),
+    // The tool call the button belongs to (convex/inbox/tools.ts): the chat shows the button
+    // under that call's reply.
+    toolCallId: v.string(),
     toName: v.optional(v.string()),
     note: v.optional(v.string()),
     day: v.optional(v.string()),
   },
   returns: v.string(),
-  handler: async (ctx, { userId, turnId, toName, note, day }) => {
+  handler: async (ctx, { userId, toolCallId, toName, note, day }) => {
     const user = await ctx.db.get(userId);
     const found = await workoutFor(ctx, userId, day, user?.utcOffsetMin);
     if (!found) return `Failed: no workout with logged sets${day ? ` on ${day}` : ""} to share.`;
@@ -94,7 +96,7 @@ export const toolShareWorkout = internalMutation({
       exercises: exerciseLines(sets),
     });
     const label = to ? `Send to ${to}` : "Send the overview";
-    await ctx.db.patch(turnId, { share: { url: `${SITE}/session/${token}`, label } });
+    await ctx.db.insert("callShares", { toolCallId, url: `${SITE}/session/${token}`, label });
     const when = dayLabel(localDay(workout.startedAt, user?.utcOffsetMin), Date.now(), user?.utcOffsetMin);
     return `Made an overview of the workout from ${when}: ${exerciseLines(sets).length} exercises as logged now. A "${label}" button is under your reply; they send it themselves. Don't read the link out.`;
   },

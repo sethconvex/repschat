@@ -346,7 +346,7 @@ export async function control(
   ctx: MutationCtx,
   userId: Id<"users">,
   action: Action,
-  opts: { item?: number; startsAt?: number; to?: number; set?: number; turnId?: Id<"turns">; did?: Did } = {},
+  opts: { item?: number; startsAt?: number; to?: number; set?: number; turnId?: Id<"turns">; did?: Did; saidAt?: number } = {},
 ): Promise<string> {
   const run = await activeRun(ctx, userId);
   if (!run) return "No routine is running.";
@@ -366,8 +366,10 @@ export async function control(
         // The set they described ended and logged itself after they spoke (the reply's write
         // can come seconds later): correct those sets and stay on the set that's running. Moving
         // on would log their words against a set they haven't done and skip it.
+        // Since the words with `did` were said: the turn's start, or `saidAt` from the engine.
         const turn = opts.turnId ? await ctx.db.get(opts.turnId) : null;
-        const fixed = turn ? await correctLoggedSince(ctx, run, turn.startedAt, opts.did) : 0;
+        const since = turn?.startedAt ?? opts.saidAt;
+        const fixed = since !== undefined ? await correctLoggedSince(ctx, run, since, opts.did) : 0;
         if (fixed) return `Their set had already ended and logged itself; changed its ${fixed} logged side${fixed === 1 ? "" : "s"} to what they said. The routine carries on with ${describePos(run)}.`;
         // They said what they did: log that, not the countdown's time so far.
         await stopCurrentTimer(ctx, run, false);

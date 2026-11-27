@@ -32,9 +32,12 @@ const FRAME_MS = 20;
 const START_FRAMES = 3;
 const END_MS = 800;
 // A pause this long sends a draft (see the top). Jev's probability that they're done at or above
-// DONE_P ends the utterance at once.
+// DONE_P ends the utterance at once. Measured on 2026-11-26 (convex/jevProbe.ts, `finished`):
+// words that stop partway score 0.04-0.13 ("I want to", "Start a timer for"), and up to 0.32 for a
+// sentence that may go on ("So yesterday I did squats"); finished ones score 0.46-0.97, with
+// greetings lowest ("Hi." 0.54, "Good morning." 0.46-0.80). At 0.8 those waited out END_MS.
 const DRAFT_MS = 200;
-const DONE_P = 0.8;
+const DONE_P = 0.45;
 const PREROLL_MS = 400;
 const MIN_VOICED_MS = 240;
 const MAX_MS = 25_000;
@@ -110,7 +113,14 @@ export type Drafts = {
   startArgs: () => StartArgs | null;
   /** Drop a held reply the transcription call started whose words went unused. */
   dropStarted: (clientId: string) => void;
+  /**
+   * The words at a pause, sent to /talk (talk.ts, `talkTurn`) instead of `hear`: it transcribes
+   * them, starts the held reply and streams its audio in the same request. Null: use `hear`.
+   */
+  talk?: (input: { audio: ArrayBuffer } | { text: string; seconds: number }, clientId: string) => Promise<Heard> | null;
 };
+/** What a transcription call answers (convex/hear.ts, `hear`; convex/talk.ts sends the same). */
+export type Heard = { text: string; ms: number; limited: boolean; judged?: { p: number; sound: string | null; strong: boolean }; started?: boolean };
 export type StartArgs = { speak?: boolean; localTime?: string; audio?: "phone" };
 
 /** `endedAt`: performance.now() when their voice stopped (the last loud frame), for the X-ray's timing. */
@@ -169,12 +179,22 @@ export function useListener(onFinal: (text: string, endedAt: number) => void, dr
       const transcribe = (chunks: Float32Array[], quietMs: number, judge?: { clientId: string; start?: StartArgs }, stream?: LiveUtterance | null) => {
         const endedAt = performance.now();
         const seconds = chunks.reduce((n, x) => n + x.length, 0) / rate;
-        const upload = () => hear({ audio: toWav(chunks, rate), ...(judge ? { judge } : {}) });
-        const sent = stream
+        // A pause that starts the held reply goes to /talk, which also speaks it (talk.ts).
+        const viaTalk = (input: { audio: ArrayBuffer } | { text: string; seconds: number }): Promise<Heard> | null =>
+          judge?.start ? (draftsRef.current?.talk?.(input, judge.clientId)?.catch((e) => {
+            // /talk failed before the words came back: the old path still works.
+            console.warn("[talk] failed, using hear:", e?.message ?? e);
+            return hear({ ...input, judge });
+          }) ?? null) : null;
+        const upload = () => {
+          const audio = toWav(chunks, rate);
+          return viaTalk({ audio }) ?? hear({ audio, ...(judge ? { judge } : {}) });
+        };
+        const sent: Promise<Heard> = stream
           ? stream.commit().then(
               (text) => {
                 console.info(`[live] words ${Math.round(performance.now() - endedAt + quietMs)}ms after speech ended: ${text}`);
-                return hear({ text, seconds, ...(judge ? { judge } : {}) });
+                return viaTalk({ text, seconds }) ?? hear({ text, seconds, ...(judge ? { judge } : {}) });
               },
               (e) => {
                 console.warn("[live] no words, uploading instead:", e?.message ?? e);
@@ -248,7 +268,7 @@ export function useListener(onFinal: (text: string, endedAt: number) => void, dr
           const echo = nowSaying();
           const text = echo ? userPart(heard, echo) : heard;
           if (text && (isCutIn(text) || !echo)) {
-            if (isSpeaking()) stopSpeech();
+            if (isSpeaking()) stopSpeech({ cutIn: true });
             final.current(text, endedAt);
           } else if (wasDucked) duckSpeech(false); // only the coach's own echo: carry on
         });

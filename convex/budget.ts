@@ -12,7 +12,7 @@
 import { AIBudget } from "@convex-dev/ai-budget";
 import type { LanguageModelMiddleware } from "ai";
 import { ConvexError, v } from "convex/values";
-import { components } from "./_generated/api";
+import { components, internal } from "./_generated/api";
 import type { Id } from "./_generated/dataModel";
 import { internalAction, internalMutation, internalQuery, type ActionCtx, type MutationCtx } from "./_generated/server";
 
@@ -45,6 +45,9 @@ async function meter(ctx: ActionCtx, opts: Parameters<typeof ai.meter>[1], run: 
     try {
       return await ai.meter(ctx, opts, run);
     } catch (e) {
+      // A spend cap: the user is out of credit until it resets. The page says so (users.me),
+      // and coach calls stop being tried (inbox/public.ts, beforeModelCall).
+      if (isBudgetLimit(e) && !isMomentary(e)) await ctx.runMutation(internal.users.markOutOfCredit, { userId: opts.userId as Id<"users"> }).catch(() => {});
       if (!isMomentary(e) || wait > 8000) throw e;
       await new Promise((r) => setTimeout(r, wait));
     }
@@ -101,31 +104,54 @@ export function metered(ctx: ActionCtx, opts: { userId: Id<"users">; model: stri
       let handOut!: (r: Awaited<ReturnType<typeof doStream>>) => void;
       let fail!: (e: unknown) => void;
       const out = new Promise<Awaited<ReturnType<typeof doStream>>>((res, rej) => ((handOut = res), (fail = rej)));
+      // The request is sent now, while ai.meter reserves the budget (its startRequest mutation
+      // took about 25 ms before every call), as speech does (coach.ts, speechResponse). The first
+      // run of ai.meter's callback takes this stream; a retried run (meter, momentary errors)
+      // sends a new one. Over the cap, ai.meter throws without running it, and the stream is
+      // cancelled unread.
+      let early: Promise<Awaited<ReturnType<typeof doStream>>> | null = Promise.resolve(doStream());
+      early.catch(() => {});
       const settled = meter(
         ctx,
         { userId: opts.userId, model: opts.model, action: opts.action, messages: asMessages(params.prompt as any) as any },
         async () => {
-          const r = await doStream();
+          const first = early;
+          early = null;
+          const r = await (first ?? doStream());
           let text = "";
           let usage: any, meta: any;
           let ended!: () => void;
           const end = new Promise<void>((res) => (ended = res));
-          const tapped = r.stream.pipeThrough(
-            new TransformStream({
-              transform(chunk: any, c) {
-                if (chunk.type === "text-delta") text += chunk.delta ?? "";
-                if (chunk.type === "finish") ((usage = chunk.usage), (meta = chunk.providerMetadata));
-                c.enqueue(chunk);
-              },
-              flush: () => ended(),
-            }),
-          );
+          // Settled when the stream ends or when the reader cancels it: the engine's stop and
+          // truncate abort a call mid-stream (convex/inbox/public.ts, interruptFor), and a
+          // TransformStream's flush never runs then, so the call would wait here until the
+          // action timed out.
+          const reader = r.stream.getReader();
+          const tapped = new ReadableStream<any>({
+            async pull(c) {
+              const { done, value: chunk } = await reader.read();
+              if (done) {
+                ended();
+                return c.close();
+              }
+              if (chunk.type === "text-delta") text += chunk.delta ?? "";
+              if (chunk.type === "finish") ((usage = chunk.usage), (meta = chunk.providerMetadata));
+              c.enqueue(chunk);
+            },
+            cancel(reason) {
+              ended();
+              return reader.cancel(reason);
+            },
+          });
           handOut({ ...r, stream: tapped });
           await end;
           const cost = meta?.convexGateway?.cost ?? meta?.anthropic?.usage?.cost;
           return { text, usage, ...(typeof cost === "number" ? { costNanos: Math.round(cost * DOLLAR) } : {}) };
         },
-      ).catch((e) => fail(e));
+      ).catch((e) => {
+        if (early) early.then((r) => r.stream.cancel()).catch(() => {});
+        fail(e);
+      });
       opts.pending?.push(settled);
       return await out;
     },

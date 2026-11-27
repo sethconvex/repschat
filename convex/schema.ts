@@ -42,6 +42,9 @@ export const setFields = {
   notes: v.optional(v.string()),
 };
 
+/** A handle tool call: the thread and the call whose outcome `coach.complete` posts. */
+const vHandle = v.object({ threadId: v.string(), toolCallId: v.string() });
+
 export default defineSchema({
   // The weekly plan, morning check-ins, daily health numbers and watch links (convex/awaySchema.ts).
   ...awayTables,
@@ -59,10 +62,18 @@ export default defineSchema({
     weightUnit: v.optional(v.union(v.literal("lb"), v.literal("kg"))),
     // ElevenLabs voice for the coach.
     voiceId: v.optional(v.string()),
+    // The coach writes but doesn't speak: no reply is turned into audio (http.ts, /speech and
+    // /talk check it, so nothing is spent on speech), and the page plays no coach voice.
+    textOnly: v.optional(v.boolean()),
     // The strong model's last call for this user, which refreshed its prompt cache (agent.ts, keepWarm).
     strongCalledAt: v.optional(v.number()),
     // The coach's agent thread (@convex-dev/agent): the model's view of the conversation.
     threadId: v.optional(v.string()),
+    // The coach's event-log thread (convex/inbox/coach.ts), one per user.
+    logThreadId: v.optional(v.string()),
+    // The AI budget refused one of their calls on `day` (the budget's day stamp) at a daily limit of
+    // `limitNanos` (budget.ts, meter). Until the day or the limit changes they're out of credit.
+    outOfCredit: v.optional(v.object({ day: v.string(), limitNanos: v.number() })),
     // Showcase: crash each turn once, right after the model answers (convex/modelCalls.ts).
     chaos: v.optional(v.boolean()),
     // A demo account from "Try it without an account": smaller budget, no email until they add one.
@@ -82,6 +93,7 @@ export default defineSchema({
     facts: v.optional(v.array(v.string())),
   })
     .index("by_email", ["email"])
+    .index("by_logThread", ["logThreadId"])
     .index("by_demo", ["demo"])
     .index("by_planner", ["planner"]),
 
@@ -181,8 +193,10 @@ export default defineSchema({
   // A tool that waits for the phone (heart rate from Apple Health), with a timeout.
   deviceRequests: defineTable({
     userId: v.id("users"),
-    turnId: v.id("turns"),
-    workflowId: v.string(),
+    // Old turn-loop rows have turnId and workflowId; engine rows have threadId (convex/inbox).
+    turnId: v.optional(v.id("turns")),
+    workflowId: v.optional(v.string()),
+    threadId: v.optional(v.string()),
     toolCallId: v.string(),
     kind: v.string(),
     // The tool call's input, for the phone (lookAtCamera: which seconds to send).
@@ -304,6 +318,19 @@ export default defineSchema({
     // A timed step they kept going past ("keep holding"): it waits for "done" and logs the
     // time from stepAt.
     holding: v.optional(v.boolean()),
+    // The step the routine workflow is on (convex/inbox/routineWorkflow.ts): the event that ends
+    // it, the scheduled end (the countdown's, or the wait for "done" timing out), and while
+    // paused, how long was left.
+    step: v.optional(
+      v.object({
+        event: v.string(),
+        timed: v.boolean(),
+        exercise: v.union(v.string(), v.null()),
+        end: v.optional(v.id("_scheduled_functions")),
+        endsAt: v.number(),
+        left: v.optional(v.number()),
+      }),
+    ),
   }).index("by_user_status", ["userId", "status"]),
 
   // A workout session, from "let's go" to "I'm done".
@@ -381,6 +408,9 @@ export default defineSchema({
     watchAt: v.optional(v.number()),
     // Stopped by the watchdog: nothing was logged.
     abandoned: v.optional(v.boolean()),
+    // The startStopwatch call that opened it (convex/inbox).
+    handle: v.optional(vHandle),
+    outcome: v.optional(v.string()),
   })
     .index("by_user_ended", ["userId", "endedAt"])
     .index("by_watchAt", ["watchAt"]),
@@ -411,10 +441,28 @@ export default defineSchema({
     prepared: v.optional(v.object({ text: v.string(), audioUrl: v.optional(v.string()), at: v.number(), endsAt: v.number() })),
     // The workflow that drives this countdown (convex/timerFlow.ts).
     workflowId: v.optional(v.string()),
+    // The startTimer call that opened it: its outcome is posted there when it ends (convex/inbox).
+    handle: v.optional(vHandle),
+    // What it came to when it ended ("Logged plank, 1:00"), for timerStatus.
+    outcome: v.optional(v.string()),
   }).index("by_user_status", ["userId", "status"]),
 
   // X-ray (convex/xray.ts): what each step of a turn saw and did. `key` is the user message a
   // reply answers, or the coach message itself for a timer follow-up.
+  // A draft whose reply /talk (talk.ts) speaks from the draft's own text, so /speech answers
+  // `x-talk` for that model call instead of making the same audio again (inbox/speech.ts).
+  // `n`: the call, once the draft is committed; none while it's a draft. `done`: the draft was
+  // dropped, or /talk ended without committing it. Kept a few minutes.
+  talkClaims: defineTable({
+    threadId: v.string(),
+    clientId: v.string(),
+    n: v.optional(v.number()),
+    done: v.optional(v.boolean()),
+    at: v.number(),
+  })
+    .index("by_thread", ["threadId", "at"])
+    .index("by_client", ["clientId"]),
+
   traces: defineTable({
     userId: v.id("users"),
     key: v.string(),
@@ -557,6 +605,18 @@ export default defineSchema({
     verified: v.optional(v.boolean()),
   }).index("by_voice_text", ["voiceId", "text"]),
 
+  // An old iPhone build's draft (legacy.ts, holdDraft): `conversation:commitDraft` gets only the
+  // client ID, and the engine needs the words to send.
+  legacyDrafts: defineTable({
+    userId: v.id("users"),
+    clientId: v.string(),
+    text: v.string(),
+    dropped: v.optional(v.boolean()),
+    at: v.number(),
+  })
+    .index("by_client", ["clientId"])
+    .index("by_user_at", ["userId", "at"]),
+
   messages: defineTable({
     userId: v.id("users"),
     role: v.union(v.literal("user"), v.literal("coach")),
@@ -592,6 +652,9 @@ export default defineSchema({
     streaming: v.optional(v.boolean()),
     // The model that wrote a streamed reply (turnSpeech.streamPart), for the X-ray.
     model: v.optional(v.string()),
+    // A copy of an engine turn for old iPhone builds (legacy.ts). The web app reads the thread
+    // itself, so it neither shows nor speaks these.
+    legacy: v.optional(v.boolean()),
     at: v.number(),
   })
     .index("by_user_at", ["userId", "at"])
@@ -672,4 +735,68 @@ export default defineSchema({
     ms: v.optional(v.number()),
     detail: v.optional(v.string()),
   }).index("by_user_at", ["userId", "at"]),
+  // A sayIf call: what to say for each outcome of the calls made with it (convex/inbox/handles.ts).
+  sayIfs: defineTable({
+    threadId: v.string(),
+    toolCallId: v.string(),
+    cases: v.array(v.object({ tool: v.string(), when: v.string(), value: v.optional(v.number()), say: v.string() })),
+    // When the answer that made it ran: its sibling calls' outcomes have the same `at`.
+    at: v.number(),
+    done: v.boolean(),
+    said: v.optional(v.string()),
+  })
+    .index("by_toolCall", ["toolCallId"])
+    .index("by_thread_done", ["threadId", "done"]),
+
+  // What each write tool's call came to, for sayIf (convex/inbox/tools.ts).
+  callOutcomes: defineTable({
+    threadId: v.string(),
+    toolCallId: v.string(),
+    tool: v.string(),
+    failed: v.optional(v.boolean()),
+    best: v.optional(v.boolean()),
+    bpm: v.optional(v.number()),
+    at: v.number(),
+  }).index("by_thread_at", ["threadId", "at"]),
+  // A send button under the reply to a shareRoutine or trainerLink call (convex/gifts.ts,
+  // convex/assign.ts). The link stays out of the model's log.
+  callShares: defineTable({ toolCallId: v.string(), url: v.string(), label: v.string() }).index("by_toolCall", ["toolCallId"]),
+  // Routine cards under the reply to a saveRoutine or showRoutines call (convex/inbox/tools.ts).
+  callCards: defineTable({ toolCallId: v.string(), routineIds: v.array(v.id("routines")) }).index("by_toolCall", ["toolCallId"]),
+  // Lines the app said aloud on its own (a routine's next step, timer cues), for the coach's
+  // state on its next model call (convex/inbox/model.ts). The engine's log holds only what the
+  // user and the model said.
+  spokenLines: defineTable({ userId: v.id("users"), text: v.string(), at: v.number() }).index("by_user_at", ["userId", "at"]),
+  // The 054f245c port's handler rows. Nothing writes it since the port moved to the simple
+  // engine (inbox/handlers.ts); kept so dev/inbox-engine's old rows still match the schema.
+  turnRows: defineTable({
+    threadId: v.string(),
+    held: v.array(v.object({ text: v.string(), clientId: v.string(), draft: v.optional(v.boolean()), draftId: v.optional(v.string()), at: v.number() })),
+    lastUserAt: v.number(),
+    lastClientId: v.union(v.string(), v.null()),
+    answered: v.boolean(),
+    owed: v.boolean(),
+    followUps: v.record(v.string(), v.object({ line: v.string(), audioUrl: v.optional(v.string()), requestedAt: v.number() })),
+  }).index("by_thread", ["threadId"]),
+  // A countdown's follow-up that started early (inbox/handlers.ts, endingSoon): its timer, and
+  // when it shows. Only the coach's \`on\` writes it, inside the thread's transactions.
+  // The words a coach thread's turn answers (inbox/rules.ts): the race's pick for them
+  // (inbox/raced.ts), so the turn's later calls use that model, and whether a draft of their
+  // partial words became the reply.
+  coachTurns: defineTable({
+    threadId: v.string(),
+    clientId: v.string(),
+    pick: v.optional(v.union(v.literal("fast"), v.literal("strong"))),
+    kept: v.optional(v.boolean()),
+    // When these words became the turn's: a routine "next" with what they did corrects sets
+    // logged since then (routineRun.ts, correctLoggedSince).
+    at: v.optional(v.number()),
+  }).index("by_thread", ["threadId"]),
+  followUpHolds: defineTable({
+    threadId: v.string(),
+    handle: v.string(),
+    at: v.number(),
+    // The end's line is in the thread (handlers.ts, timeUp), and the follow-up shows after it.
+    said: v.optional(v.boolean()),
+  }).index("by_thread", ["threadId"]),
 });

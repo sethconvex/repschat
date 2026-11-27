@@ -7,9 +7,13 @@
 //
 // A turn routes only when COACH_STRONG_MODEL is set and the user has no model of their own.
 
+import { v } from "convex/values";
+import { internal } from "./_generated/api";
+import { internalAction } from "./_generated/server";
 import { envSettings, thinkingOff } from "./settings";
 import { experimental_decide as decide, type LanguageModelMiddleware } from "ai";
 import { convexGateway } from "@convex-dev/ai-sdk-provider";
+import { fakeModelsOn, fakeVerdict, messagesModel } from "./fakeModels";
 import { INTERJECTIONS } from "./voices";
 
 export const STRONG_MODEL = envSettings().strong;
@@ -189,6 +193,8 @@ export type Verdict = { p: number; answers: Record<string, number>; ms: number }
 
 /** Asks Jev whether this turn needs the strong model. The live router and the eval both call this. */
 export async function askJev(turns: Turn[], opts: { setup?: string; abortSignal?: AbortSignal } = {}): Promise<Verdict> {
+  // Latency runs on fake models (fakeModels.ts): a fixed verdict after a fixed wait.
+  if (fakeModelsOn()) return await fakeVerdict();
   const setup = SETUPS[opts.setup ?? SETUP] ?? SETUPS.reason;
   const t0 = Date.now();
   const r = await decide({
@@ -352,3 +358,31 @@ export function routed(route: Route): LanguageModelMiddleware {
     },
   };
 }
+
+/**
+ * The race's pick (inbox/rules.ts, replyOptions): the engine starts Haiku and Sonnet on the same
+ * prompt and calls this beside them, so Jev's ~100 ms is no longer before either model's
+ * request. It shows nothing until this returns "fast" or "strong" ("fast" after its timeout).
+ * Jev's pick made while the words were transcribed (hear.ts, conversation.setOpener) is used
+ * when it was made for these words; otherwise Jev is asked here, on the same lines and state.
+ * `say`: that pick's opener, said before the answer.
+ */
+export const pickReply = internalAction({
+  args: { threadId: v.string(), prompt: v.array(v.any()), messageId: v.optional(v.string()), partial: v.boolean() },
+  returns: v.object({ model: v.string(), say: v.optional(v.string()) }),
+  handler: async (ctx, { threadId, prompt, messageId, partial }): Promise<{ model: string; say?: string }> => {
+    const t0 = Date.now();
+    const turns = turnsOf(prompt);
+    const last = turns.at(-1);
+    const p = await ctx.runQuery(internal.conversation.pickInputs, { threadId, messageId });
+    if (!p || !last) return { model: "fast" };
+    const say = p.opener?.text ? { say: p.opener.text } : {};
+    if (p.opener?.route) return { model: p.opener.route.strong ? "strong" : "fast", ...say };
+    const withState: Turn[] = [...turns.slice(-7, -1), { role: "user", text: `${last.text}\n<app_state>\n${p.state}\n</app_state>` }];
+    const verdict = await askJev(withState, { setup: p.jevSetup });
+    const model = verdict.p >= p.threshold ? "strong" : "fast";
+    // For the latency runs (inbox/latency.ts): how long the pick held the race.
+    console.log(JSON.stringify({ event: "pickReply", threadId, messageId, startedAt: t0, at: Date.now(), ms: Date.now() - t0, jevMs: verdict.ms, p: verdict.p, model, partial }));
+    return { model, ...say };
+  },
+});

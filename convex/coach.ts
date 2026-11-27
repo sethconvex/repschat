@@ -7,7 +7,7 @@ import { getServiceToken } from "convex/server";
 import { internal } from "./_generated/api";
 import { action, internalAction, type ActionCtx } from "./_generated/server";
 import type { Id } from "./_generated/dataModel";
-import { CUES, VOICES } from "./voices";
+import { CUES, VOICES, isVoice } from "./voices";
 import { isBudgetLimit, meterCost, SPEECH_NANOS_PER_CHAR } from "./budget";
 
 const DEFAULT_VOICE = VOICES[0].id;
@@ -49,17 +49,33 @@ const ELEVENLABS_GATEWAY = (process.env.ELEVENLABS_GATEWAY_URL ?? "https://tangi
 
 export async function speechResponse(ctx: ActionCtx, text: string, voiceId: string | null, userId: Id<"users">): Promise<Response> {
   const model = TTS_MODEL();
+  // The id goes into the request's path, so only a voice from the list is used: a stored
+  // "../../v1/voices/add?x=" would otherwise send the team's ElevenLabs key to any endpoint.
+  const voice = encodeURIComponent(voiceId && isVoice(voiceId) ? voiceId : DEFAULT_VOICE);
   const host = process.env.CONVEX_INTERNAL_AI_GATEWAY_HOST || "https://ai-gateway.convex.dev";
   // Sent while the budget reserves it, not after: the reservation is a round trip. Over the cap
   // that's one sentence's speech at most, thrown away.
   const call = (async () => {
+    // With ELEVENLABS_API_KEY set, ElevenLabs' own stream endpoint: its bytes reach /talk and
+    // /speech as they're made, about 0.1 s in, where the AI gateway below sends each clip whole.
+    // Only for an ElevenLabs model: any other goes through the AI gateway, which knows it.
+    const key = model.startsWith("elevenlabs/") ? process.env.ELEVENLABS_API_KEY : undefined;
+    if (key) {
+      const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voice}/stream?output_format=mp3_44100_64`, {
+        method: "POST",
+        headers: { "xi-api-key": key, "content-type": "application/json" },
+        body: JSON.stringify({ text, model_id: model.replace(/^elevenlabs\//, "").replace(/[-.]/g, "_") }),
+      });
+      if (!res.ok || !res.body) throw new Error(`speech ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      return res;
+    }
     const token = await getServiceToken("ai-gateway");
     // COACH_TTS_VIA=elevenlabs: the Convex ElevenLabs gateway (@convex-marketplace/elevenlabs),
     // whose stream endpoint passes ElevenLabs' bytes on as they're made, where the AI gateway
     // sends each clip whole.
     const res =
       process.env.COACH_TTS_VIA === "elevenlabs"
-        ? await fetch(`${ELEVENLABS_GATEWAY}/v1/text-to-speech/${voiceId ?? DEFAULT_VOICE}/stream?output_format=mp3_44100_64`, {
+        ? await fetch(`${ELEVENLABS_GATEWAY}/v1/text-to-speech/${voice}/stream?output_format=mp3_44100_64`, {
             method: "POST",
             headers: { Authorization: `Bearer ${token}`, "content-type": "application/json" },
             body: JSON.stringify({ text, model_id: model.replace(/^elevenlabs\//, "").replace(/[-.]/g, "_") }),
@@ -67,7 +83,7 @@ export async function speechResponse(ctx: ActionCtx, text: string, voiceId: stri
         : await fetch(`${host}/v1/audio/speech`, {
             method: "POST",
             headers: { Authorization: `Bearer ${token}`, "content-type": "application/json" },
-            body: JSON.stringify({ model, input: text, voice: voiceId ?? DEFAULT_VOICE, response_format: "mp3" }),
+            body: JSON.stringify({ model, input: text, voice: voiceId && isVoice(voiceId) ? voiceId : DEFAULT_VOICE, response_format: "mp3" }),
           });
     if (!res.ok || !res.body) throw new Error(`speech ${res.status}: ${(await res.text()).slice(0, 200)}`);
     return res;
@@ -87,64 +103,6 @@ export async function speechResponse(ctx: ActionCtx, text: string, voiceId: stri
   }
   return await call;
 }
-
-/**
- * Speak a finished turn's reply and post it to the transcript. Called by the final generation
- * (fast path) and by the turn's `deliver` step if that didn't happen. `saveReply` keeps only
- * the first copy, and refuses one that's out of date because something new was said.
- */
-export async function speakReply(ctx: ActionCtx, a: { turnId: Id<"turns">; speak?: boolean }) {
-  const t = await ctx.runQuery(internal.turns.forDelivery, { turnId: a.turnId });
-  if (t.replied) return;
-  const { text, actions, shows } = await ctx.runQuery(internal.turns.outcome, { threadId: t.threadId, promptMessageId: t.promptMessageId, joinedIds: t.joinedIds });
-  const spoken = text || "Done.";
-  const voice = await ctx.runQuery(internal.users.voiceOf, { userId: t.userId });
-  const t1 = Date.now();
-  // Recorded ahead while the writes ran (convex/turnSpeech.ts)? Wait for it rather than record twice.
-  let ahead = await ctx.runQuery(internal.turnSpeech.forReply, { turnId: a.turnId, text: spoken });
-  while (!t.streamed && ahead?.status === "recording" && Date.now() - t1 < 8000) {
-    await new Promise((r) => setTimeout(r, 100));
-    ahead = await ctx.runQuery(internal.turnSpeech.forReply, { turnId: a.turnId, text: spoken });
-  }
-  // A streamed reply was recorded a sentence at a time as it was written.
-  const audioUrl = a.speak === false || t.streamed ? null : (ahead?.audioUrl ?? (await speakText(ctx, spoken, voice, t.userId)));
-  const ttsMs = Date.now() - t1;
-  const saved = await ctx.runMutation(internal.training.saveReply, {
-    turnId: a.turnId,
-    replyTo: t.replyTo,
-    text: spoken,
-    actions,
-    ...(shows.length ? { shows } : {}),
-    ...(audioUrl ? { audioUrl } : {}),
-  });
-  // Posted by the recording made ahead while this was running: nothing to report.
-  if (!saved && (await ctx.runQuery(internal.turns.delivered, { turnId: a.turnId }))) return;
-  await ctx.runMutation(internal.xray.record, {
-    userId: t.userId,
-    key: a.turnId,
-    kind: "speech",
-    label: !saved
-      ? "Speech discarded: you said more while it was being made"
-      : t.streamed
-        ? "Reply finished (said as it streamed)"
-        : audioUrl
-        ? "Speech (ElevenLabs via AI Gateway)"
-        : a.speak === false
-          ? "Speech skipped"
-          : "Speech failed, phone voice",
-    ms: ttsMs,
-    detail: JSON.stringify({ text: spoken, voiceId: voice, model: process.env.COACH_TTS_MODEL ?? "elevenlabs/eleven-multilingual-v2", audioUrl }),
-  });
-}
-
-export const deliver = internalAction({
-  args: { turnId: v.id("turns"), speak: v.optional(v.boolean()), localTime: v.optional(v.string()) },
-  returns: v.null(),
-  handler: async (ctx, args) => {
-    await speakReply(ctx, args);
-    return null;
-  },
-});
 
 /** Check that a model name works through the gateway: `npx convex run coach:modelCheck '{"model":"..."}'`. */
 export const modelCheck = internalAction({

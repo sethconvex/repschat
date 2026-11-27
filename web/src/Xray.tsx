@@ -6,8 +6,11 @@ import { useState } from "react";
 import { api } from "../../convex/_generated/api";
 import type { Id } from "../../convex/_generated/dataModel";
 
-export function Xray({ messageId, onClose }: { messageId: Id<"messages">; onClose: () => void }) {
-  const x = useQuery(api.xray.forMessage, { messageId });
+/** One message's steps: an app message by `messageId`, or an answer on the event-log thread by `call` (xray.ts, forCall). */
+export function Xray({ messageId, call, onClose }: { messageId?: Id<"messages">; call?: { n: number; text: string }; onClose: () => void }) {
+  const byMessage = useQuery(api.xray.forMessage, messageId ? { messageId } : "skip");
+  const byCall = useQuery(api.xray.forCall, call ?? "skip");
+  const x = messageId ? byMessage : byCall;
   return (
     <div className="modal" onClick={onClose}>
       <div className="sheet xray" onClick={(e) => e.stopPropagation()}>
@@ -64,6 +67,8 @@ function Model({ d }: { d: any }) {
       <p className="fine">
         {d.model} {d.effort ? `· effort ${d.effort}` : ""}{" "}
         {usage.inputTokens != null ? `· ${usage.inputTokens} in / ${usage.outputTokens ?? 0} out` : ""}
+        {usage.cacheRead ? ` (${usage.cacheRead} from cache)` : ""}
+        {d.firstTokenMs != null ? ` · first token ${fmtMs(d.firstTokenMs)}` : ""}
         {d.reused ? " · reused, not called again" : ""}
       </p>
       <Block title="Instructions + state">{req.system}</Block>
