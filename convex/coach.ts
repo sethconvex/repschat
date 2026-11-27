@@ -95,12 +95,15 @@ export async function speechResponse(ctx: ActionCtx, text: string, voiceId: stri
   // draft, a cut-off line) it never runs, the reservation stays pending, and enough of those fill
   // the user's concurrent-call limit and refuse every turn. Over the cap meterCost throws, and
   // the response is dropped.
+  // meterCost runs the callback only once the charge is reserved and the cap checked.
+  let reserved = false;
   try {
-    await meterCost(ctx, { userId, model, action: "speech", what: text, costNanos: text.length * SPEECH_NANOS_PER_CHAR }, async () => null);
+    await meterCost(ctx, { userId, model, action: "speech", what: text, costNanos: text.length * SPEECH_NANOS_PER_CHAR }, async () => ((reserved = true), null));
   } catch (e) {
-    // A write conflict settling the charge (budget.ts, meter) loses about half a cent of
-    // accounting; dropping the audio would leave the user hearing nothing.
-    if (isBudgetConflict(e)) console.warn("speech charged without settling", String(e).slice(0, 200));
+    // A write conflict settling a reserved charge (budget.ts, meter) loses about half a cent of
+    // accounting; dropping the audio would leave the user hearing nothing. A conflict before the
+    // reservation means the cap was never checked, so the audio is dropped as for any failure.
+    if (reserved && isBudgetConflict(e)) console.warn("speech charged without settling", String(e).slice(0, 200));
     else {
       call.then((r) => r.body?.cancel()).catch(() => {});
       throw e;
