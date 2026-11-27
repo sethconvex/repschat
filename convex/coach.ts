@@ -53,6 +53,18 @@ export async function speechResponse(ctx: ActionCtx, text: string, voiceId: stri
   // Sent while the budget reserves it, not after: the reservation is a round trip. Over the cap
   // that's one sentence's speech at most, thrown away.
   const call = (async () => {
+    // With ELEVENLABS_API_KEY set, ElevenLabs' own stream endpoint: its bytes reach /talk and
+    // /speech as they're made, about 0.1 s in, where the AI gateway below sends each clip whole.
+    const key = process.env.ELEVENLABS_API_KEY;
+    if (key) {
+      const res = await fetch(`https://api.elevenlabs.io/v1/text-to-speech/${voiceId ?? DEFAULT_VOICE}/stream?output_format=mp3_44100_64`, {
+        method: "POST",
+        headers: { "xi-api-key": key, "content-type": "application/json" },
+        body: JSON.stringify({ text, model_id: model.replace(/^elevenlabs\//, "").replace(/[-.]/g, "_") }),
+      });
+      if (!res.ok || !res.body) throw new Error(`speech ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      return res;
+    }
     const token = await getServiceToken("ai-gateway");
     // COACH_TTS_VIA=elevenlabs: the Convex ElevenLabs gateway (@convex-marketplace/elevenlabs),
     // whose stream endpoint passes ElevenLabs' bytes on as they're made, where the AI gateway
